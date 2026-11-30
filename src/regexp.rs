@@ -1310,7 +1310,11 @@ fn count_groups(c: &[char]) -> (usize, Vec<(String, usize)>) {
             // `(?<name>`, not `(?<=` or `(?<!`.
             '(' if !class && c[i + 1..].starts_with(&['?', '<']) && !matches!(c.get(i + 3), Some('=' | '!')) => {
                 n += 1;
-                let name: String = c[i + 3..].iter().take_while(|&&ch| ch != '>').collect();
+                // (One that isn't a name fails to parse later.)
+                let name = match group_name_at(c, i + 3) {
+                    Some((name, _)) => name,
+                    None => c[i + 3..].iter().take_while(|&&ch| ch != '>').collect(),
+                };
                 names.push((name, n));
             }
             _ => {}
@@ -1318,6 +1322,93 @@ fn count_groups(c: &[char]) -> (usize, Vec<(String, usize)>) {
         i += 1;
     }
     (n, names)
+}
+
+/// The group name (RegExpIdentifierName, ES2025 22.2.1) at `c[i..]`, up
+/// to its `>`: the name, its `\uXXXX`, `\u{X…}` and escaped surrogate
+/// pairs decoded (in every mode), and the index past the `>`; `None` if
+/// there is none, or a code point isn't ID_Start (first) or ID_Continue
+/// (`$`, `_`, ZWNJ and ZWJ too).
+fn group_name_at(c: &[char], mut i: usize) -> Option<(String, usize)> {
+    let hex = |c: &[char], at: usize, n: usize| -> Option<u32> {
+        let digits = c.get(at..at + n)?;
+        digits.iter().try_fold(0u32, |v, d| Some(v * 16 + d.to_digit(16)?))
+    };
+    let mut name = String::new();
+    loop {
+        let ch = *c.get(i)?;
+        if ch == '>' {
+            break;
+        }
+        let cp = if ch == '\\' {
+            if c.get(i + 1) != Some(&'u') {
+                return None;
+            }
+            i += 2;
+            let (mut u, four) = if c.get(i) == Some(&'{') {
+                let n = c[i + 1..].iter().position(|&d| d == '}')?;
+                // (Any number of leading zeros: CodePoint's value, at most
+                // 0x10FFFF, past which the fold stops.)
+                let v = if n == 0 {
+                    None
+                } else {
+                    c[i + 1..i + 1 + n]
+                        .iter()
+                        .try_fold(0u32, |v, d| Some(v * 16 + d.to_digit(16)?).filter(|&v| v <= 0x10FFFF))
+                }?;
+                i += n + 2;
+                (v, false)
+            } else {
+                let v = hex(c, i, 4)?;
+                i += 4;
+                (v, true)
+            };
+            // (A four-digit lead surrogate's escape and a trail's: their
+            // pair, RegExpIdentifierCodePoint's `u HexLeadSurrogate \u
+            // HexTrailSurrogate`; a braced one is a lone surrogate.)
+            if four
+                && (0xD800..0xDC00).contains(&u)
+                && c.get(i) == Some(&'\\')
+                && c.get(i + 1) == Some(&'u')
+                && let Some(t) = hex(c, i + 2, 4).filter(|t| (0xDC00..0xE000).contains(t))
+            {
+                u = 0x10000 + ((u - 0xD800) << 10) + (t - 0xDC00);
+                i += 6;
+            }
+            char::from_u32(u)?
+        } else {
+            i += 1;
+            ch
+        };
+        let ok = if name.is_empty() {
+            cp == '$' || cp == '_' || has_property("ID_Start", cp)
+        } else {
+            matches!(cp, '$' | '\u{200C}' | '\u{200D}') || has_property("ID_Continue", cp)
+        };
+        if !ok {
+            return None;
+        }
+        name.push(cp);
+    }
+    (!name.is_empty()).then_some((name, i + 1))
+}
+
+/// Whether `c` has Unicode property `name` (one of `unicode_props`').
+fn has_property(name: &str, c: char) -> bool {
+    let names = &crate::unicode_props::NAMES;
+    let Ok(k) = names.binary_search_by(|(n, _)| (*n).cmp(name)) else { return false };
+    let set = crate::unicode_props::SETS[names[k].1 as usize];
+    let c = c as u32;
+    set.binary_search_by(|&(lo, hi)| {
+        if hi < c {
+            std::cmp::Ordering::Less
+        } else if lo > c {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    })
+    .is_ok()
 }
 
 /// Whether pattern `c` has a modifier group that sets or clears `i`
@@ -1766,17 +1857,13 @@ impl Parser<'_> {
 
     /// A group's name, past its `<`, and its `>`.
     fn group_name(&mut self) -> Result<String, String> {
-        let s = self.i;
-        while self.peek().is_some_and(|c| c != '>') {
-            self.i += 1;
-        }
-        let name: String = self.c[s..self.i].iter().collect();
-        let ok = name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
-            && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
-        if self.peek() != Some('>') || !ok {
+        // (A lone surrogate is no name's: its unit stands for itself.)
+        let Some((name, end)) = group_name_at(self.c, self.i)
+            .filter(|&(_, end)| !self.lone.iter().any(|&(at, _)| (self.i..end).contains(&at)))
+        else {
             return Err(self.error("Invalid capture group name"));
-        }
-        self.i += 1;
+        };
+        self.i = end;
         Ok(name)
     }
 

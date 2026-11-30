@@ -321,14 +321,16 @@ impl CtorProto {
 /// Shrink the capacity of the shapes reached from `root` to the most
 /// properties one has (at least 1); that capacity.
 fn shrink_root(root: *const Shape) -> u32 {
-    fn walk(s: *const Shape, f: &mut dyn FnMut(&Shape)) {
-        let s = s.live();
-        f(s);
-        for &(_, _, t) in s.transitions.borrow().iter() {
-            walk(t, f);
-        }
-        for &(_, t) in s.elem_transitions.borrow().iter() {
-            walk(t, f);
+    // (By a worklist, not a call a shape: a constructor adding a property
+    // a statement makes a chain of transitions as long as its body, past
+    // the native stack. `f`'s order doesn't matter.)
+    fn walk(root: *const Shape, f: &mut dyn FnMut(&Shape)) {
+        let mut work = vec![root];
+        while let Some(s) = work.pop() {
+            let s = s.live();
+            f(s);
+            work.extend(s.transitions.borrow().iter().map(|&(_, _, t)| t));
+            work.extend(s.elem_transitions.borrow().iter().map(|&(_, t)| t));
         }
     }
     let mut most = 1;

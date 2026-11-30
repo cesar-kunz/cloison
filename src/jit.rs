@@ -7302,6 +7302,28 @@ fn nonneg_acc(
     }
 }
 
+/// `name`, a function's as the script wrote it, as a perf map's symbol
+/// may hold it: its control characters `?` (a line break in a name made
+/// lines of the map; perf reads the rest of a line as the symbol, so
+/// spaces stay).
+fn perf_symbol(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// `map`'s lines appended to `/tmp/perf-<pid>.map` (perf's path for a
+/// JIT's symbols, `CLOISON_PERF_MAP`): not through a symbolic link there,
+/// made readable by others but not writable, and dropped if that fails
+/// (a directory there, say), profiling being no reason to end the run.
+pub(crate) fn perf_map_append(map: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = format!("/tmp/perf-{}.map", std::process::id());
+    let f = std::fs::OpenOptions::new().create(true).append(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(path);
+    if let Ok(mut f) = f {
+        let _ = f.write_all(map.as_bytes());
+    }
+}
+
 /// The instructions of the exception handlers of `root` (null: none), as
 /// [`nonneg_acc`] takes them: `None` for a handler not lowered.
 fn handler_insns(insns: &[Insn], root: *const crate::vm::Code) -> Vec<Option<usize>> {
@@ -10582,8 +10604,11 @@ impl JitCode {
         // (`jit:<function>:<piece>`), for time per function.
         if let Some(how) = std::env::var_os("CLOISON_PERF_MAP") {
             let mut map = String::new();
-            let prefix =
-                if how == "fn" && !root.is_null() { format!("{}:", unsafe { &(*root).name }) } else { String::new() };
+            let prefix = if how == "fn" && !root.is_null() {
+                format!("{}:", perf_symbol(unsafe { &(*root).name }))
+            } else {
+                String::new()
+            };
             // Empty pieces (`nop`) get no symbol: perf would give them the
             // samples of the piece at the same address.
             let mut sym = |at: usize, len: usize, name: &str| {
@@ -10611,10 +10636,7 @@ impl JitCode {
             for (at, code, name) in &wrappers {
                 sym(*at, code.len(), &format!("wrapper:{name}"));
             }
-            use std::io::Write;
-            let path = format!("/tmp/perf-{}.map", std::process::id());
-            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-            f.write_all(map.as_bytes()).unwrap();
+            perf_map_append(&map);
         }
         // Sizes: with `CLOISON_JIT_LOG=pieces`, the bytes and pieces of each
         // stencil in this code, hot, out-of-line and exits apart, on a line

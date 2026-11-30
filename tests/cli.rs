@@ -36,6 +36,44 @@ fn stdout_failing_does_not_abort() {
     assert_eq!(s.signal(), Some(libc::SIGPIPE), "{s}");
 }
 
+/// `CLOISON_PERF_MAP=fn` names compiled code after its function, written
+/// by the script: a line break in the name doesn't make lines of the map
+/// (as it did: `0 1 injected:words_jne`, a symbol at 0, for perf). A directory
+/// where the map goes doesn't abort the run either.
+#[test]
+fn perf_map_lines_are_the_jits_own() {
+    let src = "var o = { \"x\\n0 1 injected\"(n) { var s = 0; for (var i = 0; i < n; i++) s += i; return s; } };\n\
+               var t = 0; for (var k = 0; k < 2000; k++) t += o[\"x\\n0 1 injected\"](100);\n\
+               t";
+    let out = cloison("perf-map", src).env("CLOISON_PERF_MAP", "fn").stdout(Stdio::piped()).spawn().unwrap();
+    let map = format!("/tmp/perf-{}.map", out.id());
+    let out = out.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "9900000\n");
+    let text = std::fs::read_to_string(&map).unwrap_or_default();
+    let _ = std::fs::remove_file(&map);
+    assert!(text.contains("jit:x?0 1 injected:"), "{text}");
+    for line in text.lines() {
+        let mut words = line.splitn(3, ' ');
+        let ok = [words.next(), words.next()].iter().all(|w| w.is_some_and(|w| u64::from_str_radix(w, 16).is_ok()))
+            && words.next().is_some_and(|s| s.starts_with("jit:"));
+        assert!(ok, "{line:?}");
+    }
+    // (The shell's pid is the process's, past its `exec`.)
+    let out = Command::new("sh")
+        .args(["-c", "echo $$; mkdir /tmp/perf-$$.map && exec \"$0\" \"$1\""])
+        .arg(env!("CARGO_BIN_EXE_cloison"))
+        .arg(std::env::temp_dir().join(format!("cloison-cli-perf-map-{}.js", std::process::id())))
+        .env("CLOISON_PERF_MAP", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(pid) = stdout.lines().next() {
+        let _ = std::fs::remove_dir(format!("/tmp/perf-{pid}.map"));
+    }
+    assert_eq!(stdout.lines().nth(1), Some("9900000"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{}", out.status);
+}
+
 /// Standard error failing doesn't abort the process either (#68: an
 /// uncaught exception's message and an agent's went out by `eprintln!`,
 /// which panics): the message is dropped and the status stays that of

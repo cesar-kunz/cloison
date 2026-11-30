@@ -96,16 +96,13 @@ impl Code {
         }
         // Profiling: as the JIT's pieces (`CLOISON_PERF_MAP`).
         if std::env::var_os("CLOISON_PERF_MAP").is_some() {
-            use std::io::Write;
             let mut map = String::new();
             for (i, p) in pieces.iter().enumerate() {
                 if lens[i] > 0 {
                     map.push_str(&format!("{:x} {:x} jit:{}\n", at[i], lens[i], p.name));
                 }
             }
-            let path = format!("/tmp/perf-{}.map", std::process::id());
-            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-            f.write_all(map.as_bytes()).unwrap();
+            crate::jit::perf_map_append(&map);
         }
         mem.seal();
         Code { _mem: mem, at }

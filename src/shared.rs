@@ -22,7 +22,7 @@ use crate::brand::Fresh;
 use crate::brand::{Args, Scope};
 use crate::raw::ObjectPtr;
 use std::alloc::Layout;
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -801,12 +801,13 @@ fn atomics_pause(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 
 /// A waiter, on element `index` (a byte index) of a block (a reference
 /// to it: freed, another block at its address would match): notified or
-/// not, and the condition variable to signal (a blocked agent's own, or
-/// an async waiter's VM's `State::signal`).
+/// not (0, else when: the [`NOTIFIES`] count then), and the condition
+/// variable to signal (a blocked agent's own, or an async waiter's VM's
+/// `State::signal`).
 pub(crate) struct Waiter {
     block: usize,
     index: usize,
-    notified: AtomicBool,
+    notified: AtomicU64,
     deadline: Option<Instant>,
     wake: Arc<Condvar>,
 }
@@ -814,9 +815,20 @@ pub(crate) struct Waiter {
 impl Waiter {
     fn new(block: *mut Block, index: usize, deadline: Option<Instant>, wake: Arc<Condvar>) -> Arc<Waiter> {
         retain(block);
-        Arc::new(Waiter { block: block as usize, index, notified: AtomicBool::new(false), deadline, wake })
+        Arc::new(Waiter { block: block as usize, index, notified: AtomicU64::new(0), deadline, wake })
     }
 }
+
+impl Waiter {
+    fn is_notified(&self) -> bool {
+        self.notified.load(SeqCst) != 0
+    }
+}
+
+/// How many waiters were notified in the process, for the order an
+/// agent's async waiters settle in (see [`poll`]); counted with
+/// [`WAITERS`] locked.
+static NOTIFIES: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for Waiter {
     fn drop(&mut self) {
@@ -884,7 +896,7 @@ fn do_wait(vm: &mut Vm, a: &[Value], async_: bool) -> Result<Value> {
     let waiter = Waiter::new(block, index, deadline, Arc::new(Condvar::new()));
     list.push(waiter.clone());
     loop {
-        if waiter.notified.load(SeqCst) {
+        if waiter.is_notified() {
             drop(list);
             catch_up(vm);
             return Ok(str_value(vm, "ok"));
@@ -960,7 +972,7 @@ fn atomics_notify(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     list.retain(|w| {
         if (n as f64) < c && w.block == block && w.index == index {
             n += 1;
-            w.notified.store(true, SeqCst);
+            w.notified.store(NOTIFIES.fetch_add(1, SeqCst) + 1, SeqCst);
             w.wake.notify_all();
             false
         } else {
@@ -981,23 +993,24 @@ pub(crate) fn poll(vm: &mut Vm) -> Result<bool> {
     {
         let mut list = waiters();
         vm.shared.waits.retain(|(w, p, resolve)| {
-            let outcome = if w.notified.load(SeqCst) {
-                "ok"
-            } else if w.deadline.is_some_and(|d| now >= d) {
-                list.retain(|x| !Arc::ptr_eq(x, w));
-                "timed-out"
-            } else {
-                return true;
+            // (Notified first, in the order `notify` took them; then
+            // those timed out, by their deadlines.)
+            let (order, outcome) = match w.notified.load(SeqCst) {
+                0 if w.deadline.is_some_and(|d| now >= d) => {
+                    list.retain(|x| !Arc::ptr_eq(x, w));
+                    ((1, 0, w.deadline), "timed-out")
+                }
+                0 => return true,
+                k => ((0, k, None), "ok"),
             };
-            done.push((w.deadline, *p, *resolve, outcome));
+            done.push((order, *p, *resolve, outcome));
             false
         });
     }
     if !done.is_empty() {
         catch_up(vm);
     }
-    // (Those timed out in the order of their deadlines.)
-    done.sort_by_key(|&(d, _, _, outcome)| (outcome == "timed-out", d));
+    done.sort_by_key(|&(order, _, _, _)| order);
     vm.handle_scope(|vm| {
         for &(_, p, resolve, _) in &done {
             vm.handles.push(p);
@@ -1033,7 +1046,7 @@ pub(crate) fn settling(vm: &Vm) -> bool {
         let refs = unsafe { (*b).refs.load(SeqCst) };
         let own = s.blocks.iter().filter(|&&x| x == b).count()
             + s.waits.iter().filter(|(x, _, _)| x.block == w.block).count();
-        refs > own || w.deadline.is_some() || w.notified.load(SeqCst)
+        refs > own || w.deadline.is_some() || w.is_notified()
     })
 }
 
@@ -1041,7 +1054,7 @@ pub(crate) fn settling(vm: &Vm) -> bool {
 /// (or, those having no time, [`RECHECK`] has passed).
 pub(crate) fn idle(vm: &mut Vm) {
     let list = waiters();
-    if vm.shared.waits.iter().any(|(w, _, _)| w.notified.load(SeqCst)) {
+    if vm.shared.waits.iter().any(|(w, _, _)| w.is_notified()) {
         return;
     }
     let first = vm.shared.waits.iter().filter_map(|(w, _, _)| w.deadline).min();

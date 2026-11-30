@@ -6964,6 +6964,26 @@ out.join(" ");
     assert_eq!(value(src), "not-equal not-equal not-equal not-equal not-equal not-equal true 1");
 }
 
+/// Async waiters notified settle in the order `Atomics.notify` took them
+/// (each removal enqueues its resolution: 25.4.15, the waiters of one
+/// index first come first), whatever their timeouts; those timed out
+/// after. What V8, SpiderMonkey and JavaScriptCore give.
+#[test]
+fn notified_async_waiters_settle_in_notify_order() {
+    let src = r#"
+var ia = new Int32Array(new SharedArrayBuffer(16)), log = [];
+function w(name, i, t) { return Atomics.waitAsync(ia, i, 0, t).value.then((v) => log.push(name + ":" + v)); }
+var ps = [w("A", 0, 1e6), w("B", 0), w("C", 1), w("D", 2, 1e6), w("E", 3, 1), w("F", 0, 1e5)];
+Atomics.notify(ia, 1);
+Atomics.notify(ia, 0, 2);
+Atomics.notify(ia, 2);
+Atomics.notify(ia, 0);
+var t0 = Date.now(); while (Date.now() - t0 < 20);
+Promise.all(ps).then(() => { globalThis.out = log.join(" "); });
+"#;
+    assert_eq!(out_after_jobs(src), "C:ok A:ok B:ok D:ok F:ok E:timed-out");
+}
+
 /// Private elements added to a proxy (a base constructor returning one)
 /// are the proxy's own, its traps never given the private name (issue
 /// #338, PrivateFieldAdd and PrivateMethodOrAccessorAdd, 7.3.27-28): no

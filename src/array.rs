@@ -1317,9 +1317,11 @@ pub(crate) fn array_for_each(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Va
 fn array_map(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
-    callback(&a, "map")?;
+    let f = callback(&a, "map")?;
     let out = species_create(vm, o, len)?.root(&sc).v();
-    each(vm, o, &a, "map", |vm, i, _, r| {
+    // (Iterating to the `len` read above: step 2 reads it once.)
+    let cur = sc.root(Value::UNDEFINED);
+    each_rooted(vm, o, len, f, arg(&a, 1), cur, &mut |vm, i, _, r| {
         create(vm, out, i, r)?;
         Ok(true)
     })?;
@@ -1328,11 +1330,12 @@ fn array_map(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
 
 fn array_filter(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
-    let (o, _) = this_rooted(vm, &sc, this)?;
-    callback(&a, "filter")?;
+    let (o, len) = this_rooted(vm, &sc, this)?;
+    let f = callback(&a, "filter")?;
     let out = species_create(vm, o, 0.0)?.root(&sc).v();
     let mut n = 0.0;
-    each(vm, this, &a, "filter", |vm, _, v, r| {
+    let cur = sc.root(Value::UNDEFINED);
+    each_rooted(vm, o, len, f, arg(&a, 1), cur, &mut |vm, _, v, r| {
         if to_boolean(r) {
             create(vm, out, n, v)?;
             n += 1.0;

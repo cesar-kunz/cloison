@@ -1048,24 +1048,49 @@ impl Vm {
         Ok(())
     }
 
+    /// ArraySetLength's steps 3-5: `v` as an array's length, ToUint32(v)
+    /// and ToNumber(v) the same number, or a RangeError. (Two conversions,
+    /// each observable of an object, which runs its `valueOf` twice.)
+    #[inline(always)]
+    pub(crate) fn array_length_of(&mut self, v: Value) -> Result<u32> {
+        let (d, n) = if v.is_cell() {
+            self.array_length_converted(v)?
+        } else {
+            let d = v.to_number();
+            (d, d)
+        };
+        let u = crate::interp::to_int32(d) as u32;
+        // (SameValueZero: a -0 is 0.)
+        if u as f64 != n {
+            return Err(Error::range_error("Invalid array length"));
+        }
+        Ok(u)
+    }
+
+    /// [`Vm::array_length_of`]'s conversions of a cell `v`: ToUint32's
+    /// number, then ToNumber's.
+    #[inline(never)]
+    fn array_length_converted(&mut self, v: Value) -> Result<(f64, f64)> {
+        let d = self.to_number(v)?;
+        let n = if is_object(v) { self.to_number(v)? } else { d };
+        Ok((d, n))
+    }
+
     /// `Object.defineProperty(array, "length", d)` (ArraySetLength).
     pub(crate) fn define_array_length(&mut self, o: Obj, d: &Desc) -> Result<bool> {
         unsafe {
+            // The new length converted first (steps 3-5), its `valueOf`
+            // free to change the array: the old length's descriptor read
+            // after (step 7), and what the descriptor may not ask (steps
+            // 11-12 or 15-16) checked against it then.
+            let new_len = match d.value {
+                None => None,
+                Some(v) => Some(self.array_length_of(v)?),
+            };
             let read_only = o.flags() & LENGTH_READ_ONLY != 0;
             if d.is_accessor() || d.configurable == Some(true) || d.enumerable == Some(true) {
                 return Ok(false);
             }
-            let new_len = match d.value {
-                None => None,
-                Some(v) => {
-                    let n = to_number(v);
-                    let u = crate::interp::to_int32(n) as u32 as f64;
-                    if u != n && !(u == 0.0 && n == 0.0) {
-                        return Err(Error::range_error("Invalid array length"));
-                    }
-                    Some(u as u32)
-                }
-            };
             let old_len = crate::far::array_length(o);
             if read_only {
                 if d.writable == Some(true) {

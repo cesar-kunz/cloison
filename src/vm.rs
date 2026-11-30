@@ -6150,12 +6150,10 @@ impl Vm {
             self.store_failed = true;
             return Ok(());
         }
-        let d = crate::interp::to_number(value);
-        if !(d >= 0.0 && d <= u32::MAX as f64 && d.fract() == 0.0) {
-            return Err(Error::range_error("Invalid array length"));
-        }
+        let d = self.array_length_of(value)? as f64;
         if o.flags() & !(crate::object::EXTERNAL | PROTOTYPE) != 0 {
-            let d = crate::props::Desc { value: Some(value), ..Default::default() };
+            // (The value converted: not again.)
+            let d = crate::props::Desc { value: Some(Value::number(d)), ..Default::default() };
             // (Short of what it was set to: a non-configurable element
             // stops it, a TypeError in strict code.)
             if !self.define_array_length(o, &d)? {

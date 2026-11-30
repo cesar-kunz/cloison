@@ -2693,10 +2693,17 @@ impl<'a> Parser<'_, 'a, '_> {
         let value = self.assignment(no_in)?;
         if op.is_none() {
             match &target.kind {
-                // (`o.n = function () {}`'s too, though the spec's is "":
-                // its code's name, as profiles and listings show it.)
-                ExprKind::Ident(n) | ExprKind::Member(_, n) => {
+                ExprKind::Ident(n) => {
                     let n = n.clone();
+                    self.infer_name(&value, &n)
+                }
+                // (`o.n = function () {}`'s `name` is "": NamedEvaluation
+                // is for an identifier only (13.15.2, step 1.c). `<n>`,
+                // its code's, is what profiles and listings show; a name
+                // starting with `<` is no `name`, see
+                // `Vm::function_name`.)
+                ExprKind::Member(_, n) => {
+                    let n: Name = format!("<{n}>").into();
                     self.infer_name(&value, &n)
                 }
                 _ => {}
@@ -5399,7 +5406,7 @@ mod tests {
              C.prototype.m = function () { return { k: function () {} }; };",
         );
         let names: Vec<_> = p.functions.iter().map(|f| f.name.as_deref()).collect();
-        assert_eq!(names, [None, Some("f"), Some("g"), Some("h"), Some("m"), Some("k")]);
+        assert_eq!(names, [None, Some("f"), Some("g"), Some("h"), Some("<m>"), Some("k")]);
         let parents: Vec<_> = p.functions.iter().map(|f| f.parent).collect();
         assert_eq!(parents, [None, Some(0), Some(1), Some(1), Some(0), Some(4)]);
         assert_eq!(p.functions[1].params, ["a".into(), "b".into()]);

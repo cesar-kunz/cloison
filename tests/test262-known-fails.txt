@@ -238,7 +238,6 @@ language/expressions/assignment/dstr/obj-id-simple-strict.js
 language/expressions/assignment/dstr/obj-rest-before-comma-invalid.js
 language/expressions/assignment/dstr/syntax-error-ident-ref-let-escaped.js
 language/expressions/assignment/fn-name-lhs-cover.js
-language/expressions/assignment/fn-name-lhs-member.js
 language/expressions/assignment/target-cover-newtarget.js
 language/expressions/assignment/target-newtarget.js
 language/expressions/assignment/target-super-computed-reference-null.js

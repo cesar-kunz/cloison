@@ -19,13 +19,13 @@ script                          ; r1 temporary, r2 unused argument window
         Star r1
         GetNamed r1, prototype
         Star r1
-        CreateClosure bump
+        CreateClosure <bump>
         SetNamed r1, bump       ; Counter.prototype.bump = function (k) {…}
         LdaGlobal Counter
         Star r1
         GetNamed r1, prototype
         Star r1
-        CreateClosure get
+        CreateClosure <get>
         SetNamed r1, get        ; Counter.prototype.get = function () {…}
         LdaGlobal main
         Star r1
@@ -40,7 +40,7 @@ function Counter()              ; r0 this
         Return
 end
 
-function bump(k)                ; r0 this, r1 k, r2 temporary
+function <bump>(k)              ; r0 this, r1 k, r2 temporary
         GetNamed r0, n
         Star r2
         Ldar r1
@@ -50,7 +50,7 @@ function bump(k)                ; r0 this, r1 k, r2 temporary
         Return
 end
 
-function get()                  ; r0 this
+function <get>()                ; r0 this
         GetNamed r0, n
         Return
 end

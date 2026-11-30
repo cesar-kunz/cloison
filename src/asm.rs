@@ -711,15 +711,16 @@ pub fn verify(m: &Module) -> Result<(), String> {
 
 /// The text form of a module, which [`parse`] reads back into the same
 /// module. Jump targets get labels `L1`, `L2`, … in address order,
-/// parameters are named `p1`, `p2`, …, and functions keep their names,
-/// numbered (`f_2`) where two share one.
+/// parameters are named `p1`, `p2`, …, and functions keep their names
+/// (an anonymous one's `<x>` too, see [`display_name`]), numbered (`f_2`,
+/// `<x_2>`) where two share one.
 pub fn disassemble(m: &Module) -> String {
     use std::fmt::Write;
     let mut names: Vec<String> = Vec::new();
     for (i, f) in m.functions.iter().enumerate() {
         let base = if i == m.script {
             "script".to_string()
-        } else if is_ident(&f.name) && f.name != "script" {
+        } else if is_ident(&f.name) && f.name != "script" || display_name(&f.name).is_some() {
             f.name.clone()
         } else {
             "anonymous".to_string()
@@ -728,7 +729,10 @@ pub fn disassemble(m: &Module) -> String {
         let mut n = 1;
         while names.contains(&name) {
             n += 1;
-            name = format!("{base}_{n}");
+            name = match display_name(&base) {
+                Some(d) => format!("<{d}_{n}>"),
+                None => format!("{base}_{n}"),
+            };
         }
         names.push(name);
     }
@@ -810,7 +814,7 @@ fn parse_signature(s: &str) -> Option<(String, u32)> {
     let (name, rest) = s.split_once('(')?;
     let params = rest.trim().strip_suffix(')')?;
     let name = name.trim();
-    if !is_ident(name) {
+    if !is_ident(name) && display_name(name).is_none() {
         return None;
     }
     let names: Vec<&str> = params.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
@@ -818,6 +822,12 @@ fn parse_signature(s: &str) -> Option<(String, u32)> {
         return None;
     }
     Some((name.to_string(), names.len() as u32))
+}
+
+/// `x` of a function name `<x>`: an anonymous function's, which shows
+/// what it was assigned to (`o.x = function () {}`), its `name` "".
+fn display_name(s: &str) -> Option<&str> {
+    s.strip_prefix('<').and_then(|s| s.strip_suffix('>')).filter(|d| is_ident(d) && *d != "anonymous")
 }
 
 fn is_ident(s: &str) -> bool {

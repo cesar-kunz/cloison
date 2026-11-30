@@ -835,11 +835,8 @@ fn number(s: &str) -> Option<(f64, usize)> {
         if n == 2 || !separated(&s[2..n]) {
             return None;
         }
-        // (As a double: past 2^64 too.)
-        let v = s[2..n]
-            .chars()
-            .filter(|&c| c != '_')
-            .fold(0.0, |v, c| v * radix as f64 + c.to_digit(radix).unwrap() as f64);
+        // (As a double, rounded once: past 2^64 too.)
+        let v = crate::math::integer_of_digits(s[2..n].chars().filter_map(|c| c.to_digit(radix)), radix);
         return (!s[n..].starts_with(is_ident_part)).then_some((v, n));
     }
     let mut n = 0;
@@ -856,7 +853,7 @@ fn number(s: &str) -> Option<(f64, usize)> {
     }
     // A legacy octal integer (`070`, Annex B; not `08`, decimal).
     if b[0] == b'0' && n > 1 && b[1..n].iter().all(|d| (b'0'..=b'7').contains(d)) {
-        let v = s[1..n].bytes().fold(0.0, |v, d| v * 8.0 + (d - b'0') as f64);
+        let v = crate::math::integer_of_digits(s[1..n].bytes().map(|d| (d - b'0') as u32), 8);
         return (!s[n..].starts_with(is_ident_part)).then_some((v, n));
     }
     if n < b.len() && b[n] == b'.' {

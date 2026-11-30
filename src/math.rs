@@ -1255,6 +1255,37 @@ pub fn pow(x: f64, y: f64) -> f64 {
     pow_exp(ehi, elo, sign_bias)
 }
 
+/// The integer that `digits` (most significant first, each below `radix`)
+/// write in base `radix`, rounded once to the nearest double (ties to
+/// even), as a literal's and StringToNumber's value is (§12.9.3, §7.1.4.1.1)
+/// and `parseInt`'s must be for radix 2, 4, 8, 16 and 32 (§19.2.5 step 16).
+/// Other radixes, which `parseInt` may approximate, are folded digit by
+/// digit, exact below 2^53. (Decimal digits past that are the decimal
+/// parser's: see `builtins::parse_int`.)
+pub fn integer_of_digits(digits: impl IntoIterator<Item = u32>, radix: u32) -> f64 {
+    if radix.is_power_of_two() {
+        let bits = radix.trailing_zeros();
+        // A prefix of the bits, at least 60 once that many are seen (more
+        // than the 54 the rounding reads), the bits past it dropped (`exp`
+        // of them), whether any of those is set (`sticky`).
+        let (mut m, mut exp, mut sticky) = (0u64, 0i32, false);
+        for d in digits {
+            if m >> (64 - bits) == 0 {
+                m = m << bits | d as u64;
+            } else {
+                exp = exp.saturating_add(bits as i32);
+                sticky |= d != 0;
+            }
+        }
+        // (A set bit far below the rounding position: past a tie, if any
+        // dropped bit is set. `u64 as f64` rounds to nearest, ties to even;
+        // the scaling is exact, or overflows as the rounded value would.)
+        return scalbn((m | sticky as u64) as f64, exp.min(2000));
+    }
+    // (Exact while below 2^53.)
+    digits.into_iter().fold(0.0, |x, d| x * radix as f64 + d as f64)
+}
+
 /// `d` rounded to the nearest IEEE binary16 (ties to even), as its bits:
 /// what a `Float16Array` stores and `Math.f16round` rounds to. NaN is the
 /// canonical quiet NaN.
@@ -1298,6 +1329,19 @@ pub fn f16_value(h: u16) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A power-of-two radix's digits past 2^31 bits drop more bits than an
+    /// `i32` counts: still Infinity, not 0 from a count that wrapped (nor
+    /// a debug build's overflow panic). 2^29 + 100 hex digits, as
+    /// `parseInt` of a string of that length takes them.
+    #[test]
+    fn many_dropped_bits_still_overflow() {
+        let digits = std::iter::once(1).chain(std::iter::repeat_n(0, (1 << 29) + 100));
+        assert_eq!(integer_of_digits(digits, 16), f64::INFINITY);
+        let digits = std::iter::once(1).chain(std::iter::repeat_n(0, (1 << 28) + 100));
+        assert_eq!(integer_of_digits(digits, 32), f64::INFINITY);
+        assert_eq!(integer_of_digits([1, 0, 0], 16), 256.0);
+    }
 
     /// Node's (V8's) results, as bits, on x86-64: every reduction path of
     /// the trigonometry (none, +-1, medium, large), the tie in `exp(1)`,

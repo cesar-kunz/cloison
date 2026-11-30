@@ -2117,15 +2117,14 @@ fn parse_int(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     }
     let digit = |c: u16| char::from_u32(c as u32).and_then(|c| c.to_digit(radix));
     let start = i;
-    let mut x = 0.0f64;
-    while i < u.len() {
-        let Some(d) = digit(u[i]) else { break };
-        x = x * radix as f64 + d as f64;
+    while i < u.len() && digit(u[i]).is_some() {
         i += 1;
     }
     if i == start {
         return Ok(Value::from_f64(f64::NAN));
     }
+    // (Rounded once for a power-of-two radix: see `integer_of_digits`.)
+    let mut x = crate::math::integer_of_digits(u[start..i].iter().filter_map(|&c| digit(c)), radix);
     // Decimal digits past 2^53: the nearest double, as the string says.
     if radix == 10 && x >= 9007199254740992.0 {
         let s = String::from_utf16_lossy(&u[start..i]);

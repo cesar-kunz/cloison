@@ -1304,13 +1304,7 @@ fn run_source_code<'v>(vm: &'v mut Vm, src: &crate::js::lex::Source) -> Result<F
 }
 
 fn run_source_code_raw(vm: &mut Vm, src: &crate::js::lex::Source) -> Result<Value> {
-    let module = crate::js::compile_script_lazy_source(src).map_err(|e| {
-        if e.contains("unsupported") {
-            Error(format!("unsupported: in eval'd code: {e}"), None, 0)
-        } else {
-            Error(format!("SyntaxError: {e}"), None, 0)
-        }
-    })?;
+    let module = crate::js::compile_script_lazy_source(src).map_err(crate::intrinsics::eval_error)?;
     let code = vm.load(module);
     crate::interp::run_script_at(vm, code)
 }

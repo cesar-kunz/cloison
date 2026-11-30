@@ -129,7 +129,10 @@ fn generate_from<'p>(
         let mut failed = None;
         for (i, e, expression) in pass.full {
             let next = match spilled.get(&i) {
-                Some(Spill::All) => {
+                // (The script's, the last of its variables in a scope
+                // object then, as a function's past the registers.)
+                Some(Spill::All) if i == 0 => Spill::Overflow,
+                Some(Spill::All | Spill::Overflow) => {
                     failed = Some(failed.map_or(i, |f: usize| f.min(i)));
                     continue;
                 }
@@ -155,6 +158,10 @@ enum Spill {
     Captured,
     /// All of them, of every loop.
     All,
+    /// The script's (or `eval` code's), when even so they don't fit: the
+    /// last of its variables in a scope object, as a function's past the
+    /// registers (see `generate_with`).
+    Overflow,
 }
 
 /// Whether function `i` is inside one of the functions in `full` (see
@@ -229,12 +236,14 @@ fn generate_with<'p>(
     let mut overflow: Vec<Vec<&str>> = vec![Vec::new(); p.functions.len()];
     // Its variables in another's register (see below), with that one.
     let mut shared: Vec<Vec<(&str, &str)>> = vec![Vec::new(); p.functions.len()];
-    // (The script's own variables are all in registers: if they don't
-    // fit, so its loops', see below.)
-    if let Some(&how) = spilled.get(&0) {
+    // (The script's own variables, its block-scoped ones, in registers:
+    // if they don't fit, so its loops', see below; if even then they
+    // don't, the last in a scope object, as a function's.)
+    let top_overflows = spilled.get(&0) == Some(&Spill::Overflow) && decls[0].len() > LOCAL_REGS;
+    if let Some(&how) = spilled.get(&0).filter(|_| !top_overflows) {
         let regs = decls[0].len();
         let mut nests = loop_lexicals(p, 0, how == Spill::Captured);
-        let over = |_, placed, objects| how == Spill::All || regs - placed + objects > LOCAL_REGS;
+        let over = |_, placed, objects| how != Spill::Captured || regs - placed + objects > LOCAL_REGS;
         loop_boxes[0].take(p, &mut nests, false, over)?;
         let lb = &loop_boxes[0];
         decls[0].retain(|n| !lb.vars.contains_key(n));
@@ -242,8 +251,8 @@ fn generate_with<'p>(
         shared[0].extend(lb.vars.iter().map(|(&n, &r)| (n, r)));
         boxed[0].extend(lb.vars.keys().copied());
     }
-    for i in 1..p.functions.len() {
-        if p.functions[i].has_eval || p.functions[i].generator || p.functions[i].is_async {
+    for i in (if top_overflows { 0 } else { 1 })..p.functions.len() {
+        if i != 0 && (p.functions[i].has_eval || p.functions[i].generator || p.functions[i].is_async) {
             // Its parameters and `var`s in its scope object, where direct
             // `eval`'s code finds them (block-scoped ones, and the parser's,
             // stay in registers; but a module's own, which other modules
@@ -303,6 +312,9 @@ fn generate_with<'p>(
                 .iter()
                 .copied()
                 .filter(|&n| n == "arguments" || (f.binds_name && f.name.as_deref() == Some(n)))
+                // (The script's hidden ones, some set before its scope
+                // object is made: an `eval`'s `%e2`.)
+                .chain(decls[i][params..].iter().copied().filter(|n| i == 0 && n.starts_with('%')))
                 .collect();
             let mut d: Vec<&str> = decls[i][..params].to_vec();
             d.push(ENV);
@@ -880,7 +892,7 @@ fn upvalue_sources(p: &Program, decls: &[Decls], scopes: &Scopes, i: usize) -> R
             }
         })
         .map(|n| match decls[parent].position(n) {
-            Some(k) if parent != 0 || script_local(p, n) => match u8::try_from(k + 1) {
+            Some(k) if parent != 0 || script_local(p, n) || n == ENV => match u8::try_from(k + 1) {
                 Ok(r) => Ok((true, r as u32)),
                 Err(_) => unsupported(pos, "more variables than registers"),
             },
@@ -1130,7 +1142,8 @@ fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Vec<&'a str>]) 
             let mut name = p.imports.get(name).map_or(name, |imp| &*imp.holder);
             let mut env_of = None;
             let mut j = p.functions[i].parent;
-            while let Some(k) = j.filter(|&k| k != 0) {
+            // (The script's too, if some are in its scope object.)
+            while let Some(k) = j.filter(|&k| k != 0 || !overflow[0].is_empty()) {
                 if decls[i].contains(&name) {
                     break;
                 }
@@ -2672,18 +2685,14 @@ impl<'a> Gen<'a> {
         eval: bool,
     ) -> Self {
         let f = &p.functions[index];
-        // The script's names are globals. (A register past 255 wraps: such
-        // a function is refused, see `Gen::function`.)
-        let mut locals: HashMap<&str, u8> = if index == 0 {
-            decls[0].iter().enumerate().map(|(i, &n)| (n, (i + 1) as u8)).collect()
-        } else {
-            decls[index]
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| !overflow.contains(n))
-                .map(|(i, &n)| (n, (i + 1) as u8))
-                .collect()
-        };
+        // (The script's `var`s are globals. A register past 255 wraps:
+        // such a function is refused, see `Gen::function`.)
+        let mut locals: HashMap<&str, u8> = decls[index]
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !overflow.contains(n))
+            .map(|(i, &n)| (n, (i + 1) as u8))
+            .collect();
         // (Not a loop's scope object's: no register is the variable.)
         for &(n, with) in decls[index].shared.iter().filter(|s| !loop_boxes.vars.contains_key(s.0)) {
             locals.insert(n, locals[with]);
@@ -2692,11 +2701,7 @@ impl<'a> Gen<'a> {
         // may be parameters, at the start.)
         // (A name may be declared twice, as a hidden variable and as what
         // binds it, a `catch`'s: its registers are counted, not the names.)
-        let temp = if index == 0 {
-            1 + decls[0].len()
-        } else {
-            1 + decls[index].iter().rposition(|n| !overflow.contains(n)).map_or(0, |k| k + 1)
-        };
+        let temp = 1 + decls[index].iter().rposition(|n| !overflow.contains(n)).map_or(0, |k| k + 1);
         Gen {
             p,
             decls,
@@ -4330,7 +4335,7 @@ impl<'a> Gen<'a> {
         // that object's register (an upvalue).
         let mut f = self.f.parent;
         // (The script's variables too, if a loop's scope object has some.)
-        while let Some(k) = f.filter(|&k| k != 0 || !self.boxed[0].is_empty()) {
+        while let Some(k) = f.filter(|&k| k != 0 || !self.boxed[0].is_empty() || !self.overflows[0].is_empty()) {
             if self.decls[k].position(name).is_some() {
                 // (In its scope object: see `generate`.)
                 if self.overflows[k].contains(&name) {
@@ -6168,8 +6173,13 @@ impl<'a> Gen<'a> {
                         continue;
                     }
                     let mut boxed = k.is_some_and(|j| self.boxed[j].contains(&b.1));
-                    // (A module's own, in its scope object: that its box.)
-                    if self.p.lexicals.get(b.1).is_some_and(|l| l.module_top) {
+                    // (A module's own, in its scope object: that its box.
+                    // So a script's block-scoped one past its registers,
+                    // in its scope object (see `generate_with`): kept a
+                    // binding with its kind, the `const`'s and the dead
+                    // zone's checks.)
+                    let script_spilled = k == Some(0) && self.overflows[0].contains(&b.1);
+                    if script_spilled || self.p.lexicals.get(b.1).is_some_and(|l| l.module_top) {
                         let env = match var {
                             Var::Scope(_) => Some(ENV),
                             Var::ScopeUpvalue(u) => Some(self.scopes.upvalues[self.index][u as usize]),

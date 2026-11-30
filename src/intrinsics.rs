@@ -1415,10 +1415,13 @@ fn strict_eval(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     crate::builtins::global_eval(vm, u, true).map(Fresh::take)
 }
 
-/// An `eval`'s compile error, thrown.
+/// An `eval`'s compile error (or `Function`'s, or a lazily compiled
+/// function's), thrown: a `SyntaxError`, or a `RangeError` for code past
+/// what the compiler supports (its limits: an Error object all the same,
+/// as engines throw for theirs).
 pub(crate) fn eval_error(e: String) -> Error {
     if e.contains("unsupported") {
-        Error(format!("unsupported: in eval'd code: {e}"), None, 0)
+        Error(format!("RangeError: {e}"), None, 0)
     } else {
         Error(format!("SyntaxError: {e}"), None, 0)
     }

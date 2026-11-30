@@ -3088,7 +3088,7 @@ fn registers_filled(boxed: bool) -> String {
 /// the registers: with 170 or 230 other block-scoped variables, a loop's
 /// stay in registers (a script makes no object), and 33 nested loops fit beside
 /// 165 (more than there are registers for scope objects by depth). With
-/// more other variables than registers, the refusal is the one it was.
+/// more other variables than registers, a script's are in a scope object.
 #[test]
 fn loop_scope_objects_only_when_registers_run_out() {
     let lets = |n: usize| format!("{{ let {}; }}", (0..n).map(|i| format!("b{i}")).collect::<Vec<_>>().join(", "));
@@ -3113,8 +3113,11 @@ fn loop_scope_objects_only_when_registers_run_out() {
     let open: String =
         (0..33).map(|i| format!("for (let j{i} = 0; j{i} < 1; j{i}++) {{ fs.push(() => j{i}); ")).collect();
     assert_eq!(value(&format!("{}\nvar fs = []; {open}{} fs.length;", lets(165), "}".repeat(33))), "33");
-    let e = compile_error(&format!("{}\n{body}\n{end}", lets(300)));
-    assert!(e.contains("unsupported: more variables than registers"), "{e}");
+    // (A script's past even those: the last of them in a scope object,
+    // as a function's.)
+    let past = format!("{}\n{body}\n{end}", lets(300));
+    assert!(objects(&past));
+    assert_eq!(value(&past), "0,3,6");
 }
 
 /// A script, a function with a direct `eval` and a generator whose

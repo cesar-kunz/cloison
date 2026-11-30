@@ -7730,13 +7730,8 @@ impl Vm {
     /// thrown at its call, and it stays a stub.
     pub(crate) fn compile_lazy(&mut self, code: *const Code) -> Result<()> {
         let c = code.live();
-        let mut module = crate::js::compile_lazy(c.lazy.as_ref().expect("a stub")).map_err(|e| {
-            if e.contains("unsupported") {
-                Error(format!("unsupported: in eval'd code: {e}"), None, 0)
-            } else {
-                Error(format!("SyntaxError: {e}"), None, 0)
-            }
-        })?;
+        let mut module =
+            crate::js::compile_lazy(c.lazy.as_ref().expect("a stub")).map_err(crate::intrinsics::eval_error)?;
         debug_assert_eq!(module.script, 0);
         module.functions[0].name = c.name.clone();
         self.load_functions(module, Some(code));

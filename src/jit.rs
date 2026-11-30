@@ -4539,9 +4539,21 @@ fn rel_code(op: Op) -> i32 {
 /// Whether a value of type `t` is an object other than a string: two such
 /// are equal (`==` or `===`) only if they are the same object.
 fn identity_ty(t: Ty) -> bool {
-    t.shape().is_some_and(|s| {
-        !matches!(unsafe { (*(s as *const Shape)).class }, crate::object::Class::String | crate::object::Class::BigInt)
-    })
+    ty_class(t).is_some_and(|c| !matches!(c, Class::String | Class::BigInt))
+}
+
+/// The class of cells of type `t`, if its shape says.
+fn ty_class(t: Ty) -> Option<Class> {
+    t.shape().map(|s| unsafe { (*(s as *const Shape)).class })
+}
+
+/// Whether `a OP b` (`op` `===` or `==`) is the identity of its operands,
+/// of types `a` and `b`: both of [`identity_ty`], and for `==` not a symbol
+/// and an object, which converts to a primitive (IsLooselyEqual steps
+/// 11-12: the symbol it may return is equal).
+fn identity_test(op: Op, a: Ty, b: Ty) -> bool {
+    let symbol = |t: Ty| ty_class(t) == Some(Class::Symbol);
+    identity_ty(a) && identity_ty(b) && (op == Op::TestStrictEqual || symbol(a) == symbol(b))
 }
 
 /// Whether every typed array's `length` is %TypedArray%.prototype's builtin
@@ -5106,7 +5118,7 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 return Sel { ops: Some((rel_code(insn.op), 0, 0)), ..Sel::new("test_rel", "", out) };
             }
         }
-        Op::TestStrictEqual | Op::TestEqual if identity_ty(st.acc) && identity_ty(reg) => {
+        Op::TestStrictEqual | Op::TestEqual if identity_test(insn.op, st.acc, reg) => {
             out.acc = Any;
             ("test_id", "")
         }
@@ -8396,7 +8408,7 @@ impl Fusion<'_> {
         let mut steps = Vec::new();
         let name = match insns[i].op {
             Op::TestEqual | Op::TestStrictEqual
-                if identity_ty(st.acc) && identity_ty(st.regs[insns[i].reg as usize]) =>
+                if identity_test(insns[i].op, st.acc, st.regs[insns[i].reg as usize]) =>
             {
                 let loc = self.homes[insns[i].reg as usize].loc();
                 format!("tid_{pol}_{loc}")

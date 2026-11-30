@@ -3411,7 +3411,7 @@ impl<'a> Parser<'_, 'a, '_> {
             }
             // (`arguments` and the function's own name, outside its
             // parameters' scope: the body's only where it declares them,
-            // a block's function too, Annex B.3.2.1.)
+            // a block's function with an Annex B `var` too, B.3.2.1.)
             if (&*n == "arguments" || Some(&n) == own.as_ref()) && !any.contains(&n) {
                 continue;
             }

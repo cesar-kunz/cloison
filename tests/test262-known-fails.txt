@@ -1,5 +1,9 @@
 # test262 d53ebc8b1931d9f1541e43d59650776e4b766248
 # The tests under test/ that fail; see scripts/test262-check.py.
+# annexB/language/function-code/block-decl-func-skip-arguments.js predates
+# the current spec (since ES2018, B.3.2.1 hoists a block function named
+# arguments): it fails on purpose, as in sm, jsc and v8 (tc39/test262
+# pull request 5112 corrects it).
 annexB/built-ins/Array/from/iterator-method-emulates-undefined.js
 annexB/built-ins/Object/is/emulates-undefined.js
 annexB/built-ins/String/prototype/match/custom-matcher-emulates-undefined.js

@@ -7283,14 +7283,18 @@ impl<'a> Gen<'a> {
         self.star(received);
         self.lda_smi(0);
         self.star(mode);
+        // (`[generator, result]` for `delegate_yield`.)
+        let gen_copy = self.alloc(pos)?;
         let result = self.alloc(pos)?;
+        self.mov(g, gen_copy);
         let (top, done) = (self.loop_label(), self.label());
         self.bind(top);
         self.intrinsic("delegate_step", it, 3);
         self.star(result);
         self.intrinsic("delegate_done", result, 1);
         self.jump_if(Jmp::True, done);
-        self.named(Op::GetNamed, result, "value");
+        // (The inner result yielded as it is, its `value` unread.)
+        self.intrinsic("delegate_yield", gen_copy, 2);
         self.emit(Op::Yield, &[Arg::Reg(g)]);
         self.acc = Acc::default();
         self.reachable = true;

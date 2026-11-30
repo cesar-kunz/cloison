@@ -70,6 +70,7 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("generator_mode", generator_mode),
     ("delegate_step", delegate_step),
     ("delegate_done", delegate_done),
+    ("delegate_yield", |vm, a| Ok(crate::generator::yield_as_is(vm, a[0], a[1]))),
     ("throw_delete", throw_delete),
     ("throw_super_delete", throw_super_delete),
     ("exp", exp),

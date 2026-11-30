@@ -173,11 +173,32 @@ pub(crate) unsafe fn suspend(vm: &mut Vm, g: Value, regs: *mut Value, code: *con
 }
 
 /// Resume generator `g` (`mode` [`NEXT`]…, with `v`): the iterator
-/// result.
+/// result (the one it yields, from a `yield*`: see [`yield_as_is`]).
 #[inline(always)]
 fn resume<'v>(vm: &'v mut Vm, g: Value, v: Value, mode: i32, what: &str) -> Result<Fresh<'v>> {
     let (out, done) = resume_done(vm, g, v, mode, what)?;
+    if !done
+        && let Some(st) = state_of(g)
+        && get(vm, st, AS_IS) == Value::TRUE
+    {
+        set(vm, st, AS_IS, Value::UNDEFINED);
+        return Ok(Fresh::new(out));
+    }
     crate::symbol::iter_result(vm, out, done)
+}
+
+/// A sync generator's cell (an async function's promise's) set while it
+/// yields an iterator result as it is (see [`yield_as_is`]).
+const AS_IS: i32 = 5;
+
+/// Sync generator `g` to yield inner iterator result `result` as it is
+/// (`yield*`'s GeneratorYield(innerResult), ECMA-262 15.5.5 step
+/// 7.a.vi): `result`, for its `yield`.
+pub(crate) fn yield_as_is(vm: &mut Vm, g: Value, result: Value) -> Value {
+    if let Some(st) = state_of(g) {
+        set(vm, st, AS_IS, Value::TRUE);
+    }
+    result
 }
 
 /// [`resume`]'s value and whether the generator is done.

@@ -763,6 +763,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 if !self.frames.last().unwrap().body {
                     self.block_function(f);
                 } else {
+                    self.check_body_function(f)?;
                     self.body_function(f);
                 }
                 StmtKind::Function(f)
@@ -775,6 +776,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 if !self.frames.last().unwrap().body {
                     self.block_function(f);
                 } else {
+                    self.check_body_function(f)?;
                     self.body_function(f);
                 }
                 StmtKind::Function(f)
@@ -3756,6 +3758,24 @@ impl<'a> Parser<'_, 'a, '_> {
         }
     }
 
+    /// Function declaration `f` directly in a body (a script's, a
+    /// function's): an error if a block-scoped declaration there has its
+    /// name, which is one of the body's `var`s (ECMA-262 16.1.1, 15.2.1:
+    /// LexicallyDeclaredNames against VarDeclaredNames).
+    fn check_body_function(&self, f: usize) -> R<()> {
+        if self.collect {
+            return Ok(());
+        }
+        let name = self.functions[f].name.as_ref().unwrap();
+        let key = self.frames.last().unwrap().key;
+        let lexical =
+            |&(ref n, k): &(Name, u8)| n == name && k != BLOCK_FUNCTION && k != BLOCK_OTHER_FUNCTION && k != CATCH;
+        if self.table.decls.get(&key).is_some_and(|ds| ds.iter().any(lexical)) {
+            return Err(Error::new(self.functions[f].pos as usize, format!("`{name}` has already been declared")));
+        }
+        Ok(())
+    }
+
     /// A function declared in a body whose `var`s are renamed apart (see
     /// `push_body_vars`): bound by its new name, made where the body starts.
     fn body_function(&mut self, f: usize) {
@@ -4029,6 +4049,16 @@ impl<'a> Parser<'_, 'a, '_> {
                     field_stmts.push(stmt);
                 }
                 continue;
+            }
+            // (ECMA-262 15.7.1: a static method named `prototype`, and a
+            // getter, setter, generator or async method `constructor`.)
+            if let PropKey::Name(n) = &key {
+                if is_static && &**n == "prototype" {
+                    return self.err("a static method named `prototype`");
+                }
+                if !is_static && &**n == "constructor" && (kind != 0 || generator || is_async) {
+                    return self.err("a class constructor that is a getter, a setter, a generator or async");
+                }
             }
             let is_ctor = !is_static && kind == 0 && matches!(&key, PropKey::Name(n) if &**n == "constructor");
             if is_ctor {

@@ -254,6 +254,10 @@ fn generate_with<'p>(
             let params = f.params.len();
             let mut d: Vec<&str> = decls[i][..params].to_vec();
             d.push(ENV);
+            // (Its body's, if apart: see `split_env`.)
+            if split_env(p, i) {
+                d.push(BODY_ENV);
+            }
             let rest: Vec<&str> = decls[i][params..].iter().copied().filter(|&n| n != ENV).collect();
             // (A function expression's own name, immutable, stays apart:
             // not a parameter, `var` or `arguments` that shadows it.)
@@ -638,6 +642,46 @@ fn index(i: usize) -> u32 {
 /// The name of the register holding a function's scope object.
 const ENV: &str = "%env";
 
+/// The name of the register holding the second scope object of a function
+/// that keeps its body's `var`s apart (see [`split_env`]).
+const BODY_ENV: &str = "%benv";
+
+/// The variable holding that object, which the code of the function's body
+/// (the functions in it too) looks names up in first, before the
+/// parameters' (`EVAL_SCOPE`), as in a `with`'s object (see `Gen::new`).
+const EVAL_BODY: &str = "%evalbody";
+
+/// Whether function `i` keeps its body's `var`s in a scope object of their
+/// own (`BODY_ENV`), apart from its parameters': one with a direct `eval`
+/// and parameter statements (defaults, patterns), whose parameter list
+/// sees neither the body's `var`s nor those its `eval`s declare, nor the
+/// body those of an `eval` in the parameter list but through the
+/// parameters' scope (FunctionDeclarationInstantiation steps 20 and 28:
+/// env, varEnv). Its body's `var`s are the parser's renamed ones (see
+/// `Program::body_vars`).
+fn split_env(p: &Program, i: usize) -> bool {
+    let f = &p.functions[i];
+    i != 0 && f.has_eval && f.param_stmts > 0 && !f.module
+}
+
+/// Whether variable `n` of function `i`'s is in its body's scope object.
+fn in_body_env(p: &Program, i: usize, n: &str) -> bool {
+    split_env(p, i) && p.body_vars.contains_key(n)
+}
+
+/// Whether function `i`, made in function `e` (at any depth), is made in
+/// its body, not its parameter list.
+fn in_body(p: &Program, i: usize, e: usize) -> bool {
+    let mut child = i;
+    while let Some(k) = p.functions[child].parent {
+        if k == e {
+            return !in_param_list(p, child, e);
+        }
+        child = k;
+    }
+    false
+}
+
 /// The name an enclosing function's scope object is passed down under,
 /// by that function's depth (see [`depth`]), where a function between has
 /// a scope object of its own (one with many variables, an async
@@ -649,6 +693,21 @@ const ENV: &str = "%env";
 /// object down under, and read the variables in it from another scope
 /// object, as `undefined`.
 fn outer_env(depth: usize) -> &'static str {
+    outer_name(depth, false)
+}
+
+/// [`outer_env`] for a body's scope object (`BODY_ENV`).
+fn outer_body_env(depth: usize) -> &'static str {
+    outer_name(depth, true)
+}
+
+fn outer_name(depth: usize, body: bool) -> &'static str {
+    const BODY: [&str; 32] = [
+        "%benv^0", "%benv^1", "%benv^2", "%benv^3", "%benv^4", "%benv^5", "%benv^6", "%benv^7", "%benv^8", "%benv^9",
+        "%benv^10", "%benv^11", "%benv^12", "%benv^13", "%benv^14", "%benv^15", "%benv^16", "%benv^17", "%benv^18",
+        "%benv^19", "%benv^20", "%benv^21", "%benv^22", "%benv^23", "%benv^24", "%benv^25", "%benv^26", "%benv^27",
+        "%benv^28", "%benv^29", "%benv^30", "%benv^31",
+    ];
     const NAMES: [&str; 32] = [
         "%env^0", "%env^1", "%env^2", "%env^3", "%env^4", "%env^5", "%env^6", "%env^7", "%env^8", "%env^9", "%env^10",
         "%env^11", "%env^12", "%env^13", "%env^14", "%env^15", "%env^16", "%env^17", "%env^18", "%env^19", "%env^20",
@@ -656,15 +715,17 @@ fn outer_env(depth: usize) -> &'static str {
         "%env^31",
     ];
     static DEEPER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    if let Some(&name) = NAMES.get(depth) {
+    static DEEPER_BODY: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let (names, deeper, prefix) = if body { (&BODY, &DEEPER_BODY, "%benv^") } else { (&NAMES, &DEEPER, "%env^") };
+    if let Some(&name) = names.get(depth) {
         return name;
     }
-    let mut deeper = DEEPER.lock().unwrap_or_else(|e| e.into_inner());
-    while deeper.len() <= depth - NAMES.len() {
-        let name = format!("%env^{}", NAMES.len() + deeper.len());
+    let mut deeper = deeper.lock().unwrap_or_else(|e| e.into_inner());
+    while deeper.len() <= depth - names.len() {
+        let name = format!("{prefix}{}", names.len() + deeper.len());
         deeper.push(Box::leak(name.into_boxed_str()));
     }
-    deeper[depth - NAMES.len()]
+    deeper[depth - names.len()]
 }
 
 /// How many functions enclose function `i`.
@@ -804,7 +865,19 @@ fn upvalue_sources(p: &Program, decls: &[Decls], scopes: &Scopes, i: usize) -> R
         .iter()
         .map(|&n| {
             // (The parent's own scope object, passed down under its depth.)
-            if outer_env(depth(p, parent)) == n { ENV } else { n }
+            let d = depth(p, parent);
+            if outer_env(d) == n {
+                ENV
+            } else if outer_body_env(d) == n {
+                BODY_ENV
+            } else if n.starts_with(EVAL_SCOPE) && outer_eval(d, false) == n {
+                // (And its `eval`s' scope objects: see `eval_scopes`.)
+                EVAL_SCOPE
+            } else if n.starts_with(EVAL_BODY) && outer_eval(d, true) == n {
+                EVAL_BODY
+            } else {
+                n
+            }
         })
         .map(|n| match decls[parent].position(n) {
             Some(k) if parent != 0 || script_local(p, n) => match u8::try_from(k + 1) {
@@ -864,17 +937,47 @@ const GEN: &str = "%gen";
 /// the functions in it look names up in first (see `Gen::new`).
 const EVAL_SCOPE: &str = "%evalscope";
 
-/// The nearest function enclosing function `i` (itself included, but not
-/// the script) that calls `eval` directly.
-fn eval_scope(p: &Program, i: usize) -> Option<usize> {
-    let mut k = Some(i);
-    while let Some(j) = k.filter(|&j| j != 0) {
-        if p.functions[j].has_eval {
-            return Some(j);
+/// The functions enclosing function `i` (not itself, nor the script) that
+/// call `eval` directly, outermost first, each with the variables holding
+/// the scope objects of its `eval`s that `i`'s code looks names up in, as
+/// in a `with`'s (see `Gen::new`): its parameters' (`EVAL_SCOPE`), and its
+/// body's, if apart, for `i` made in its body (`EVAL_BODY`, see
+/// [`split_env`]). The nearest's under those names; one a function between
+/// (or `i`) has its own of, under its depth's (see [`outer_eval`]), passed
+/// down to `i` (see `upvalues`).
+fn eval_scopes(p: &Program, i: usize) -> Vec<(usize, &'static str, Option<&'static str>)> {
+    let mut out = Vec::new();
+    let mut shadowed = p.functions[i].has_eval;
+    let mut k = p.functions[i].parent;
+    while let Some(e) = k.filter(|&e| e != 0) {
+        if p.functions[e].has_eval {
+            let body = split_env(p, e) && in_body(p, i, e);
+            let names = if shadowed {
+                (outer_eval(depth(p, e), false), outer_eval(depth(p, e), true))
+            } else {
+                (EVAL_SCOPE, EVAL_BODY)
+            };
+            out.push((e, names.0, body.then_some(names.1)));
+            shadowed = true;
         }
-        k = p.functions[j].parent;
+        k = p.functions[e].parent;
     }
-    None
+    out.reverse();
+    out
+}
+
+/// The name a scope object of the direct `eval`s of the function at depth
+/// `depth` is passed down under (its body's, with `body`), past functions
+/// with their own (see [`eval_scopes`]).
+fn outer_eval(depth: usize, body: bool) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<[&'static str; 2]>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    while names.len() <= depth {
+        let d = names.len();
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        names.push([leak(format!("{EVAL_SCOPE}^{d}")), leak(format!("{EVAL_BODY}^{d}"))]);
+    }
+    names[depth][usize::from(body)]
 }
 
 /// Whether function `child`, made in function `j`, is made in its
@@ -990,8 +1093,26 @@ fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Vec<&'a str>]) 
         }
         // (In a direct `eval`'s function: its scope object, and an arrow's
         // `this` for the `eval`.)
-        if eval_scope(p, i).is_some_and(|k| k != i) {
-            refs.push(EVAL_SCOPE);
+        // (Those of every enclosing one, each from its function down: see
+        // `eval_scopes`.)
+        for (e, scope, body) in eval_scopes(p, i) {
+            for (name, own) in [(Some(scope), EVAL_SCOPE), (body, EVAL_BODY)] {
+                let Some(name) = name else { continue };
+                if name == own {
+                    refs.push(name);
+                    continue;
+                }
+                let mut j = Some(i);
+                while let Some(m) = j.filter(|&m| m != e) {
+                    if !upvalues[m].contains(&name) {
+                        upvalues[m].push(name);
+                    }
+                    j = p.functions[m].parent;
+                }
+                if !captured[e].contains(&own) {
+                    captured[e].push(own);
+                }
+            }
         }
         // (Not one in an `eval`'s code reading its caller's `this` binding:
         // see `ast::EVAL_LIVE_THIS`.)
@@ -1015,8 +1136,10 @@ fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Vec<&'a str>]) 
                 }
                 if decls[k].contains(&name) {
                     if overflow[k].contains(&name) {
-                        name = ENV;
-                        env_of = Some(k);
+                        // (Its body's `var` in its body's: see `split_env`.)
+                        let body = in_body_env(p, k, name);
+                        name = if body { BODY_ENV } else { ENV };
+                        env_of = Some((k, body));
                     }
                     break;
                 }
@@ -1026,7 +1149,7 @@ fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Vec<&'a str>]) 
             // async function's or a generator's, of the same name: from `k`
             // down, unless a function between has one too, which can't pass
             // it on under that name.)
-            if let Some(k) = env_of {
+            if let Some((k, body)) = env_of {
                 let mut chain = vec![i];
                 let mut j = p.functions[i].parent;
                 while let Some(m) = j.filter(|&m| m != k) {
@@ -1034,15 +1157,18 @@ fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Vec<&'a str>]) 
                     j = p.functions[m].parent;
                 }
                 // (Under another name where a function between has its own.)
-                let env =
-                    if chain[1..].iter().any(|&m| decls[m].contains(&ENV)) { outer_env(depth(p, k)) } else { ENV };
+                let env = if chain[1..].iter().any(|&m| decls[m].contains(&name)) {
+                    outer_name(depth(p, k), body)
+                } else {
+                    name
+                };
                 for c in chain {
                     if !upvalues[c].contains(&env) {
                         upvalues[c].push(env);
                     }
                 }
-                if !captured[k].contains(&ENV) {
-                    captured[k].push(ENV);
+                if !captured[k].contains(&name) {
+                    captured[k].push(name);
                 }
                 continue;
             }
@@ -1345,6 +1471,9 @@ fn declarations<'a>(p: &'a Program<'_>, f: usize) -> Vec<&'a str> {
     }
     if p.functions[f].has_eval && f != 0 {
         out.push(EVAL_SCOPE);
+    }
+    if split_env(p, f) {
+        out.push(EVAL_BODY);
     }
     if p.functions[f].generator || p.functions[f].is_async {
         out.push(GEN);
@@ -2605,12 +2734,23 @@ impl<'a> Gen<'a> {
             compound_keys: Vec::new(),
             in_try: 0,
             // (A direct `eval`'s function: its scope object first, as a
-            // `with`'s, for the names the eval'd code may declare.)
+            // `with`'s, for the names the eval'd code may declare; those of
+            // each enclosing one, where it is among the `with`s: see
+            // `eval_scopes`. Its body's inside, from its body: see
+            // `split_env`. Its own body's code pushes it at its start.)
             withs: {
                 let mut w = f.withs.clone();
-                if let Some(k) = eval_scope(p, index) {
-                    let at = p.functions[k].withs.len().min(w.len());
-                    w.insert(at, EVAL_SCOPE.into());
+                let mut added = 0;
+                for (k, scope, body) in eval_scopes(p, index) {
+                    let at = (p.functions[k].withs.len() + added).min(w.len());
+                    w.insert(at, scope.into());
+                    if let Some(body) = body {
+                        w.insert(at + 1, body.into());
+                    }
+                    added += 1 + usize::from(body.is_some());
+                }
+                if f.has_eval && index != 0 {
+                    w.push(EVAL_SCOPE.into());
                 }
                 w
             },
@@ -2763,10 +2903,23 @@ impl<'a> Gen<'a> {
                 self.emit(Op::CreateObject, &[Arg::Count(cap), ic]);
             }
             self.star(env);
+            // (Its body's, apart: see `split_env`.)
+            let body_env = split_env(self.p, self.index).then(|| self.locals[BODY_ENV]);
+            if let Some(b) = body_env {
+                let cap = self.overflow.iter().filter(|n| in_body_env(self.p, self.index, n)).count();
+                self.lda_smi(cap.min(crate::vm::MAX_INLINE_CAPACITY as usize) as i32);
+                self.star(b);
+                self.intrinsic("null_object", b, 1);
+                self.star(b);
+            }
             if has_eval {
                 let withs = std::mem::take(&mut self.withs);
                 self.ldar(env);
-                let r = self.store_raw(EVAL_SCOPE, self.f.pos);
+                let mut r = self.store_raw(EVAL_SCOPE, self.f.pos);
+                if let (Some(b), true) = (body_env, r.is_ok()) {
+                    self.ldar(b);
+                    r = self.store_raw(EVAL_BODY, self.f.pos);
+                }
                 self.withs = withs;
                 r?;
                 // (Its `new.target`, which the `eval`'s code reads there:
@@ -2784,6 +2937,10 @@ impl<'a> Gen<'a> {
                     None => self.emit(Op::LdaUndefined, &[]),
                 }
                 if has_eval {
+                    let env = match body_env {
+                        Some(b) if in_body_env(self.p, self.index, n) => b,
+                        _ => env,
+                    };
                     self.scope_var(env, n)?;
                 } else {
                     self.named(Op::SetNamed, env, &self.env_key(n));
@@ -2979,6 +3136,12 @@ impl<'a> Gen<'a> {
                 }
                 if k == self.f.param_stmts && !held.is_empty() {
                     self.release_params(&mut held, usize::MAX)?;
+                }
+                // (The body's code looks in its own scope object first, if
+                // apart: see `split_env`.)
+                if k == self.f.param_stmts && split_env(self.p, self.index) {
+                    let at = self.withs.iter().position(|w| &**w == EVAL_SCOPE).map_or(self.withs.len(), |k| k + 1);
+                    self.withs.insert(at, EVAL_BODY.into());
                 }
                 self.stmt(s)?;
             }
@@ -3272,7 +3435,9 @@ impl<'a> Gen<'a> {
             let mut k = Some(self.index);
             while let Some(i) = k {
                 if self.decls[i].contains(&name) {
-                    if self.p.shadowed_params.contains(&(i, name.into())) {
+                    // (Not in a scope object apart from its body's `var`
+                    // of the name: see `split_env`.)
+                    if self.p.shadowed_params.contains(&(i, name.into())) && !split_env(self.p, i) {
                         return std::borrow::Cow::Owned(format!("{name}%param"));
                     }
                     break;
@@ -3371,6 +3536,19 @@ impl<'a> Gen<'a> {
     /// block-scoped binding's declaration (counting a direct `eval`'s
     /// function's scope object, see `Gen::new`).
     fn with_skip(&self, name: &str) -> usize {
+        // (No more than there are: a name declared inside them all.)
+        self.with_skip_raw(name).min(self.withs.len())
+    }
+
+    /// How many scope objects of the direct `eval`s of the functions
+    /// enclosing function `i` (not its own) code of function `i` and those
+    /// in it sees (as its `withs`, see `Gen::new`): the parameters' of
+    /// each, and its body's if apart and `i` is made in its body.
+    fn outer_eval_scopes(&self, i: usize) -> usize {
+        eval_scopes(self.p, i).iter().map(|e| 1 + usize::from(e.2.is_some())).sum()
+    }
+
+    fn with_skip_raw(&self, name: &str) -> usize {
         let Some(l) = self.p.lexicals.get(name) else {
             // A function's own variable is closer than the `with`s around
             // the function: those inside it may shadow it. (From its
@@ -3382,19 +3560,32 @@ impl<'a> Gen<'a> {
             // own code, too: the body's `var` has its name in the scope
             // object, and an `eval` can't declare it, being a parameter's:
             // see `Program::shadowed_params`.)
+            // (From the code of a function whose body's `var`s are apart,
+            // see `split_env`, or of one in it: such a `var`, or a
+            // parameter the body declares again, is outside both objects;
+            // a parameter, between them: an `eval` of the body may declare
+            // the name. From its parameter list, only the parameters'
+            // object is around.)
+            // (Past the scope objects of the `eval`s of the functions
+            // enclosing the declaring one: see `eval_scopes`.)
             let (mut child, mut k) = (self.index, Some(self.index));
-            let eval = eval_scope(self.p, self.index);
             while let Some(j) = k.filter(|&j| j != 0) {
                 if self.decls[j].contains(&name) {
                     let f = &self.p.functions[j];
-                    let inner = eval.is_some_and(|e| e != j && eval_scope(self.p, j) == Some(e));
+                    let outer = self.outer_eval_scopes(j);
+                    if f.has_eval && split_env(self.p, j) {
+                        let apart = (in_body_env(self.p, j, name)
+                            || self.p.shadowed_params.contains(&(j, name.into())))
+                            && (child == j || !in_param_list(self.p, child, j));
+                        return f.withs.len() + outer + 1 + usize::from(apart);
+                    }
                     let param = f.has_eval
                         && if child == j {
                             self.p.shadowed_params.contains(&(j, name.into()))
                         } else {
                             in_param_list(self.p, child, j)
                         };
-                    return f.withs.len() + usize::from(inner || param);
+                    return f.withs.len() + outer + usize::from(param);
                 }
                 (child, k) = (j, self.p.functions[j].parent);
             }
@@ -3402,19 +3593,12 @@ impl<'a> Gen<'a> {
             // scopes around the `eval`, its code's first `with`s.)
             return self.p.eval_upvalues.iter().find(|(n, ..)| &**n == name).map_or(0, |b| b.3);
         };
-        // (The eval scope object is outside the block-scoped bindings
-        // declared in its function.)
-        let inside = eval_scope(self.p, self.index).is_some_and(|k| {
-            let mut j = Some(l.func);
-            while let Some(q) = j {
-                if q == k {
-                    return true;
-                }
-                j = self.p.functions[q].parent;
-            }
-            false
-        });
-        l.withs + usize::from(inside)
+        // (The eval scope objects are outside the block-scoped bindings
+        // declared in their function: its body's too, if apart.)
+        let f = &self.p.functions[l.func];
+        let own = if f.has_eval && l.func != 0 { 1 + usize::from(split_env(self.p, l.func)) } else { 0 };
+        let inside = self.outer_eval_scopes(l.func) + own;
+        l.withs + inside
     }
 
     /// Entering a scope of statements `stmts`: its block-scoped variables
@@ -4139,7 +4323,8 @@ impl<'a> Gen<'a> {
             return Ok(Var::Scope(self.locals[b]));
         }
         if self.overflow.contains(&name) {
-            return Ok(Var::Scope(self.locals[ENV]));
+            let env = if in_body_env(self.p, self.index, name) { BODY_ENV } else { ENV };
+            return Ok(Var::Scope(self.locals[env]));
         }
         // An enclosing function's variable in its scope object, through
         // that object's register (an upvalue).
@@ -4150,8 +4335,10 @@ impl<'a> Gen<'a> {
                 // (In its scope object: see `generate`.)
                 if self.overflows[k].contains(&name) {
                     let ups = &self.scopes.upvalues[self.index];
-                    let outer = outer_env(depth(self.p, k));
-                    if let Some(u) = ups.iter().position(|&n| n == outer).or_else(|| ups.iter().position(|&n| n == ENV))
+                    let body = in_body_env(self.p, k, name);
+                    let outer = outer_name(depth(self.p, k), body);
+                    let env = if body { BODY_ENV } else { ENV };
+                    if let Some(u) = ups.iter().position(|&n| n == outer).or_else(|| ups.iter().position(|&n| n == env))
                     {
                         return Ok(Var::ScopeUpvalue(upvalue(u)));
                     }
@@ -5968,6 +6155,18 @@ impl<'a> Gen<'a> {
                     while let Some(j) = k.filter(|&j| !self.decls[j].contains(&b.1)) {
                         k = self.p.functions[j].parent;
                     }
+                    // (Not one in the scope object of an enclosing
+                    // function's `eval`s, which is on the chain (see
+                    // `eval_scopes`): the code finds it there, live. A
+                    // copy put back after would undo its writes, and a
+                    // closure's it calls.)
+                    if let Some(j) = k.filter(|&j| j != self.index && j != 0 && self.p.functions[j].has_eval)
+                        && self.overflows[j].contains(&b.1)
+                        && !self.p.lexicals.contains_key(b.1)
+                        && (!in_body_env(self.p, j, b.1) || in_body(self.p, self.index, j))
+                    {
+                        continue;
+                    }
                     let mut boxed = k.is_some_and(|j| self.boxed[j].contains(&b.1));
                     // (A module's own, in its scope object: that its box.)
                     if self.p.lexicals.get(b.1).is_some_and(|l| l.module_top) {
@@ -6009,12 +6208,16 @@ impl<'a> Gen<'a> {
             // its `var`s aren't in: empty.)
             let top = self.index == 0 && self.p.direct_eval;
             let own = self.p.direct_eval && self.p.functions[0].strict;
+            // (From a body whose `var`s are apart, those its declarations',
+            // the parameters' a scope around: see `split_env`.)
+            let body = self.withs.iter().any(|w| &**w == EVAL_BODY);
             let mut entries: Vec<(char, Name)> = self
                 .withs
                 .iter()
                 .filter(|w| own || &***w != "%e1")
                 .map(|w| match &**w {
-                    w if w == EVAL_SCOPE || (top && w == "%e2") => ('d', Name::from("")),
+                    w if w == EVAL_SCOPE && body => ('s', w.into()),
+                    w if w == EVAL_BODY || (w == EVAL_SCOPE && !body) || (top && w == "%e2") => ('d', Name::from("")),
                     w if w.starts_with("%w") => ('w', w.into()),
                     w => ('s', w.into()),
                 })
@@ -6125,7 +6328,7 @@ impl<'a> Gen<'a> {
                 // (A script's: its `var`s are the global object's, `this`.)
                 self.ldar(0);
             } else {
-                self.ldar(self.locals[ENV]);
+                self.ldar(self.locals[if body { BODY_ENV } else { ENV }]);
             }
             self.star(decl);
             if let Some(rr) = receiver {

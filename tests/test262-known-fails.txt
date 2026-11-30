@@ -236,9 +236,6 @@ language/block-scope/syntax/redeclaration/generator-name-redeclaration-attempt-w
 language/block-scope/syntax/redeclaration/generator-name-redeclaration-attempt-with-function.js
 language/block-scope/syntax/redeclaration/generator-name-redeclaration-attempt-with-generator.js
 language/destructuring/binding/keyed-destructuring-property-reference-target-evaluation-order-with-bindings.js
-language/eval-code/direct/arrow-fn-body-cntns-arguments-func-decl-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js
-language/eval-code/direct/arrow-fn-body-cntns-arguments-func-decl-arrow-func-declare-arguments-assign.js
-language/eval-code/direct/arrow-fn-body-cntns-arguments-var-bind-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js
 language/expressions/arrow-function/dstr/syntax-error-ident-ref-let-escaped.js
 language/expressions/arrow-function/eval-var-scope-syntax-err.js
 language/expressions/arrow-function/param-dflt-yield-expr.js

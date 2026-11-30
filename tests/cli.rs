@@ -490,6 +490,34 @@ fn a_scripts_value_moved_by_its_jobs_collections_is_returned() {
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// An inlined function's upvalue cell, which a lowering takes the address
+/// of (`Prop::Upvalue`), doesn't move while a version compiled later from
+/// that lowering may embed it: `f`'s loop entry is compiled first (its
+/// version doesn't reach the call of `g`, so nothing pins the cell), the
+/// cell moves, then `f` is compiled at its call entry from the same
+/// lowering. It read the cell's old copy, poisoned: `undefined`, then a
+/// crash. Every collection moving cells (`CLOISON_GC_EVACUATE=all`), one
+/// every KiB allocated: a process of its own.
+#[test]
+fn an_inlined_functions_upvalue_cell_stays_where_compiled_code_reads_it() {
+    let src = "function mk() { var up = 7; return function g() { return up; }; }\n\
+               var g = mk();\n\
+               function f(n) {\n\
+               \x20 var s = 0;\n\
+               \x20 if (n < 0) s = g();\n\
+               \x20 for (var i = 0; i < n; i++) s++;\n\
+               \x20 return s;\n\
+               }\n\
+               f(-1);\n\
+               f(100000);\n\
+               $262.gc(); $262.gc();\n\
+               new Array(5000).fill(-1).map(f)[4999];";
+    let out =
+        cloison("upvalue-moved", src).env("CLOISON_GC_EVACUATE", "all").env("CLOISON_GC_VERIFY", "1").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "7\n", "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0));
+}
+
 /// An `await using` block's resources, taken out of its state for the
 /// async disposal, are rooted while the helper that disposes of them is
 /// made and called: the list was only the native's then, and a full

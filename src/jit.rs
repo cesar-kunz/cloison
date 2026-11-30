@@ -19359,8 +19359,9 @@ pub(crate) fn forget_dead_root_funcs(vm: &crate::vm::Vm, live: &dyn Fn(usize) ->
 /// bound to it, the retired): scalar-replaced objects, call sites (`this`
 /// shapes, claimed types, dispatch tables), `instanceof` caches. And the
 /// cells it compares or reads by address that it doesn't keep
-/// (`instanceof` caches' prototypes, `VmState::root_func`), which a
-/// collection moving cells pins (`gc::Evacuation`). False if a function's
+/// (`instanceof` caches' prototypes, `VmState::root_func`, the prototype
+/// slots and inlined functions' upvalue cells its lowering loads from),
+/// which a collection moving cells pins (`gc::Evacuation`). False if a function's
 /// state is borrowed (being compiled): none is freed then.
 pub(crate) fn shape_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64)) -> bool {
     fn ty(t: Ty, out: &mut dyn FnMut(u64)) {
@@ -19388,9 +19389,12 @@ pub(crate) fn shape_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64)) -> bool 
     }
     fn prop(p: &Prop, out: &mut dyn FnMut(u64)) {
         match *p {
+            // (An inlined function's upvalue cell, whose function the
+            // lowering keeps: it must not move while a version compiled
+            // later may embed it, as a prototype's slot.)
+            Prop::Upvalue { cell, .. } => out(cell),
             Prop::None
             | Prop::Runtime
-            | Prop::Upvalue { .. }
             | Prop::UpvalueAt { .. }
             | Prop::Delete { .. }
             | Prop::ClosureLocal { .. }

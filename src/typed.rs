@@ -761,6 +761,79 @@ fn set(vm: &mut Vm, o: Obj, i: usize, v: Value) -> Result<()> {
     Ok(())
 }
 
+/// The numeric index property key `key` is (CanonicalNumericIndexString:
+/// an array index, or a canonical numeric string), `None` for another.
+fn numeric_index(vm: &Vm, key: crate::vm::Key) -> Option<f64> {
+    match key {
+        crate::vm::Key::Index(i) => Some(i as f64),
+        crate::vm::Key::Name(a) => {
+            let s = vm.atom_name(a);
+            canonical_numeric(s).then(|| s.parse::<f64>().unwrap_or(f64::NAN))
+        }
+    }
+}
+
+/// IsValidIntegerIndex(`o`, `index`): `index` as an element of `o`'s (an
+/// integer, not -0, within its length), if it is one.
+fn valid_index(vm: &mut Vm, o: Obj, index: f64) -> Option<usize> {
+    if index.fract() != 0.0 || index < 0.0 || index == 0.0 && index.is_sign_negative() {
+        return None;
+    }
+    ta_length_seq_cst(vm, o).filter(|&n| index < n as f64).map(|_| index as usize)
+}
+
+/// TypedArray [[HasProperty]] (ES2025, sec-typedarray-hasproperty) at
+/// typed array `o` for a numeric `key`: whether `o` has that element
+/// (`None`: another key, an ordinary property).
+pub(crate) fn element_has(vm: &mut Vm, o: Obj, key: crate::vm::Key) -> Option<bool> {
+    let index = numeric_index(vm, key)?;
+    Some(valid_index(vm, o, index).is_some())
+}
+
+/// TypedArray [[Get]] (ES2025, sec-typedarray-get) at typed array `o` for
+/// a numeric `key`: its element, `undefined` if none (`None`: another
+/// key).
+pub(crate) fn element_get(vm: &mut Vm, o: Obj, key: crate::vm::Key) -> Option<Value> {
+    let index = numeric_index(vm, key)?;
+    Some(valid_index(vm, o, index).map_or(Value::UNDEFINED, |i| get(o, i)))
+}
+
+/// Whether [`element_set`] ends the store at typed array `o` (`Some`),
+/// which finding out doesn't collect.
+pub(crate) fn ends_set(vm: &mut Vm, o: Obj, key: crate::vm::Key, receiver: Value) -> bool {
+    numeric_index(vm, key).is_some_and(|i| receiver == object_value(o.ptr()) || valid_index(vm, o, i).is_none())
+}
+
+/// TypedArray [[Set]] (ES2025, sec-typedarray-set) at typed array `o`,
+/// reached by a [[Set]] of `key` for `receiver` (`o` itself, or an object
+/// inheriting from it): `Some` its result where a numeric key ends the store at `o`
+/// (`receiver` `o`: TypedArraySetElement, true; another receiver and an
+/// index `o` doesn't have: true, nothing done), `None` to go on with
+/// OrdinarySet (another key, or a valid index for another receiver).
+pub(crate) fn element_set(vm: &mut Vm, o: Obj, key: crate::vm::Key, v: Value, receiver: Value) -> Result<Option<bool>> {
+    let Some(index) = numeric_index(vm, key) else {
+        return Ok(None);
+    };
+    if receiver == object_value(o.ptr()) {
+        // (An immutable buffer's element can't be set.)
+        if is_immutable_view(o) {
+            return Ok(Some(false));
+        }
+        // (Converted first: the conversion may detach or shrink the buffer,
+        // and collect: `o` rooted, read again after.)
+        let sc = Scope::new(vm);
+        let held = sc.root(object_value(o.ptr()));
+        // take: stored once the length is read, which doesn't collect.
+        let v = to_element(vm, kind_of(o), v)?.take();
+        let o = held.obj();
+        if let Some(i) = valid_index(vm, o, index) {
+            put(o, i, v);
+        }
+        return Ok(Some(true));
+    }
+    Ok(valid_index(vm, o, index).is_none().then_some(true))
+}
+
 /// `o[at + i] = values[i]` for each (TypedArraySetElement): a number is
 /// stored at once (nothing runs, so `o`'s length is as it was), another
 /// value converted first.

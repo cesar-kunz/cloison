@@ -4249,8 +4249,8 @@ impl Vm {
         if name == self.a_length || name == self.a_name {
             return self.get_slotless(o, obj, name);
         }
-        if self.typed_numeric(o, name) {
-            return Ok(Value::UNDEFINED);
+        if let Some(t) = self.typed_holder(o, name) {
+            return Ok(crate::typed::element_get(self, t, Key::Name(name)).unwrap_or(Value::UNDEFINED));
         }
         Ok(match self.lookup(o, name) {
             Some((h, slot)) if self.is_accessor(h, slot) => {
@@ -4696,11 +4696,8 @@ impl Vm {
         if o.class() == Class::String {
             return self.set_string(obj, o, name, value);
         }
-        // (A typed array's numeric property that is no index: the
-        // value converted, then nothing.)
-        if self.typed_numeric(o, name) {
-            let kind = crate::object::TypedKind::from_u8(o.kind());
-            crate::typed::to_element(self, kind, value)?.take();
+        if let Some(done) = self.typed_store(obj, o, name, value)? {
+            self.store_failed |= !done;
             return Ok(());
         }
         if self.read_only(o, name) {
@@ -4721,6 +4718,78 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    /// The typed array that answers for property `name` of object `o`
+    /// (TypedArray [[Get]], [[Set]], [[HasProperty]]) where `name` is a
+    /// canonical numeric string (no array index): `o`, or the first on its
+    /// chain before an own property `name` (callers have dealt with a
+    /// proxy on the chain). Without a typed array on a prototype (which
+    /// protects indices) only `o` is looked at.
+    #[inline(always)]
+    pub(crate) fn typed_holder(&mut self, o: Obj, name: Atom) -> Option<Obj> {
+        if !self.typed_may_answer(o) || !self.maybe_numeric(name) {
+            return None;
+        }
+        self.typed_holder_slow(o, name)
+    }
+
+    /// Whether a typed array may answer for a property of `o` (see
+    /// `typed_holder`): `o` is one, or one is a prototype.
+    #[inline(always)]
+    fn typed_may_answer(&self, o: Obj) -> bool {
+        o.class() == Class::TypedArray || self.indices_protected
+    }
+
+    /// Whether `name` may be a canonical numeric string, by its first
+    /// character (most names' says they aren't): those a typed array on
+    /// the chain answers for.
+    #[inline(always)]
+    pub(crate) fn maybe_numeric(&self, name: Atom) -> bool {
+        let c = self.atom_name(name).as_bytes().first().copied().unwrap_or(0);
+        c.is_ascii_digit() || c == b'-' || c == b'I' || c == b'N'
+    }
+
+    #[inline(never)]
+    fn typed_holder_slow(&mut self, o: Obj, name: Atom) -> Option<Obj> {
+        if !crate::typed::canonical_numeric(self.atom_name(name)) {
+            return None;
+        }
+        let mut p = o;
+        loop {
+            if p.class() == Class::TypedArray {
+                return Some(p);
+            }
+            if self.own_property(p, Key::Name(name)).is_some() {
+                return None;
+            }
+            let proto = p.shape().live().proto;
+            if !proto.is_cell() {
+                return None;
+            }
+            p = Obj::of(proto);
+        }
+    }
+
+    /// `obj[name] = value` (object `o`) taken by a typed array (see
+    /// `typed_holder`, `typed::element_set`): whether it was set (`None`
+    /// if not taken).
+    #[inline(always)]
+    fn typed_store(&mut self, obj: Value, o: Obj, name: Atom, value: Value) -> Result<Option<bool>> {
+        if !self.typed_may_answer(o) {
+            return Ok(None);
+        }
+        self.typed_store_slow(obj, o, name, value)
+    }
+
+    /// (Out of line: stores and their misses past no typed array don't
+    /// carry it.)
+    #[inline(never)]
+    fn typed_store_slow(&mut self, obj: Value, o: Obj, name: Atom, value: Value) -> Result<Option<bool>> {
+        match self.typed_holder(o, name) {
+            Some(t) => crate::typed::element_set(self, t, Key::Name(name), value, obj),
+            None => Ok(None),
+        }
     }
 
     fn set_primitive(&mut self, obj: Value, name: Atom, value: Value) -> Result<()> {
@@ -4779,6 +4848,10 @@ impl Vm {
                 && let Some(r) = self.named_miss_slotless(ic, o, name)
             {
                 return r;
+            }
+            // (A typed array's numeric property: never cached.)
+            if let Some(t) = self.typed_holder(o, name) {
+                return Ok(crate::typed::element_get(self, t, Key::Name(name)).unwrap_or(Value::UNDEFINED));
             }
             // Absent: cached as a load from `missing_holder`'s `undefined`
             // slot, valid (like a prototype's property) while no prototype
@@ -4924,6 +4997,14 @@ impl Vm {
             // throws (see `store_failed`).
             if o.class() == Class::String {
                 return self.set_string(obj, o, name, value);
+            }
+            // (Not an object literal's: its own property is defined.)
+            if self.typed_may_answer(o)
+                && !code.define_ics.contains(&k)
+                && let Some(done) = self.typed_store(obj, o, name, value)?
+            {
+                self.store_failed |= !done;
+                return Ok(());
             }
             // An object literal's property past a prototype's setter or
             // read-only property: defined, not cached.
@@ -5527,7 +5608,9 @@ impl Vm {
             return crate::proxy::generic_has(self, obj, k);
         }
         match self.property_key(key) {
-            Key::Name(a) if self.typed_numeric(o, a) => Ok(false),
+            Key::Name(a) if let Some(t) = self.typed_holder(o, a) => {
+                Ok(crate::typed::element_has(self, t, Key::Name(a)).unwrap_or(false))
+            }
             Key::Name(a) => Ok(self.lookup(o, a).is_some() || self.virtual_has(o, a)),
             Key::Index(i) => loop {
                 if o.class() != Class::String && self.has_own_index(o, i) {

@@ -656,6 +656,11 @@ fn set_function_name(vm: &mut Vm, f: Value, key: Key, prefix: &str) -> Result<()
 pub(crate) fn get_from(vm: &mut Vm, start: Value, key: Key, receiver: Value) -> Result<Value> {
     let mut o = start;
     while crate::props::is_object(o) {
+        if Obj::of(o).class() == Class::TypedArray
+            && let Some(v) = crate::typed::element_get(vm, Obj::of(o), key)
+        {
+            return Ok(v);
+        }
         if let Some(d) = vm.own_property(Obj::of(o), key) {
             if d.get.is_some() || d.set.is_some() {
                 return match d.get {
@@ -803,6 +808,11 @@ fn super_set_sloppy(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 pub(crate) fn ordinary_set(vm: &mut Vm, start: Value, key: Key, v: Value, receiver: Value) -> Result<bool> {
     let mut o = start;
     while crate::props::is_object(o) {
+        if Obj::of(o).class() == Class::TypedArray
+            && let Some(r) = crate::typed::element_set(vm, Obj::of(o), key, v, receiver)?
+        {
+            return Ok(r);
+        }
         if let Some(d) = vm.own_property(Obj::of(o), key) {
             if d.get.is_some() || d.set.is_some() {
                 return match d.set {
@@ -937,6 +947,11 @@ pub(crate) fn for_in_has_fast(vm: &Vm, o: Value, k: Value) -> Option<bool> {
         return None;
     }
     let a = Vm::cached_atom(k)?;
+    // (A typed array on the chain ends a numeric name's lookup, which
+    // `lookup` walks past: `has_property` asks it.)
+    if vm.indices_protected && vm.maybe_numeric(a) {
+        return None;
+    }
     vm.lookup(obj, a).map(|_| true)
 }
 

@@ -482,6 +482,11 @@ pub(crate) fn generic_get(vm: &mut Vm, o: Value, key: Key, receiver: Value) -> R
                 }
             }
         }
+        if cur.class() == Class::TypedArray
+            && let Some(v) = crate::typed::element_get(vm, cur, key)
+        {
+            return Ok(v);
+        }
         if let Some(d) = vm.own_property(cur, key) {
             if d.is_accessor() {
                 return match d.get.filter(|g| !g.is_undefined()) {
@@ -516,6 +521,11 @@ pub(crate) fn generic_set(vm: &mut Vm, o: Value, key: Key, v: Value, receiver: V
                     continue;
                 }
             }
+        }
+        // (Asked first, which doesn't collect: past the store, `cur` isn't
+        // read again.)
+        if cur.class() == Class::TypedArray && crate::typed::ends_set(vm, cur, key, receiver) {
+            return Ok(crate::typed::element_set(vm, cur, key, v, receiver)?.unwrap_or(true));
         }
         if let Some(d) = vm.own_property(cur, key) {
             break Some(d);
@@ -562,6 +572,11 @@ pub(crate) fn generic_has(vm: &mut Vm, o: Value, key: Key) -> Result<bool> {
                     continue;
                 }
             }
+        }
+        if cur.class() == Class::TypedArray
+            && let Some(has) = crate::typed::element_has(vm, cur, key)
+        {
+            return Ok(has);
         }
         if vm.own_property(cur, key).is_some() {
             return Ok(true);

@@ -376,6 +376,12 @@ pub const EVAL_LIVE_THIS: u8 = 32;
 /// The binding a direct `eval` in a method sees the method's home object
 /// by (see `Parser::super_expr`).
 pub const EVAL_HOME_BINDING: &str = "%home";
+/// The bindings a direct `eval` in a derived class's constructor (or an
+/// arrow in one) sees the constructor by, and the function defining its
+/// class's fields, for `super()` in its code (PerformEval's
+/// `inDerivedConstructor`; see `Parser::super_expr`).
+pub const EVAL_CTOR_BINDING: &str = "%ctor";
+pub const EVAL_FIELDS_BINDING: &str = "%fields";
 
 /// The start of the name of the exception a statement list with `using`
 /// declarations catches (see `Parser::lower_using`): its `try` statement

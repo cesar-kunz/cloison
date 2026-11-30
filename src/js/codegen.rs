@@ -3820,7 +3820,7 @@ impl<'a> Gen<'a> {
     fn init_fields(&mut self, v: &str, this: u8, pos: Pos) -> R<()> {
         let mark = self.temp;
         let f = self.alloc(pos)?;
-        self.load_var(v, pos)?;
+        self.load_super_var(v, EVAL_FIELDS_BINDING, pos)?;
         self.star(f);
         let t = self.alloc(pos)?;
         self.mov(this, t);
@@ -4458,6 +4458,57 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// In a direct `eval`'s code, `super()`'s result (in the accumulator,
+    /// kept) bound as its caller's `this`, the binding `%this` it sees (a
+    /// constant: see `Parser::super_expr`): a ReferenceError if already
+    /// bound (ECMA-262 BindThisValue, step 2). Through the scope object's
+    /// accessor (see `intrinsics::binding_set`), or the site's binding
+    /// directly.
+    fn bind_eval_this(&mut self, pos: Pos) -> R<()> {
+        let mark = self.temp;
+        let v = self.alloc(pos)?;
+        self.star(v);
+        let mut bound = |g: &mut Self| -> R<()> {
+            match g.resolve("%this", pos)? {
+                Var::Bound(k) => {
+                    let old = g.alloc(pos)?;
+                    let new = g.alloc(pos)?;
+                    g.mov(v, new);
+                    g.emit(Op::LdaUpvalue, &[Arg::Index(k)]);
+                    g.star(old);
+                    g.intrinsic("bind_this", old, 2);
+                    g.emit(Op::StaUpvalue, &[Arg::Index(k)]);
+                    Ok(())
+                }
+                // (Not reached: the binding is found among the scopes.)
+                _ => {
+                    g.emit(Op::LdaHole, &[]);
+                    let c = g.const_str("this");
+                    g.emit(Op::CheckHole, &[Arg::Index(c)]);
+                    Ok(())
+                }
+            }
+        };
+        if self.in_with("%this") {
+            let end = self.with_lookup(
+                "%this",
+                pos,
+                &mut |g, r| {
+                    g.ldar(v);
+                    g.named(Op::SetNamed, r, "%this");
+                    Ok(())
+                },
+                &mut bound,
+            )?;
+            self.bind(end);
+        } else {
+            bound(self)?;
+        }
+        self.ldar(v);
+        self.temp = mark;
+        Ok(())
+    }
+
     /// `name` inside `with` statements, into the accumulator (`typeof`:
     /// for `typeof name`, where an undeclared global is `undefined`).
     fn with_load(&mut self, name: &str, pos: Pos, type_of: bool) -> R<()> {
@@ -5075,11 +5126,19 @@ impl<'a> Gen<'a> {
     /// `super`'s home object, variable `home`: in a direct `eval`'s code,
     /// the caller's (`EVAL_HOME_BINDING`), found as its names are.
     fn load_home(&mut self, home: &str, pos: Pos) -> R<()> {
+        self.load_super_var(home, EVAL_HOME_BINDING, pos)
+    }
+
+    /// Variable `n` of `super`'s (the home object, `super()`'s
+    /// constructor, its `new.target` or `this`, its class's fields'
+    /// function): in a direct `eval`'s code, the caller's (`eval_name`
+    /// among the bindings it sees), found as its names are.
+    fn load_super_var(&mut self, n: &str, eval_name: &str, pos: Pos) -> R<()> {
         // (Not in a `with` statement's object: see `with_lookup`.)
-        if home == EVAL_HOME_BINDING && self.in_with(home) {
-            return self.with_load(home, pos, false);
+        if n == eval_name && self.in_with(n) {
+            return self.with_load(n, pos, false);
         }
-        self.load_var(home, pos)
+        self.load_var(n, pos)
     }
 
     /// Whether a reference to `name` at `pos` may find it not initialized:
@@ -5314,22 +5373,34 @@ impl<'a> Gen<'a> {
             SuperCall(ctor, args) => {
                 let mark = self.temp;
                 let c = self.alloc(e.pos)?;
-                self.load_var(ctor, e.pos)?;
+                // (In a direct `eval`'s code, those the caller's: see
+                // `Parser::super_expr`.)
+                self.load_super_var(ctor, EVAL_CTOR_BINDING, e.pos)?;
                 self.star(c);
                 let nt = self.alloc(e.pos)?;
-                self.load_var("%newtarget", e.pos)?;
+                self.load_super_var("%newtarget", "%newtarget", e.pos)?;
                 self.star(nt);
                 let a = self.alloc(e.pos)?;
                 self.args_array(args, a, e.pos)?;
-                // (`this` the constructor's `%this`, an arrow's too.)
+                // (`this` the constructor's `%this`, an arrow's too. In an
+                // `eval`'s code, bound after the call, which checks it.)
                 let t = self.alloc(e.pos)?;
-                self.load_raw("%this", e.pos)?;
+                let eval = &**ctor == EVAL_CTOR_BINDING;
+                if eval {
+                    self.emit(Op::LdaHole, &[]);
+                } else {
+                    self.load_raw("%this", e.pos)?;
+                }
                 self.star(t);
                 self.intrinsic("super_call", c, 4);
-                if !self.f.arrow {
-                    self.star(0);
+                if eval {
+                    self.bind_eval_this(e.pos)?;
+                } else {
+                    if !self.f.arrow {
+                        self.star(0);
+                    }
+                    self.store_var("%this", e.pos)?;
                 }
-                self.store_var("%this", e.pos)?;
                 // The class's fields, defined on the new `this`.
                 if let Some(v) = &self.f.fields {
                     self.star(t);

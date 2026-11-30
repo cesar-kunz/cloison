@@ -157,6 +157,7 @@ fn parse_pass<'a>(
         pattern_names: Vec::new(),
         privates: Vec::new(),
         super_fns: Vec::new(),
+        eval_supers: Vec::new(),
         redeclared: None,
         in_eval: eval.is_some_and(|(.., new_target, _, _)| new_target),
         live_this: eval.is_some_and(|(.., live)| live),
@@ -395,6 +396,10 @@ struct Parser<'t, 'a, 'p> {
     /// The functions with a `super(…)` call, with the variable holding
     /// their class (see `Function::fields`).
     super_fns: Vec<(Name, usize)>,
+    /// The classes (their constructors' variables) whose derived
+    /// constructor has a direct `eval`, which may call `super()`: their
+    /// fields' function, made even if empty, the `eval`'s code calls.
+    eval_supers: Vec<Name>,
     /// Each function's parameters' names (destructured ones' too).
     param_names: Vec<(usize, Vec<Name>)>,
     /// Direct `eval`'s code whose caller has a `new.target` (in a
@@ -2803,13 +2808,38 @@ impl<'a> Parser<'_, 'a, '_> {
                     // (In a derived class's constructor, or an arrow in
                     // one, its `this` binding too, which `super()` may
                     // bind after the call: see `ast::EVAL_LIVE_THIS`.)
+                    // (A constant there: only `super()` in its code binds it,
+                    // see `Gen::bind_eval_this`.)
                     if self.functions[k].class_kind == 3 {
                         self.functions[k].uses_this = true;
                         visible.extend([
                             Expr { kind: ExprKind::Str("%this".into()), pos },
                             Expr { kind: ExprKind::Ident("%this".into()), pos },
-                            Expr { kind: ExprKind::Num(0.0), pos },
+                            Expr { kind: ExprKind::Num(EVAL_CONST as f64), pos },
                         ]);
+                    }
+                    // (And the constructor and its class's fields'
+                    // function, for `super()` in its code; an `eval`'s
+                    // code's in such a constructor passes its own on.)
+                    let ctor = match self.functions[k].ctor_var.clone() {
+                        Some(c) if self.functions[k].class_kind == 3 => {
+                            let fields: Name = c.replacen("%ctor", "%fields", 1).into();
+                            if !self.eval_supers.contains(&c) {
+                                self.eval_supers.push(c.clone());
+                            }
+                            Some((c, fields))
+                        }
+                        _ if k == 0 && self.live_this => Some((EVAL_CTOR_BINDING.into(), EVAL_FIELDS_BINDING.into())),
+                        _ => None,
+                    };
+                    if let Some((c, fields)) = ctor {
+                        for (b, v) in [(EVAL_CTOR_BINDING, c), (EVAL_FIELDS_BINDING, fields)] {
+                            visible.extend([
+                                Expr { kind: ExprKind::Str(b.into()), pos },
+                                Expr { kind: ExprKind::Ident(v), pos },
+                                Expr { kind: ExprKind::Num(EVAL_CONST as f64), pos },
+                            ]);
+                        }
                     }
                     if self.current != 0 || !visible.is_empty() {
                         let end = self.toks[self.i - 1].pos;
@@ -4042,7 +4072,7 @@ impl<'a> Parser<'_, 'a, '_> {
         }
         self.privates.pop();
         let end = self.toks[self.i - 1].pos;
-        let fields = if fields_fn.is_some() || !method_stmts.is_empty() {
+        let fields = if fields_fn.is_some() || !method_stmts.is_empty() || self.eval_supers.contains(&home_static) {
             let f = match fields_fn {
                 Some(f) => f,
                 None => self.synthetic_method(&home, end),
@@ -4861,6 +4891,16 @@ impl<'a> Parser<'_, 'a, '_> {
             // constructor calls `super()`.)
             let ctor = match &self.functions[k].ctor_var {
                 Some(c) if self.functions[k].class_kind == 3 => c.clone(),
+                // (In a direct `eval`'s code in such a constructor, or in
+                // an arrow in one: the constructor the binding it sees,
+                // its `this` the constructor's, and its class's fields'
+                // function. PerformEval's `inDerivedConstructor`.)
+                _ if k == 0 && self.live_this => {
+                    self.functions[self.current].fields = Some(EVAL_FIELDS_BINDING.into());
+                    self.advance();
+                    let args = self.arguments()?;
+                    return Ok(Expr { kind: ExprKind::SuperCall(EVAL_CTOR_BINDING.into(), args), pos });
+                }
                 _ => return self.err("`super()` outside a derived class's constructor"),
             };
             self.functions[k].uses_this = true;

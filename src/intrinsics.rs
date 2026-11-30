@@ -32,6 +32,7 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("define_getter", define_getter),
     ("define_setter", define_setter),
     ("throw_const", throw_const),
+    ("bind_this", bind_this),
     ("property_key", property_key),
     ("literal_proto", literal_proto),
     ("throw_invalid_target", throw_invalid_target),
@@ -550,6 +551,20 @@ fn literal_proto(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 /// A call assigned to (see `Gen::invalid_target`).
 fn throw_invalid_target(_: &mut Vm, _: &[Value]) -> Result<Value> {
     Err(Error::reference_error("Invalid left-hand side in assignment"))
+}
+
+/// The name of a derived class's constructor's `this` binding, as a
+/// direct `eval`'s code sees it.
+const THIS_BINDING: [u16; 5] = [b'%' as u16, b't' as u16, b'h' as u16, b'i' as u16, b's' as u16];
+
+/// `super()` in a direct `eval`'s code: `[old, new]`, the constructor's
+/// `this` binding and the new object, `new` if `old` isn't bound yet
+/// (ECMA-262 BindThisValue, step 2).
+fn bind_this(_: &mut Vm, a: &[Value]) -> Result<Value> {
+    if a[0] != Value::HOLE {
+        return Err(Error::reference_error("Super constructor may only be called once"));
+    }
+    Ok(a[1])
 }
 
 fn throw_const(_: &mut Vm, a: &[Value]) -> Result<Value> {
@@ -2216,10 +2231,15 @@ pub(crate) fn binding_set(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
         Some((b, key)) => vm.get_key_b(b, key)?.take(),
         None => unsafe { *(*u).at },
     };
-    if old == Value::HOLE {
+    // (A derived class's constructor's `this`, a constant the `eval`'s
+    // code binds by `super()`: see `Gen::bind_eval_this`.)
+    let this = kind & EVAL_CONST as i32 != 0 && crate::vm::string_units(name) == Some(&THIS_BINDING[..]);
+    if old == Value::HOLE && !this {
         return Err(uninitialized(name));
     }
-    if kind & EVAL_CONST as i32 != 0 {
+    if this {
+        bind_this(vm, &[old, arg(&a, 0)])?;
+    } else if kind & EVAL_CONST as i32 != 0 {
         return Err(Error::type_error("Assignment to constant variable."));
     }
     let v = arg(&a, 0);

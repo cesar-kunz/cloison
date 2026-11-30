@@ -664,8 +664,10 @@ pub(crate) fn binary(op: BinOp, a: Value, b: Value) -> Value {
                 throw(Error::range_error("Exponent must be non-negative"));
                 return Value::UNDEFINED;
             }
+            // (An exponent past a u64's: one as large, of its parity, which
+            // `-1n` needs; any base but -1, 0 and 1 is too large for it.)
             let e = if y.mag.len() > 2 {
-                u64::MAX
+                u64::MAX - 1 + (y.mag[0] & 1) as u64
             } else {
                 y.mag.first().copied().unwrap_or(0) as u64 | (*y.mag.get(1).unwrap_or(&0) as u64) << 32
             };

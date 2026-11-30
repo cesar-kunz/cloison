@@ -7815,7 +7815,13 @@ fn stencil_for(
         ("ldar", _) if sel.case == "f" => cat!("ldar_", loc, "_f"),
         ("ldar", _) => cat!("ldar_", loc),
         ("star", Home::Fpr(k)) if sel.case == "f" => format!("star_f{k}"),
-        ("star", Home::Fpr(k)) => format!("star_i_f{k}"),
+        ("star", Home::Fpr(k)) => {
+            // (Never a boxed value, which it would read as an int32: no
+            // register a `Star` writes one into, live after it, gets an FP
+            // slot; see `non_number_star`.)
+            debug_assert!(matches!(st.acc, Ty::I32 | Ty::Bot), "a Star of {:?} into an FP slot", st.acc);
+            format!("star_i_f{k}")
+        }
         // Into an int32 slot, a value compiled code never reads (it would
         // be int32 there) but the interpreter may, after an exit: kept
         // boxed, which `spill_u` writes back as it is. (A double too.)
@@ -9302,6 +9308,17 @@ impl JitCode {
             });
         let captured = if feedback.is_some() { captured_regs(root) } else { Vec::new() };
         let assigned = assigned_regs(insns, entry, &live_at_entry);
+        // The register a `Star` at `k` in state `st` writes other than a
+        // number into, if it is live after it, to compiled code or an exit
+        // (`share_live`; any register without it).
+        let non_number_star = |k: usize, i: &Insn, st: Option<&TypeState>| {
+            let r = i.reg as usize;
+            (i.op == Op::Star
+                && st.is_some_and(|st| !matches!(st.acc, Ty::Bot | Ty::I32 | Ty::F64))
+                && r < nregs
+                && share_live.as_ref().is_none_or(|l| l.get(k + 1).is_some_and(|l| rs_has(l, r))))
+            .then_some(r)
+        };
         let (homes, mut ins, mut sel) = loop {
             let spec1 = Spec {
                 widened,
@@ -9346,6 +9363,23 @@ impl JitCode {
                 let t = actual_live.regs[r];
                 no_int[r] |= t != Ty::I32;
                 no_fp[r] |= !matches!(t, Ty::I32 | Ty::F64);
+            }
+            // Nor one a `Star` writes other than a number into that an exit
+            // leaves to the interpreter, though compiled code doesn't read
+            // it (its types, of the registers compiled code reads, don't
+            // show it): an FP slot would write it back a double. (The
+            // `Function.prototype.call` of an `f.call(…)` whose guard was
+            // proven, at an exit in its arguments.) The `Star` is the
+            // only instruction compiled code writes a register with (`Mov`
+            // and `CreateArguments` lower to `Ldar` and `Star`, the others
+            // exit before), and `star_i_f<k>` the only stencil writing an FP
+            // slot from what may not be a number (the fused ones' operands
+            // are typed numbers, entry's checked: see `entry_pieces`). The
+            // pinned run's types are checked too, below.
+            for (k, (i, st)) in insns.iter().zip(&ins1).enumerate() {
+                if let Some(r) = non_number_star(k, i, st.as_ref()) {
+                    no_fp[r] = true;
+                }
             }
             let mut stats = home_stats(insns, &ins1, nregs);
             // Captured registers stay in memory, where closures' upvalues
@@ -9418,6 +9452,20 @@ impl JitCode {
                         Home::Fpr(_) if strays(r, Ty::F64) => (no_fp[r], retry) = (true, true),
                         Home::Int(_) if strays(r, Ty::I32) => (no_int[r], retry) = (true, true),
                         _ => {}
+                    }
+                }
+                // A register pinned double makes some of what reads it
+                // untyped (`x % 3` of a double is generic, though a number):
+                // a `Star` of that into an FP slot only an exit reads, which
+                // `strays` doesn't see, would write back its bits as an
+                // int32's.
+                if run.is_some() {
+                    for (k, (i, st)) in insns.iter().zip(ins).enumerate() {
+                        if let Some(r) = non_number_star(k, i, st.as_ref())
+                            && matches!(homes[r], Home::Fpr(_))
+                        {
+                            (no_fp[r], retry) = (true, true);
+                        }
                     }
                 }
                 if !retry {

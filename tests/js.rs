@@ -4650,6 +4650,25 @@ s + q;";
     assert!(st.compiles >= 1, "{st:?}");
 }
 
+/// A computed key of an object pattern binding a name, with no rest, is
+/// converted by the get alone, as soon: no `property_key` intrinsic, which
+/// compiled code exits at. A literal's key needs none either. As
+/// many intrinsics (the nullish check's) as with a named key.
+#[test]
+fn a_computed_key_binding_pattern_converts_its_key_in_the_get() {
+    let intrinsics = |pattern: &str| {
+        let src = format!("function f(o, k) {{ var {pattern} = o; return v + b; }}");
+        let m = cloison::js::compile(&src).unwrap();
+        cloison::asm::disassemble(&m).matches("Intrinsic").count()
+    };
+    let named = intrinsics("{ a: v, b }");
+    assert_eq!(intrinsics("{ [k]: v, b }"), named);
+    assert_eq!(intrinsics("{ ['a']: v, [1]: b }"), named);
+    // (Still converted at once before a target's reference, or for a
+    // rest's list: once, not twice.)
+    assert_eq!(intrinsics("{ [k]: v, b, ...r }"), intrinsics("{ a: v, b, ...r }") + 1);
+}
+
 /// An opcode the JIT leaves to the interpreter on execution must not keep an
 /// ordinary function interpreted when it is on a cold path (#241).
 #[test]

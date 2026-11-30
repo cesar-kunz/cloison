@@ -7085,12 +7085,44 @@ impl<'a> Gen<'a> {
                 };
                 let v = self.alloc(pos)?;
                 for (key, p, d) in ps {
-                    match key {
+                    let m = self.temp;
+                    // (The key, then a target's object and key, then the
+                    // property's value: ECMA-262 13.15.5.3-5.)
+                    let kr = match key {
                         PatKey::Name(n) => {
                             if let Some(k) = keys {
                                 self.string(n);
                                 self.emit(Op::PushLiteral, &[Arg::Reg(k)]);
                             }
+                            None
+                        }
+                        PatKey::Computed(e) => {
+                            let kr = self.alloc(pos)?;
+                            self.into(e, kr)?;
+                            // (A property key at once: ECMA-262 13.2.5.4,
+                            // ComputedPropertyName. The rest's list too.
+                            // Only where it shows: before a target's
+                            // reference, for a rest's list that converts it
+                            // again; a literal's is one. Else the get's
+                            // conversion is as soon, and costs no call.)
+                            let shows = keys.is_some() || matches!(p, Pattern::Target(_));
+                            if shows && !matches!(e.kind, ExprKind::Str(_) | ExprKind::Num(_)) {
+                                self.intrinsic("property_key", kr, 1);
+                                self.star(kr);
+                            }
+                            if let Some(k) = keys {
+                                self.ldar(kr);
+                                self.emit(Op::PushLiteral, &[Arg::Reg(k)]);
+                            }
+                            Some(kr)
+                        }
+                    };
+                    let target = match p {
+                        Pattern::Target(t) => Some(self.target_ref(t, pos)?),
+                        _ => None,
+                    };
+                    match (key, kr) {
+                        (PatKey::Name(n), _) => {
                             // (An index key is an element's.)
                             match n.parse::<i32>().ok().filter(|i| *i >= 0 && i.to_string() == **n) {
                                 Some(i) => {
@@ -7101,34 +7133,38 @@ impl<'a> Gen<'a> {
                                 None => self.named(Op::GetNamed, src, n),
                             }
                         }
-                        PatKey::Computed(e) => {
-                            let m = self.temp;
-                            let kr = self.alloc(pos)?;
-                            self.into(e, kr)?;
-                            if let Some(k) = keys {
-                                self.ldar(kr);
-                                self.emit(Op::PushLiteral, &[Arg::Reg(k)]);
-                            }
-                            self.ldar(kr);
+                        (PatKey::Computed(_), kr) => {
+                            self.ldar(kr.expect("its key"));
                             let ic = self.auto_ic("[]keyed");
                             self.emit(Op::GetKeyed, &[Arg::Reg(src), ic]);
-                            self.temp = m;
                         }
                     }
                     self.star(v);
                     self.pattern_default(v, *d)?;
-                    self.destructure(p, v, mode, pos)?;
+                    match target {
+                        Some(t) => self.store_target(t, v)?,
+                        None => self.destructure(p, v, mode, pos)?,
+                    }
+                    self.temp = m;
                 }
                 if let (Some(rest), Some(k)) = (rest, keys) {
                     let m = self.temp;
+                    // (A target's object and key first: 13.15.5.4.)
+                    let target = match &**rest {
+                        Pattern::Target(t) => Some(self.target_ref(t, pos)?),
+                        _ => None,
+                    };
                     let a = self.alloc(pos)?;
                     self.mov(src, a);
                     let b = self.alloc(pos)?;
                     self.mov(k, b);
                     self.intrinsic("object_rest", a, 2);
-                    self.temp = m;
                     self.star(v);
-                    self.destructure(rest, v, mode, pos)?;
+                    match target {
+                        Some(t) => self.store_target(t, v)?,
+                        None => self.destructure(rest, v, mode, pos)?,
+                    }
+                    self.temp = m;
                 }
                 self.temp = mark;
             }

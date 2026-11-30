@@ -4669,6 +4669,29 @@ fn a_computed_key_binding_pattern_converts_its_key_in_the_get() {
     assert_eq!(intrinsics("{ [k]: v, b, ...r }"), intrinsics("{ a: v, b, ...r }") + 1);
 }
 
+/// An array pattern's elision is one step (`pattern_skip`, which steps a
+/// builtin's state in place too), not that and an `IteratorNext`.
+#[test]
+fn an_elision_steps_in_one_call() {
+    let ops = |pattern: &str, op: &str| {
+        let src = format!("function f(a) {{ var {pattern} = a; return x; }}");
+        let m = cloison::js::compile(&src).unwrap();
+        cloison::asm::disassemble(&m).matches(op).count()
+    };
+    assert_eq!(ops("[, x, , , ]", "IteratorNext"), ops("[x]", "IteratorNext"));
+    assert_eq!(ops("[, x, , , ]", "Intrinsic"), ops("[x]", "Intrinsic") + 3);
+    let src = "var r = [];
+var [, a, , b] = 'x\\u{1F600}yz'; r.push(a, b);
+var [, c, , d] = new Map([[1, 2], [3, 4], [5, 6], [7, 8]]); r.push(c, d);
+var [, , , , e] = [1, 2]; r.push(e);
+var [, f] = new Set([9, 10]); r.push(f);
+function* g() { yield 1; yield 2; } var [, h, , k] = g(); r.push(h, k);
+r.join();";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), "\u{1F600},z,3,4,7,8,,10,2,");
+}
+
 /// An opcode the JIT leaves to the interpreter on execution must not keep an
 /// ordinary function interpreted when it is on a cold path (#241).
 #[test]

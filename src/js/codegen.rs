@@ -6998,6 +6998,22 @@ impl<'a> Gen<'a> {
                     if close {
                         self.pause_try();
                     }
+                    if e.is_none() {
+                        // (An elision: a step that doesn't read a record's
+                        // step's `value`, a builtin's in place, as
+                        // `IteratorNext`'s: see `pattern_skip`.)
+                        // (`undefined` stepped, else `HOLE`, done.)
+                        self.intrinsic("pattern_skip", it, 1);
+                        self.emit(Op::TestUndefined, &[]);
+                        self.jump_if(Jmp::True, have);
+                        self.emit(Op::LdaUndefined, &[]);
+                        self.star(it);
+                        self.bind(have);
+                        if close {
+                            self.resume_try();
+                        }
+                        continue;
+                    }
                     self.emit(Op::IteratorNext, &[Arg::Reg(it)]);
                     self.star(v);
                     if close {

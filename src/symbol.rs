@@ -811,20 +811,33 @@ pub(crate) fn record_parts(r: Value) -> (Value, Value) {
 /// IteratorStep of `it` with its `next`: the next value, or `None` when
 /// done.
 pub(crate) fn step_with(vm: &mut Vm, it: Value, next: Value) -> Result<Option<Value>> {
+    step::<true>(vm, it, next)
+}
+
+/// [`step_with`] not reading the step's `value` (IteratorStep, not
+/// IteratorStepValue: an array pattern's elision): `undefined` for it.
+pub(crate) fn step_done(vm: &mut Vm, it: Value, next: Value) -> Result<Option<Value>> {
+    step::<false>(vm, it, next)
+}
+
+#[inline(always)]
+fn step<const VALUE: bool>(vm: &mut Vm, it: Value, next: Value) -> Result<Option<Value>> {
     if !is_callable(next) {
         return Err(Error::type_error("iterator.next is not a function"));
     }
+    // (Without the value, a step that isn't done gives `undefined`.)
+    let only_done = |v: Option<Value>| if VALUE { v } else { v.map(|_| Value::UNDEFINED) };
     // (The builtin array iterator's step, its result object unobservable:
     // fresh, its own data properties read back at once.)
     if is_native(vm, next, array_iterator_next) && it.is_cell() && Obj::of(it).class() == Class::ArrayIterator {
-        return array_step(vm, it).map(Fresh::take);
+        return array_step(vm, it).map(|r| only_done(Fresh::take(r)));
     }
     // (`matchAll`'s, the same way.)
     if it.is_cell()
         && Obj::of(it).class() == Class::RegExpStringIterator
         && is_native(vm, next, crate::builtins::regexp_string_iterator_next)
     {
-        return crate::builtins::regexp_string_iterator_step(vm, it).map(Fresh::take);
+        return crate::builtins::regexp_string_iterator_step(vm, it).map(|r| only_done(Fresh::take(r)));
     }
     // (The result rooted across `done`'s getter.)
     let s = Scope::new(vm);
@@ -835,6 +848,9 @@ pub(crate) fn step_with(vm: &mut Vm, it: Value, next: Value) -> Result<Option<Va
     let (a_done, a_value) = (vm.a_done, vm.a_value);
     if to_boolean(vm.get_atom_b(r.v(), a_done)?.take()) {
         return Ok(None);
+    }
+    if !VALUE {
+        return Ok(Some(Value::UNDEFINED));
     }
     vm.get_atom_b(r.v(), a_value).map(|v| Some(v.take()))
 }

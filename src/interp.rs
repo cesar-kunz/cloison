@@ -1197,6 +1197,22 @@ handlers! {
         {
             next!(any, Op::Intrinsic.size(), Value::number(crate::math::pow(a, b)))
         }
+        // An array pattern's elision: a builtin's state stepped in its
+        // registers, as `IteratorNext` does (one call, not two), but
+        // `undefined` for the value (see `intrinsics::pattern_skip`).
+        if f as usize == crate::intrinsics::pattern_skip as *const () as usize {
+            let res = with_top_acc(regs, acc, |vm, _| {
+                let s = *regs.add(first);
+                let r = if s.is_undefined() || crate::symbol::is_open_state(s) {
+                    crate::symbol::iterator_next(vm, regs.add(first))
+                        .map(|v| if v == Value::HOLE { v } else { Value::UNDEFINED })
+                } else {
+                    f(vm, args)
+                };
+                if vm.conv_thrown { Err(vm.take_conv_error()) } else { r }
+            });
+            next_or_throw!(Op::Intrinsic.size(), res)
+        }
         (*frame_vm(regs)).intrinsic_code = frame_code(regs);
         // (What a conversion or a string past the longest left pending,
         // thrown as a native's caller throws it: see `call_function_on`. As

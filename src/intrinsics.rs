@@ -112,6 +112,7 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     }),
     ("dynamic_import", |vm, a| crate::module::dynamic_import(vm, a[0], a[1], a[2], a[3]).map(Fresh::take)),
     ("import_meta", |vm, a| crate::module::import_meta(vm, a[0]).map(Fresh::take)),
+    ("pattern_skip", pattern_skip),
 ];
 
 /// `using x = v` (`[state, v, async]`): `v` added to the statement list's
@@ -957,6 +958,20 @@ fn pattern_step(vm: &mut Vm, a: &[Value]) -> Result<Value> {
         return Ok(Value::HOLE);
     }
     iterator_step(vm, a)
+}
+
+/// An array pattern's elision: `[state]`, `IteratorOpen`'s, stepped
+/// without reading a record's step's `value` (IteratorStep, ECMA-262
+/// 8.6.2 `Elision`): `undefined`, or `HOLE` once done. A builtin's state
+/// the interpreter steps itself, in its registers, as `IteratorNext` does
+/// (one call per elision: see `op_intrinsic`); this can't.
+pub(crate) fn pattern_skip(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+    if a[0].is_undefined() {
+        return Ok(Value::HOLE);
+    }
+    assert!(!crate::symbol::is_open_state(a[0]), "an elision's builtin step runs in place: see `op_intrinsic`");
+    let (it, next) = crate::symbol::record_parts(a[0]);
+    Ok(crate::symbol::step_done(vm, it, next)?.unwrap_or(Value::HOLE))
 }
 
 /// An array pattern's rest: `[iterator]`'s remaining values.

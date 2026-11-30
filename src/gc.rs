@@ -2560,8 +2560,9 @@ impl Vm {
             let done = gc.marker.as_ref().is_some_and(|m| m.shared.state().done);
             // The final pause: the marker is done, or the heap or code has
             // outgrown the cycle (the mutator then finishes the marking: a
-            // marker short of time left code dead `eval`s made to pile up).
-            if done || self.heap.allocated() > 2 * gc.full_at || gc.code_outgrown() {
+            // marker short of time left code dead `eval`s made to pile up),
+            // or the heap is near its limit (`Heap::near_limit`).
+            if done || self.heap.allocated() > 2 * gc.full_at || gc.code_outgrown() || self.heap.near_limit() {
                 Collection::Final
             } else if self.heap.since() >= gc.budget() {
                 Collection::MinorShade
@@ -2579,7 +2580,13 @@ impl Vm {
             || gc.code_full()
             || self.shapes_full()
         {
-            if gc.stw || gc.always_full { Collection::Full } else { Collection::Start }
+            if gc.stw || gc.always_full || self.heap.near_limit() { Collection::Full } else { Collection::Start }
+        } else if self.heap.near_limit() {
+            // Near the limit (`Heap::near_limit`), a full collection, and
+            // stopping the world: what a cycle lets the program allocate
+            // while the marker runs could reach the limit before the
+            // cycle frees its garbage.
+            Collection::Full
         } else {
             Collection::Minor
         };
@@ -4283,7 +4290,11 @@ impl Vm {
         let (mut at, mut end) = (0usize, 0usize);
         for &(p, n) in &from {
             if at + n > end {
-                let Some(b) = self.heap.evacuation_block(policy().fresh || mode == Evacuate::All) else { break };
+                let Some(b) =
+                    self.heap.evacuation_block(policy().fresh || mode == Evacuate::All, mode == Evacuate::All)
+                else {
+                    break;
+                };
                 at = b;
                 end = at + BLOCK;
             }

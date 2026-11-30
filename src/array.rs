@@ -489,6 +489,7 @@ pub(crate) fn array_join(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value>
     if (len - 1.0) * sep.len() as f64 > crate::vm::MAX_STRING_LEN as f64 {
         return Err(Error::range_error("Invalid string length"));
     }
+    vm.check_string_room((len - 1.0) * sep.len() as f64)?;
     vm.handle_scope(|vm| {
         vm.handles.extend([Value::HOLE, o]);
         let mut out: Vec<u16> = Vec::new();
@@ -1832,11 +1833,22 @@ fn array_from_string_raw(vm: &mut Vm, items: Value, out: Value, mapfn: Value, th
 fn array_from_list_raw(vm: &mut Vm, items: Value, out: Value, mapfn: Value, that: Value) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, items)?;
+    // (Step 13's Construct(Array, « len »): a RangeError past 2^32 - 1,
+    // ArrayCreate's. One for a result the heap can't hold comes before
+    // reading the elements only where nothing sees the reads and there is
+    // no map function, see `room_for`.)
+    if len > u32::MAX as f64 {
+        return Err(Error::range_error("Invalid array length"));
+    }
+    let fits = room_for(vm, len, mapfn.is_undefined() && crate::builtins::reads_unseen(o))?;
     let mut i = 0.0;
     while i < len {
         // take: given at once to the map function, or to create.
         let v = get(vm, o, i)?.take();
         let v = if mapfn.is_undefined() { v } else { vm.call_b(mapfn, that, &[v, Value::number(i)])?.take() };
+        if !fits {
+            grow_room(vm, out, i)?;
+        }
         create(vm, out, i, v)?;
         i += 1.0;
     }
@@ -1914,17 +1926,47 @@ pub(crate) fn array_find_last_index(vm: &mut Vm, this: Value, a: Args<'_>) -> Re
     find_last(vm, this, &a, true)
 }
 
-/// A new array of `len` elements, element `i` from `f(i)`.
-fn array_from_fn(vm: &mut Vm, len: f64, mut f: impl FnMut(&mut Vm, f64) -> Result<Value>) -> Result<Value> {
+/// Whether the heap has room for an array of `len` elements; if not, a
+/// RangeError at once (an implementation's limit: so V8's "Invalid array
+/// length" for `with`, `toSpliced`, `Array.from`; JSC's "Out of memory")
+/// where `unseen`, nothing seeing the reads that fill it. Else the reads
+/// come first (SpiderMonkey's order, the spec's: ArrayCreate(len) itself
+/// allocates nothing), the error when the array must grow past the room
+/// (`grow_room`).
+fn room_for(vm: &Vm, len: f64, unseen: bool) -> Result<bool> {
+    match vm.check_array_room(len) {
+        Ok(()) => Ok(true),
+        Err(e) if unseen => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// A RangeError if storing element `i` into the new array `out` would take
+/// more than the heap's room (see `room_for`): growing its elements, or,
+/// whatever holds them, `i + 1` words.
+#[cold]
+fn grow_room(vm: &Vm, out: Value, i: f64) -> Result<()> {
+    vm.check_array_room(i + 1.0)?;
+    crate::builtins::check_push_room(vm, out)
+}
+
+/// A new array of `len` elements, element `i` from `f(i)`, which reads
+/// `src`: a RangeError past 2^32 - 1 (ArrayCreate's), or if the heap can't
+/// hold them, before any `f` if `src`'s reads are unseen (see `room_for`).
+fn array_from_fn(vm: &mut Vm, len: f64, src: Value, mut f: impl FnMut(&mut Vm, f64) -> Result<Value>) -> Result<Value> {
     if len > u32::MAX as f64 {
         return Err(Error::range_error("Invalid array length"));
     }
+    let fits = room_for(vm, len, crate::builtins::reads_unseen(src))?;
     // (Held across `f`'s getters: rooted.)
     let sc = Scope::new(vm);
     let out = vm.mu().new_array().root(&sc);
     let mut i = 0.0;
     while i < len {
         let v = f(vm, i)?;
+        if !fits {
+            grow_room(vm, out.v(), i)?;
+        }
         create(vm, out.v(), i, v)?;
         i += 1.0;
     }
@@ -1935,7 +1977,7 @@ fn array_from_fn(vm: &mut Vm, len: f64, mut f: impl FnMut(&mut Vm, f64) -> Resul
 fn array_to_reversed(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
-    array_from_fn(vm, len, |vm, i| get(vm, o, len - 1.0 - i).map(Fresh::take))
+    array_from_fn(vm, len, o, |vm, i| get(vm, o, len - 1.0 - i).map(Fresh::take))
 }
 
 /// `toSorted(compare)`: a sorted copy.
@@ -1947,7 +1989,7 @@ fn array_to_sorted(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
     // (`this` to `array_sort`, held by Rust alone: rooted.)
-    let out = vm.fresh(|vm| array_from_fn(vm, len, |vm, i| get(vm, o, i).map(Fresh::take)))?.root(&sc).v();
+    let out = vm.fresh(|vm| array_from_fn(vm, len, o, |vm, i| get(vm, o, i).map(Fresh::take)))?.root(&sc).v();
     vm.with_args(&[cmp], |vm, a| array_sort(vm, out, a))
 }
 
@@ -1967,7 +2009,7 @@ fn array_to_spliced(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     if n > 9007199254740991.0 {
         return Err(Error::type_error("Invalid array length"));
     }
-    array_from_fn(vm, n, |vm, i| {
+    array_from_fn(vm, n, o, |vm, i| {
         if i < start {
             get(vm, o, i).map(Fresh::take)
         } else if i < start + items.len() as f64 {
@@ -1989,5 +2031,5 @@ fn array_with(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
         return Err(Error::range_error("Invalid index"));
     }
     let v = arg(&a, 1);
-    array_from_fn(vm, len, |vm, i| if i == k { Ok(v) } else { get(vm, o, i).map(Fresh::take) })
+    array_from_fn(vm, len, o, |vm, i| if i == k { Ok(v) } else { get(vm, o, i).map(Fresh::take) })
 }

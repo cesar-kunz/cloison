@@ -637,3 +637,28 @@ fn resources_disposed_asynchronously_survive_full_collections() {
     );
     assert_eq!(out.status.code(), Some(0));
 }
+
+/// Reaching the heap's limit ends the shell with a message and exit code
+/// 5 (SpiderMonkey's shell's), what it printed before written out: not a
+/// panic's SIGABRT and core. And a heap whose live cells take most
+/// of the limit, its garbage the rest, collects fully before reaching it:
+/// with 38 MiB live, the next full collection was due at 64 MiB of
+/// blocks, and a 48 MiB limit ended the run first.
+#[test]
+fn the_heap_limit_ends_the_shell_cleanly() {
+    let src = "print('before'); var a = []; for (;;) a.push({});";
+    let out = cloison("heap-limit", src).env("CLOISON_HEAP_LIMIT", "32").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "before\n");
+    assert!(err.starts_with("cloison: fatal: out of memory: the heap is limited to 32 MiB"), "{err}");
+
+    let src = "var live = [];\n\
+               for (var i = 0; i < 300000; i++) live.push({a: i, b: i + 1, c: [i]});\n\
+               var ring = new Array(20000);\n\
+               for (var k = 0; k < 3000000; k++) ring[k % 20000] = {x: k, y: [k, k]};\n\
+               live.length";
+    let out = cloison("heap-limit-garbage", src).env("CLOISON_HEAP_LIMIT", "48").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "300000\n", "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0));
+}

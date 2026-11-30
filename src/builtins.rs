@@ -718,10 +718,27 @@ fn string_repeat(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     if n < 0.0 || n == f64::INFINITY {
         return Err(Error::range_error("Invalid count value"));
     }
-    if n * u.len() as f64 > (1u64 << 30) as f64 {
+    let len = n * u.len() as f64;
+    if len > crate::vm::MAX_STRING_LEN as f64 {
         return Err(Error::range_error("Invalid string length"));
     }
-    Ok(vm.mu().new_string(&u.repeat(n as usize)).v())
+    vm.check_string_room(len)?;
+    // (Written in place: a copy made first and then copied into the heap
+    // took twice the memory, 2 GB at its peak for 2^29 units.)
+    let s = vm.mu().new_string_with(len as usize, |out| {
+        if out.is_empty() {
+            return;
+        }
+        // (The copy doubled, `[T]::repeat`'s way.)
+        out[..u.len()].copy_from_slice(&u);
+        let mut done = u.len();
+        while done < out.len() {
+            let k = done.min(out.len() - done);
+            out.copy_within(..k, done);
+            done += k;
+        }
+    });
+    Ok(s.v())
 }
 
 /// `padStart` (`start`) and `padEnd`.
@@ -741,6 +758,7 @@ fn pad(vm: &mut Vm, this: Value, a: &[Value], start: bool) -> Result<Value> {
     if max > (1u64 << 30) as f64 {
         return Err(Error::range_error("Invalid string length"));
     }
+    vm.check_string_room(max)?;
     let fill_len = max as usize - u.len();
     let mut f: Vec<u16> = filler.iter().cycle().take(fill_len).copied().collect();
     let out = if start {
@@ -4903,9 +4921,21 @@ fn rx_split_with_raw(vm: &mut Vm, s: Value, limit: Value, splitter: Value, out: 
         }
         p = e;
         let ncaps = (get_length(vm, z.peek(), "length")? - 1.0).max(0.0) as usize;
+        // (A result whose `length` is user code's: up to `lim` of its
+        // captures go into the array, a RangeError if the heap can't hold
+        // them. Each is read before it is stored (steps 21.k–m), so the
+        // error comes first only where no read is seen (`reads_unseen`),
+        // else when the array must grow past the heap's room.)
+        let fits = vm.check_array_room(n + (ncaps as f64).min(lim - n));
+        if fits.is_err() && reads_unseen(z.peek()) {
+            return fits.map(|()| out);
+        }
         for k in 1..=ncaps {
             let sc_v = Scope::new(vm);
             let v = vm.get_keyed_b(z.peek(), Value::number(k as f64))?.root(&sc_v);
+            if fits.is_err() {
+                check_push_room(vm, out)?;
+            }
             crate::vm::array_push(vm, out, &[v.peek()])?;
             n += 1.0;
             if n == lim {
@@ -4918,6 +4948,49 @@ fn rx_split_with_raw(vm: &mut Vm, s: Value, limit: Value, splitter: Value, out: 
     let part = vm.mu().new_string(&su[p.min(size)..]).root(&sc_part);
     crate::vm::array_push(vm, out, &[part.v()])?;
     Ok(out)
+}
+
+/// Whether reading `o`'s indexed properties runs nothing and throws
+/// nothing: an ordinary object or array whose elements are data (no
+/// index among its names, no attribute; an array's far ones are data
+/// too, see `far`), on a chain of such objects without elements.
+pub(crate) fn reads_unseen(o: Value) -> bool {
+    use crate::object::{EXTERNAL, PROTOTYPE};
+    if !o.is_cell() {
+        return false;
+    }
+    let mut obj = Obj::of(o);
+    let far = if obj.class() == Class::Array { crate::far::FAR } else { 0 };
+    if !matches!(obj.class(), Class::Plain | Class::Array) || obj.flags() & !(EXTERNAL | PROTOTYPE | far) != 0 {
+        return false;
+    }
+    loop {
+        let p = obj.shape().live().proto;
+        if !p.is_cell() {
+            return true;
+        }
+        obj = Obj::of(p);
+        if !matches!(obj.class(), Class::Plain | Class::Array)
+            || obj.flags() & !(EXTERNAL | PROTOTYPE) != 0
+            || obj.elems_len() != 0
+        {
+            return false;
+        }
+    }
+}
+
+/// A RangeError if pushing onto the array `out` must grow its elements
+/// past the heap's room (as `Vm::reserve_elems` grows them): the new
+/// elements while the old are still there, and the earlier ones, not
+/// yet collected, as many words as the new together.
+pub(crate) fn check_push_room(vm: &Vm, out: Value) -> Result<()> {
+    let o = Obj::of(out);
+    let len = o.elems_len() as usize;
+    let cap = crate::raw::values_cap(o.elems()).unwrap_or(0);
+    if len < cap {
+        return Ok(());
+    }
+    vm.check_array_room((cap + 2 * (len + 1).max(cap * 2).max(4)) as f64)
 }
 
 /// `RegExp.prototype[Symbol.matchAll]` (22.2.6.9): a copy (of the

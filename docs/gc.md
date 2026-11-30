@@ -680,8 +680,20 @@ stores, which follow the same rules by hand.
   at least; `CLOISON_GC_GROWTH` sets the percentage, 50), counted two
   ways, whichever comes first: blocks in use since the sweep, and bytes
   minor collections promoted (allocation into recycled holes adds no
-  blocks). Not yet: a CPU-share target, and `CLOISON_HEAP_LIMIT` steering
-  it.
+  blocks). Not yet: a CPU-share target.
+- **Near the heap's limit** (`CLOISON_HEAP_LIMIT`, `Vm::set_heap_limit`):
+  past three quarters of it in blocks, every collection is a full
+  stop-the-world one, and the next is requested before half the room
+  left is taken (`Heap::near_limit`); evacuation takes no fresh block the
+  limit hasn't room for. Builtins that know how big what they make will
+  be (`toReversed`, `with`, `Array.from`, `repeat`, `join`, `split`'s
+  captures) throw a RangeError if it can't fit in the limit
+  (`Vm::check_array_room`). Any other allocation past the limit panics
+  with "out of memory" (`heap::OUT_OF_MEMORY`): an allocation can't fail
+  at most of its sites, so it isn't a JS exception. An embedder's
+  `catch_unwind` gets the VM back as between runs (poisoned if a
+  collection reached the limit); the shell prints the message and exits
+  with code 5.
 - **When marking starts**: earlier by what the last cycle grew the heap
   by while marking, so the heap peaks about where a stop-the-world
   collection would have let it.

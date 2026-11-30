@@ -48,11 +48,37 @@ extern "C" fn on_segv(_: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void
     }
 }
 
+/// The exit code of a run that reached the heap's limit (SpiderMonkey's
+/// shell's too).
+const OUT_OF_MEMORY_EXIT: i32 = 5;
+
+/// A run that reached the heap's limit (the panic `heap::OUT_OF_MEMORY`
+/// starts, see `Heap::fresh_blocks`) ends the process with a message and
+/// [`OUT_OF_MEMORY_EXIT`], as a resource limit, not a crash: under
+/// `panic = "abort"`, a SIGABRT and a core. Other panics are left to the
+/// default hook.
+fn exit_when_out_of_memory() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let p = info.payload();
+        let msg = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied());
+        match msg {
+            Some(m) if m.starts_with(cloison::heap::OUT_OF_MEMORY) => {
+                let _ = std::io::stdout().flush();
+                eprintln!("cloison: fatal: {m}");
+                std::process::exit(OUT_OF_MEMORY_EXIT);
+            }
+            _ => default(info),
+        }
+    }));
+}
+
 fn main() -> ExitCode {
     // Output piped into a reader that has gone (`| head`) ends the
     // process, as SpiderMonkey's and QuickJS's shells (Rust ignores
     // SIGPIPE: `print` would go on failing to write).
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    exit_when_out_of_memory();
     if std::env::var_os("CLOISON_SEGV").is_some() {
         unsafe {
             let stack = vec![0u8; 1 << 20].leak();

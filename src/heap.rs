@@ -420,6 +420,15 @@ fn limit(mb: usize) -> usize {
     mib(mb).clamp(CHUNK, ROOM)
 }
 
+/// How the panic of a heap past its limit starts (see `Heap::fresh_blocks`).
+pub const OUT_OF_MEMORY: &str = "out of memory";
+
+#[cold]
+#[inline(never)]
+fn out_of_memory(limit: usize) -> ! {
+    panic!("{OUT_OF_MEMORY}: the heap is limited to {} MiB (CLOISON_HEAP_LIMIT)", limit >> 20)
+}
+
 /// `mb` MiB in bytes, saturating rather than wrapping.
 pub(crate) fn mib(mb: usize) -> usize {
     mb.saturating_mul(1 << 20)
@@ -702,7 +711,9 @@ impl Heap {
         self.cursor = 0;
         self.cursor_end = 0;
         self.since = 0;
-        self.budget = budget;
+        // (Near the limit, the next one before half the room left is
+        // taken: see `near_limit`.)
+        self.budget = budget.min(self.limit.saturating_sub(self.used) / 2);
         self.requested.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1018,15 +1029,17 @@ impl Heap {
 
     /// A block to copy cells into while evacuating (`Vm::evacuate`): an
     /// empty one or a free one, its metadata clear, in use; with `fresh`,
-    /// a fresh one if there is neither.
-    pub(crate) fn evacuation_block(&mut self, fresh: bool) -> Option<usize> {
+    /// a fresh one if there is neither and the limit has room for it (or,
+    /// with `stress`, `CLOISON_GC_EVACUATE=all`'s, even if not: a
+    /// collection that reaches the limit, for tests).
+    pub(crate) fn evacuation_block(&mut self, fresh: bool, stress: bool) -> Option<usize> {
         let b = if let Some(b) = self.empty.pop() {
             self.clean(b as usize, 1);
             b as usize
         } else if let Some(b) = self.free.pop() {
             self.clear_meta(self.block_addr(b as usize) as usize, 1);
             b as usize
-        } else if fresh {
+        } else if fresh && (stress || self.fresh_room(1)) {
             self.fresh_blocks(1)
         } else {
             return None;
@@ -1072,15 +1085,47 @@ impl Heap {
         self.limit = (self.top * BLOCK).saturating_add(bytes).min(ROOM);
     }
 
+    /// The most bytes of blocks the heap may hand out (`CLOISON_HEAP_LIMIT`,
+    /// [`Heap::set_limit`]).
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Hand out no more than `bytes` of blocks (clamped to between 8 MiB
+    /// and the slice's room). Blocks already handed out stay: below them,
+    /// the heap takes no fresh one.
+    pub fn set_limit(&mut self, bytes: usize) {
+        self.limit = bytes.clamp(CHUNK, ROOM);
+    }
+
+    /// Whether the blocks in use are within a quarter of the limit:
+    /// collections are then full ones, and requested before the limit is
+    /// (see `Heap::collected`, `Vm::collect`), so that the garbage is
+    /// freed before the limit ends the run.
+    pub(crate) fn near_limit(&self) -> bool {
+        self.used > self.limit - self.limit / 4
+    }
+
+    /// Whether `n` more fresh blocks are within the limit.
+    fn fresh_room(&self, n: usize) -> bool {
+        (self.top + n) * BLOCK <= self.limit
+    }
+
     /// `n` contiguous blocks never used before: the first's index.
+    ///
+    /// Past the limit, a panic whose message starts with
+    /// [`OUT_OF_MEMORY`]: an embedder's `catch_unwind` gets the VM back as
+    /// between runs (or poisoned, if a collection's copies reached it),
+    /// and the shell ends with that message and an exit code of its own,
+    /// not a crash. Not a JS exception: most of what allocates has no way
+    /// to fail. (The builtins that know how big what they make will be
+    /// throw a RangeError first, see `Vm::check_array_room`.)
     fn fresh_blocks(&mut self, n: usize) -> usize {
         let b = self.top;
         let end = (b + n) * BLOCK;
-        assert!(
-            end <= self.limit,
-            "out of memory: the heap is limited to {} MiB (CLOISON_HEAP_LIMIT)",
-            self.limit >> 20
-        );
+        if !self.fresh_room(n) {
+            out_of_memory(self.limit);
+        }
         if end > self.committed {
             let more = (end - self.committed).next_multiple_of(CHUNK);
             commit(self.base + self.committed, more);

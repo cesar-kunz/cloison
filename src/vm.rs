@@ -2297,6 +2297,38 @@ impl Vm {
         self.heap.allocated()
     }
 
+    /// Let the heap use no more than `bytes` of blocks (as
+    /// `CLOISON_HEAP_LIMIT`, which is in MiB; clamped to between 8 MiB and
+    /// the heap's address space). Near it collections are full ones; past
+    /// it, what the builtins know is too big throws a RangeError (see
+    /// [`Vm::check_array_room`]), and any other allocation panics with a
+    /// message starting with [`crate::heap::OUT_OF_MEMORY`], which leaves
+    /// the VM as between runs to a `catch_unwind` (or poisoned, if a
+    /// collection reached the limit).
+    pub fn set_heap_limit(&mut self, bytes: usize) {
+        self.heap.set_limit(bytes);
+    }
+
+    /// A RangeError if an array of `len` elements, a word each, is more
+    /// than the heap may hold (see [`Vm::set_heap_limit`]): for builtins
+    /// that know how long what they make will be (`toReversed`, `with`,
+    /// `Array.from`), to throw before filling it, not reach the limit.
+    pub(crate) fn check_array_room(&self, len: f64) -> Result<()> {
+        if len * 8.0 > self.heap.limit() as f64 {
+            return Err(Error::range_error("Invalid array length"));
+        }
+        Ok(())
+    }
+
+    /// [`Vm::check_array_room`] for a string of `len` code units, two
+    /// bytes each.
+    pub(crate) fn check_string_room(&self, len: f64) -> Result<()> {
+        if len * 2.0 > self.heap.limit() as f64 {
+            return Err(Error::range_error("Invalid string length"));
+        }
+        Ok(())
+    }
+
     /// Check every cell of the heap (see `Heap::verify`), for tests: the
     /// cells walked.
     pub fn verify_heap(&mut self) -> usize {
@@ -11138,6 +11170,34 @@ out.join();"#;
                 vm.verify_heap();
             }
         }
+    }
+
+    /// A heap limit set on the VM: what the builtins know won't fit in it
+    /// throws a RangeError before it is made, what fits is made.
+    #[test]
+    fn results_past_the_heap_limit_throw() {
+        let mut vm = Vm::new();
+        vm.set_heap_limit(64 << 20);
+        let src = "function err(f) { try { f(); return 'none'; } catch (e) { return e.constructor.name; } }\n\
+                   [err(() => Array.from({length: 2 ** 24})), err(() => 'x'.repeat(2 ** 26)),\n\
+                    err(() => 'x'.padStart(2 ** 26)), err(() => new Array(2 ** 26).join('x')),\n\
+                    Array.from({length: 2 ** 20}).length, 'x'.repeat(2 ** 20).length].join()";
+        let r = vm.run(&crate::js::compile(src).unwrap()).map(|v| display(v, &vm));
+        assert_eq!(r.as_deref(), Ok("RangeError,RangeError,RangeError,RangeError,1048576,1048576"));
+        // `split`'s captures of a custom `exec` result: read one by one
+        // where a read is seen (a getter), the RangeError once the array
+        // must grow past the room, not first.
+        let src = "var reads = 0, n = 0; RegExp.prototype.exec = function () { if (n++) return null;\n\
+                   this.lastIndex = 1; return {length: 2 ** 53, get 1() { reads++; return 'c'; }}; };\n\
+                   var e; try { 'xx'.split(/x/); } catch (x) { e = x.constructor.name; } [e, reads].join()";
+        let r = vm.run(&crate::js::compile(src).unwrap()).map(|v| display(v, &vm));
+        assert_eq!(r.as_deref(), Ok("RangeError,1"));
+        // Array.from and toReversed the same way.
+        let src = "var reads = 0, o = {length: 2 ** 24, get 0() { reads++; return 1; }, get 16777215() { reads++; return 1; }}, out = [];\n\
+                   for (var f of [() => Array.from(o), () => Array.prototype.toReversed.call(o)])\n\
+                   try { f(); } catch (x) { out.push(x.constructor.name); } out.push(reads); out.join()";
+        let r = vm.run(&crate::js::compile(src).unwrap()).map(|v| display(v, &vm));
+        assert_eq!(r.as_deref(), Ok("RangeError,RangeError,2"));
     }
 
     /// ToBoolean, the one runtime call compiled code makes with no way to

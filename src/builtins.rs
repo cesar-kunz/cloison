@@ -1360,7 +1360,9 @@ fn function_bind(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
         }
         (code.length as f64 - args.len() as f64).max(0.0)
     } else {
-        let len = if vm.own_property(target, crate::vm::Key::Name(a_length)).is_some() {
+        // (HasOwnProperty: a proxy's `getOwnPropertyDescriptor` asked.)
+        let has_length = crate::proxy::get_own_property(vm, target, crate::vm::Key::Name(a_length))?.is_some();
+        let len = if has_length {
             let l = vm.get_atom_b(this, a_length)?;
             match l.peek().as_number() {
                 Some(n) if n == f64::INFINITY => n,

@@ -41,10 +41,16 @@ struct Message {
 }
 
 /// An agent's mailbox: the broadcast it hasn't taken yet, and whether
-/// the agent has ended (then it takes none: a broadcast skips it).
+/// the agent has ended (then it takes none: a broadcast skips it). And
+/// what wakes the agent idling in its event loop (its async waiters'
+/// signal, see `shared::idle_until`), which it sets before its script
+/// runs: a message is for it to take there too, else a broadcast waiting
+/// for it to take one and the agent waiting for a notify only the
+/// broadcaster can make, after, would wait forever.
 struct Mailbox {
     slot: Mutex<Slot>,
     cv: Condvar,
+    signal: std::sync::OnceLock<Arc<Condvar>>,
 }
 
 #[derive(Default)]
@@ -57,12 +63,29 @@ impl Mailbox {
     /// Ended: no broadcast waits for it any more (one it had not taken
     /// released).
     fn close(&self) {
-        let mut slot = lock(&self.slot);
-        slot.closed = true;
-        if let Some(m) = slot.message.take() {
-            crate::shared::release(m.block as *mut crate::shared::Block);
+        {
+            let mut slot = lock(&self.slot);
+            slot.closed = true;
+            if let Some(m) = slot.message.take() {
+                crate::shared::release(m.block as *mut crate::shared::Block);
+            }
+            self.cv.notify_all();
         }
-        self.cv.notify_all();
+        self.wake();
+    }
+
+    /// The agent woken if it idles in its event loop (the slot's lock
+    /// not held: the agent takes it under the waiters', idling).
+    fn wake(&self) {
+        if let Some(s) = self.signal.get() {
+            crate::shared::wake(s);
+        }
+    }
+
+    /// Whether the agent has something to do: a message, or to end.
+    fn ready(&self) -> bool {
+        let slot = lock(&self.slot);
+        slot.message.is_some() || slot.closed
     }
 }
 
@@ -156,7 +179,8 @@ fn agent_start(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     if vm.agent.started.len() >= MAX_AGENTS {
         return Err(Error::type_error(format!("$262.agent.start: more than {MAX_AGENTS} agents")));
     }
-    let mailbox = Arc::new(Mailbox { slot: Mutex::new(Slot::default()), cv: Condvar::new() });
+    let mailbox =
+        Arc::new(Mailbox { slot: Mutex::new(Slot::default()), cv: Condvar::new(), signal: Default::default() });
     let (agent, reports) = (mailbox.clone(), vm.agent.reports.clone());
     // (Agents start agents too: past the heaps a process has, the start
     // that finds none throws, here rather than in the agent's thread.)
@@ -198,6 +222,7 @@ fn report_error(line: std::fmt::Arguments) {
 
 fn run_agent_vm(mut vm: Vm, src: &[u16], mailbox: &Mailbox, reports: Reports) {
     vm.agent.report_to = Some(reports);
+    let _ = mailbox.signal.set(crate::shared::signal(&vm));
     let module = match crate::js::compile_source(&crate::js::lex::Source::from_units(src)) {
         Ok(m) => m,
         Err(e) => {
@@ -205,29 +230,45 @@ fn run_agent_vm(mut vm: Vm, src: &[u16], mailbox: &Mailbox, reports: Reports) {
             return;
         }
     };
-    if let Err(e) = vm.run(&module) {
+    // (Its event loop is the mailbox loop below: a top-level waitAsync's
+    // waiter settles there, broadcasts taken meanwhile.)
+    if let Err(e) = vm.run_jobs_only(&module) {
         report_error(format_args!("uncaught {}", vm.uncaught_message(&e)));
         return;
     }
+    // (Its event loop is this one: between broadcasts, its async waiters
+    // settled as they are notified or time out, a broadcast taken
+    // meanwhile; see `Mailbox`.)
     loop {
         let m = {
             let mut slot = lock(&mailbox.slot);
             loop {
                 if let Some(m) = slot.message.take() {
                     mailbox.cv.notify_all();
-                    break m;
+                    break Some(m);
                 }
                 if slot.closed {
                     return;
                 }
+                if crate::shared::settling(&vm) {
+                    break None;
+                }
                 slot = mailbox.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
             }
+        };
+        let Some(m) = m else {
+            crate::shared::idle_until(&mut vm, || mailbox.ready());
+            if let Err(e) = vm.enter_then(false, |vm| crate::shared::poll(vm).map(|_| Value::UNDEFINED)) {
+                report_error(format_args!("uncaught {}", vm.uncaught_message(&e)));
+                return;
+            }
+            continue;
         };
         let Some(callback) = vm.agent.callback else {
             crate::shared::release(m.block as *mut crate::shared::Block);
             continue;
         };
-        let r = vm.enter(|vm| {
+        let r = vm.enter_then(false, |vm| {
             // (The new buffer's length is read seq-cst, after the message:
             // a catch-up for both, after the read, as by `read_length`; for
             // the message alone if no buffer was made.)
@@ -244,6 +285,14 @@ fn run_agent_vm(mut vm: Vm, src: &[u16], mailbox: &Mailbox, reports: Reports) {
             return;
         }
         if vm.agent.leaving {
+            // (Its event loop run out first, its mailbox closed before:
+            // a broadcast skips it rather than waiting for it to take one
+            // while it waits for a notify the broadcaster may make only
+            // after.)
+            mailbox.close();
+            if let Err(e) = vm.enter_then(true, |_| Ok(Value::UNDEFINED)) {
+                report_error(format_args!("uncaught {}", vm.uncaught_message(&e)));
+            }
             return;
         }
     }
@@ -275,6 +324,8 @@ fn agent_broadcast(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
         crate::shared::retain(block);
         slot.message = Some(Message { block: block as usize, growable, id });
         m.cv.notify_all();
+        drop(slot);
+        m.wake();
     }
     for m in &agents {
         let mut slot = lock(&m.slot);

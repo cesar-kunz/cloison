@@ -7372,6 +7372,95 @@ fn broadcasts_skip_agents_that_ended() {
     assert_eq!(value(src), "done");
 }
 
+/// An agent whose callback left an `Atomics.waitAsync` waiting takes the
+/// next broadcast meanwhile (it once waited for the notify the second
+/// broadcast's caller made after, and both for each other forever), and
+/// its waiter is settled once notified.
+#[test]
+fn agents_take_broadcasts_while_awaiting_a_wait_async() {
+    let _one = AGENT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let src = r#"
+        var ia = new Int32Array(new SharedArrayBuffer(8));
+        $262.agent.start(`$262.agent.receiveBroadcast(function (sab) {
+            var ia = new Int32Array(sab);
+            if (Atomics.load(ia, 1) === 0)
+                Atomics.waitAsync(ia, 0, 0).value.then(v => { $262.agent.report(v); $262.agent.leaving(); });
+            else
+                $262.agent.report("second");
+            Atomics.store(ia, 1, 1);
+        });`);
+        $262.agent.broadcast(ia.buffer);
+        while (Atomics.load(ia, 1) === 0) ;
+        $262.agent.broadcast(ia.buffer);
+        var woken = Atomics.notify(ia, 0);
+        var rs = [], r;
+        while (rs.length < 2) if ((r = $262.agent.getReport()) !== null) rs.push(r); else $262.agent.sleep(1);
+        rs + " " + woken
+    "#;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(value(src)));
+    let out = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the broadcasts deadlocked");
+    assert_eq!(out, "second,ok 1");
+}
+
+/// An agent that leaves with an `Atomics.waitAsync` still waiting is
+/// skipped by the next broadcast (it once ran its event loop out before
+/// its mailbox was closed, and waited for the notify the broadcast's
+/// caller made after, both for each other forever); its waiter is still
+/// settled once notified.
+#[test]
+fn broadcasts_skip_agents_leaving_with_a_wait_async() {
+    let _one = AGENT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let src = r#"
+        var ia = new Int32Array(new SharedArrayBuffer(8));
+        $262.agent.start(`$262.agent.receiveBroadcast(function (sab) {
+            var ia = new Int32Array(sab);
+            Atomics.waitAsync(ia, 0, 0).value.then(v => { $262.agent.report(v); });
+            $262.agent.report("armed");
+            $262.agent.leaving();
+        });`);
+        $262.agent.broadcast(ia.buffer);
+        var r;
+        while ((r = $262.agent.getReport()) === null) $262.agent.sleep(1);
+        var rs = [r];
+        $262.agent.sleep(50);
+        $262.agent.broadcast(ia.buffer);
+        var woken = Atomics.notify(ia, 0);
+        while (rs.length < 2) if ((r = $262.agent.getReport()) !== null) rs.push(r); else $262.agent.sleep(1);
+        rs + " " + woken
+    "#;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(value(src)));
+    let out = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the broadcast deadlocked");
+    assert_eq!(out, "armed,ok 1");
+}
+
+/// An agent whose script's own `Atomics.waitAsync` waits takes a
+/// broadcast meanwhile (the script's event loop once ran before the
+/// agent looked at its mailbox, so the broadcast waited for the waiter,
+/// here one the callback is to notify, timing out only after 1e9 ms).
+#[test]
+fn agents_take_broadcasts_while_their_script_awaits_a_wait_async() {
+    let _one = AGENT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let src = r#"
+        var ia = new Int32Array(new SharedArrayBuffer(8));
+        $262.agent.start(`var own = new Int32Array(new SharedArrayBuffer(4));
+            Atomics.waitAsync(own, 0, 0, 1e9).value.then(v => { $262.agent.report(v); });
+            $262.agent.receiveBroadcast(function (sab) {
+                $262.agent.report("got");
+                Atomics.notify(own, 0);
+            });`);
+        $262.agent.broadcast(ia.buffer);
+        var rs = [], r;
+        while (rs.length < 2) if ((r = $262.agent.getReport()) !== null) rs.push(r); else $262.agent.sleep(1);
+        String(rs)
+    "#;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(value(src)));
+    let out = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the broadcast deadlocked");
+    assert_eq!(out, "got,ok");
+}
+
 /// A graph whose load failed (a module missing, in a cycle) is not kept
 /// in part: importing another module of the cycle again loads the graph
 /// again, and fails again, rather than linking it without the missing

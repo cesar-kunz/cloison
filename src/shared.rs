@@ -1065,8 +1065,14 @@ pub(crate) fn settling(vm: &Vm) -> bool {
 /// Block until one of the VM's async waiters is notified or times out
 /// (or, those having no time, [`RECHECK`] has passed).
 pub(crate) fn idle(vm: &mut Vm) {
+    idle_until(vm, || false);
+}
+
+/// [`idle`], or until `ready` (read under the waiters' lock, before
+/// waiting: what makes it true then [`wake`]s the VM's signal, after).
+pub(crate) fn idle_until(vm: &mut Vm, ready: impl Fn() -> bool) {
     let list = waiters();
-    if vm.shared.waits.iter().any(|(w, _, _)| w.is_notified()) {
+    if ready() || vm.shared.waits.iter().any(|(w, _, _)| w.is_notified()) {
         return;
     }
     let first = vm.shared.waits.iter().filter_map(|(w, _, _)| w.deadline).min();
@@ -1076,6 +1082,18 @@ pub(crate) fn idle(vm: &mut Vm) {
     if d > now {
         drop(signal.wait_timeout(list, d - now));
     }
+}
+
+/// What wakes the VM idling (see [`idle_until`]), for another thread.
+pub(crate) fn signal(vm: &Vm) -> Arc<Condvar> {
+    vm.shared.signal.clone()
+}
+
+/// Wake the VM `signal` is of, idling: under the waiters' lock, so that
+/// one that found nothing ready before waiting is waiting by then.
+pub(crate) fn wake(signal: &Condvar) {
+    let _list = waiters();
+    signal.notify_all();
 }
 
 pub(crate) fn install(vm: &mut Vm) {

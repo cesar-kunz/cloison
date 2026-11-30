@@ -8178,8 +8178,16 @@ impl Vm {
     /// the front end before it if the caller dropped the source, then
     /// goes back to the system (see [`release_freed`]).
     pub fn run_owned(&mut self, module: crate::asm::Checked) -> Result<Local> {
-        let v = self.host_op(|vm| vm.run_script(module))?;
+        let v = self.host_op(|vm| vm.run_script(module, true))?;
         Ok(self.local(v))
+    }
+
+    /// [`Vm::run`] with the promise jobs the script queued run, but not
+    /// the event loop: an agent's script, whose event loop is the agent's
+    /// own, taking broadcasts while its async waiters settle (see
+    /// `agent`).
+    pub(crate) fn run_jobs_only(&mut self, module: &crate::asm::Checked) -> Result<()> {
+        self.host_op(|vm| vm.run_script(module.clone(), false)).map(|_| ())
     }
 
     /// [`Vm::run`], its value raw: the unit tests'.
@@ -8189,7 +8197,7 @@ impl Vm {
     }
 
     /// [`Vm::run_owned`], its value raw.
-    fn run_script(&mut self, module: crate::asm::Checked) -> Result<Value> {
+    fn run_script(&mut self, module: crate::asm::Checked, event_loop: bool) -> Result<Value> {
         self.usable()?;
         let _running = crate::interp::Running::new(self);
         self.declare_script(&module)?;
@@ -8207,7 +8215,7 @@ impl Vm {
         let r = unsafe { crate::interp::run_script(vm, code) };
         // The script done, the promise jobs it queued run (and theirs),
         // and the outermost's event loop until no async waiter is left.
-        let r = r.and_then(|v| vm.jobs_keeping(v, outer));
+        let r = r.and_then(|v| vm.jobs_keeping(v, outer && event_loop));
         vm.no_pending_error(r)
     }
 
@@ -8252,8 +8260,16 @@ impl Vm {
     }
 
     /// Run `f` from the host, as `run` runs a script (then the event
-    /// loop): an agent's broadcast callback (see `agent`).
+    /// loop).
+    #[cfg(test)]
     pub(crate) fn enter(&mut self, f: impl FnOnce(&mut Vm) -> Result<Value>) -> Result<Value> {
+        self.enter_then(true, f)
+    }
+
+    /// Run `f` from the host, then the promise jobs it queued, and the
+    /// event loop if `event_loop`: an agent's broadcast callback, and its
+    /// async waiters settled (see `agent`).
+    pub(crate) fn enter_then(&mut self, event_loop: bool, f: impl FnOnce(&mut Vm) -> Result<Value>) -> Result<Value> {
         self.usable()?;
         let _running = crate::interp::Running::new(self);
         let here = 0u8;
@@ -8266,7 +8282,7 @@ impl Vm {
             vm.native_top = saved;
             r
         });
-        let r = r.and_then(|v| vm.jobs_keeping(v, true));
+        let r = r.and_then(|v| vm.jobs_keeping(v, event_loop));
         vm.no_pending_error(r)
     }
 

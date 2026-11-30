@@ -36,6 +36,42 @@ fn stdout_failing_does_not_abort() {
     assert_eq!(s.signal(), Some(libc::SIGPIPE), "{s}");
 }
 
+/// `CLOISON_GC_SLOTS` checks after each evacuation that no address the
+/// JIT holds (its lowerings' words, its code's immediates) nor one kept
+/// for a Rust structure is in a cell moved (it once looked at roots and
+/// cells only, and missed a lowering's prototype slot address, the
+/// cloison-fm audit's M1, which this script showed). Every collection
+/// moving what it can, at each tier: the check passes, and the values
+/// are right.
+#[test]
+fn the_slots_check_passes_over_compiled_code() {
+    let src = "var A = { m: 7 }, o = {};\n\
+               Object.setPrototypeOf(o, A);\n\
+               function f(n) { var s = 0; if (n < 0) s = this.m; for (var i = 0; i < n; i++) s++; return s; }\n\
+               f.call(o, -1); f.call(o, 100000);\n\
+               $262.gc(); $262.gc();\n\
+               var g = 3, up = 0;\n\
+               function h(x) { up += x; return x.k + g + A.m; }\n\
+               var t = 0; for (var i = 0; i < 20000; i++) t += h({ k: i & 7 });\n\
+               [new Array(5000).fill(-1).map(f, o)[4999], t, up.k === undefined].join()";
+    for tier in ["", "1", "2"] {
+        let mut c = cloison("slots-jit", src);
+        c.env("CLOISON_GC_SLOTS", "1").env("CLOISON_GC_EVACUATE", "all").env("CLOISON_GC_VERIFY", "1");
+        if !tier.is_empty() {
+            c.env("CLOISON_TIER", tier);
+        }
+        let out = c.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.lines().next(),
+            Some("7,270000,true"),
+            "tier {tier:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(0), "tier {tier:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 /// `CLOISON_PERF_MAP=fn` names compiled code after its function, written
 /// by the script: a line break in the name doesn't make lines of the map
 /// (as it did: `0 1 injected:words_jne`, a symbol at 0, for perf). A directory

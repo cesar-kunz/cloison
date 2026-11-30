@@ -1289,7 +1289,10 @@ runs) and the microbenchmarks.
 - **A missed slot is a dangling reference** once a cell moves.
   `CLOISON_GC_EVACUATE=all` moves everything it may at every full
   collection and poisons the old copies, and `CLOISON_GC_SLOTS` checks
-  after each move that no slot still refers to a moved cell; Octane, the
+  after each move that no slot still refers to a moved cell, and that no
+  address held by address (the JIT's lowerings and code, the kept cells'
+  owners, the address-keyed tables) is in one, that is, every cell
+  that should have been pinned was; Octane, the
   test suite and the web apps run under both.
 - **Concurrency bugs** are kept to the marker's reads of cells and
   writes of metadata; the verifier compares a concurrent mark with a

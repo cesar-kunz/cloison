@@ -4483,7 +4483,8 @@ impl Vm {
     /// `CLOISON_GC_SLOTS`, once an evacuation has updated what it found:
     /// panic on a slot of a root or of a live cell that still refers to a
     /// cell moved (a slot the cycle didn't record: a store without a
-    /// barrier, say).
+    /// barrier, say), or on an address a Rust structure holds (the JIT's,
+    /// the kept cells') in one (a cell that should have been pinned).
     #[cold]
     unsafe fn check_forwarded(&mut self, sp: usize, regs: *mut Value, color: u8, range: (usize, usize)) {
         struct Check(usize, usize, usize);
@@ -4541,6 +4542,52 @@ impl Vm {
                 }
             }
         }
+        // The addresses Rust structures hold, which nothing updates: each
+        // must be in no cell moved. Interior ones too (a prototype's
+        // slot): the cell moved found from its old start, sized from its
+        // copy.
+        let heap = &self.heap;
+        let moved = |a: usize| {
+            if a < range.0 || a >= range.1 {
+                return None;
+            }
+            let p = heap.cell_start_before(a)?;
+            // (`p` a cell's start in the heap, its metadata and, moved,
+            // its second word the copy's address.)
+            let n = unsafe {
+                (*crate::heap::meta(p) & FORWARDED != 0).then(|| cell_size(*((p + 8) as *const usize) as *const u8))
+            }?;
+            (a < p + n).then_some(p)
+        };
+        let check = |what: &str, a: usize| {
+            if let Some(p) = moved(a) {
+                panic!("{what} {a:#x} is in {p:#x}, moved");
+            }
+        };
+        for a in heap.kept_addrs().into_iter().chain(heap.gc.log_kept.iter().copied()) {
+            check("the kept address", a);
+        }
+        for &a in &self.relied_slots {
+            check("the relied-on slot", a);
+        }
+        for a in self.ctor_protos_keys() {
+            check("the constructor prototype key", a);
+        }
+        self.address_keyed_cells(&mut |w| check("the address key", w as usize));
+        // The JIT's: its lowerings' and versions' words, and the 64-bit
+        // immediates its code embeds (x86-64's `movabs`: any word of the
+        // code's bytes, at every offset, that is in a cell moved; arm64
+        // builds its constants from 16-bit pieces, which this misses).
+        crate::jit::held_words(self, &mut |w| check("the JIT's word", w as usize), &mut |code| {
+            if cfg!(target_arch = "x86_64") {
+                for (k, w) in code.windows(8).enumerate() {
+                    let w = u64::from_le_bytes(w.try_into().unwrap()) as usize;
+                    if let Some(p) = moved(w) {
+                        panic!("compiled code at {:#x} embeds {w:#x}, in {p:#x}, moved", code.as_ptr() as usize + k);
+                    }
+                }
+            }
+        });
     }
 
     /// After a full collection stopping the world has swept (every cell

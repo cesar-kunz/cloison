@@ -24,7 +24,7 @@ jit::age_functions::unbind_site [006c204a]	# a site's dispatch table's sites hav
 jit::kept_by_function::site_addrs [7815bfd6]	# a site's dispatch table's sites have none: two levels
 jit::retire_functions::unbind [fd47216c]	# a site's dispatch table's sites have none: two levels
 jit::select_types [a1c20718]	# once, with no speculation
-jit::shape_words::Walk::<'_>::code | jit::shape_words::Walk::<'_>::site | jit::shape_words::Walk::<'_>::snap [10b0f9a9]	# a site's dispatch table's sites have none: two levels a code
+jit::jit_words::Walk::<'_>::code | jit::jit_words::Walk::<'_>::site | jit::jit_words::Walk::<'_>::snap [10b0f9a9]	# a site's dispatch table's sites have none: two levels a code
 jit::unbind_calls::unbind [396d6734]	# a site's dispatch table's sites have none: two levels
 js::ast::Pattern::<'_>::names | js::ast::Pattern::<'_>::names::{closure} [ad74a5fb]	# patterns nest as the parser recursed, checking the stack (`deep`), with larger frames
 js::codegen::Gen::<'a>::async_close | js::codegen::Gen::<'a>::leave_trys | js::codegen::Gen::<'a>::return_acc | js::codegen::Gen::<'a>::suspend | js::codegen::Gen::<'a>::yield_acc [4d6c8061]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)

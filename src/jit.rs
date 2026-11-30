@@ -10873,7 +10873,12 @@ impl JitCode {
 
     /// The hot machine code, for inspection.
     pub fn main_code(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.mem.ptr, self.main_len) }
+        &self.code()[..self.main_len]
+    }
+
+    /// All its machine code: hot, cold and wrappers.
+    fn code(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.mem.ptr, self.len) }
     }
 }
 
@@ -19401,6 +19406,22 @@ pub(crate) fn forget_dead_root_funcs(vm: &crate::vm::Vm, live: &dyn Fn(usize) ->
 /// which a collection moving cells pins (`gc::Evacuation`). False if a function's
 /// state is borrowed (being compiled): none is freed then.
 pub(crate) fn shape_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64)) -> bool {
+    jit_words(vm, out, false, &mut |_| {})
+}
+
+/// For `CLOISON_GC_SLOTS`, which checks after an evacuation that none
+/// is in a cell moved: [`shape_words`]', and the other addresses the
+/// lowerings' properties hold (upvalue cells, functions; what is kept or
+/// pinned on another account), to `out`; and every compiled version's
+/// code, the addresses its immediates embed in it, to `code`. False as
+/// `shape_words`.
+pub(crate) fn held_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), code: &mut dyn FnMut(&[u8])) -> bool {
+    jit_words(vm, out, true, &mut |c| code(c.code()))
+}
+
+/// [`shape_words`], and with `all` [`held_words`]' other addresses; each
+/// compiled version reached to `code`.
+fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut dyn FnMut(&JitCode)) -> bool {
     fn ty(t: Ty, out: &mut dyn FnMut(u64)) {
         if let Ty::Obj(s) | Ty::Ext(s) = t {
             out(s);
@@ -19485,15 +19506,49 @@ pub(crate) fn shape_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64)) -> bool 
         }
         ft(c.ft, out);
     }
+    // (Every address a property holds, those `prop` gives too: a check
+    // of what `prop` gives that doesn't rely on it. No `_` arm: a new kind
+    // says what it holds.)
+    fn other(p: &Prop, out: &mut dyn FnMut(u64)) {
+        match *p {
+            Prop::None
+            | Prop::Runtime
+            | Prop::UpvalueAt { .. }
+            | Prop::Typed { .. }
+            | Prop::Own { .. }
+            | Prop::Oop { .. }
+            | Prop::Transition { .. }
+            | Prop::Keyed { .. }
+            | Prop::Length
+            | Prop::TypedLength
+            | Prop::Append
+            | Prop::Poly { .. }
+            | Prop::Call { .. } => {}
+            // (A code's, a cache's: not in the heap.)
+            Prop::ClosureLocal { .. } | Prop::InstanceOf { .. } => {}
+            Prop::Upvalue { cell, .. } => out(cell),
+            Prop::Delete { addr, .. } => out(addr),
+            Prop::ArgumentsOf { func, .. } | Prop::Closure { func, .. } => out(func),
+            Prop::Proto { addr, .. } => out(addr),
+            Prop::Const { value, at, expect, obj, .. } => {
+                for w in [value, at, expect, obj] {
+                    out(w);
+                }
+            }
+            Prop::Global { global, .. } => out(global),
+        }
+    }
     struct Walk<'a> {
         seen: HashSet<usize>,
         out: &'a mut dyn FnMut(u64),
+        code: &'a mut dyn FnMut(&JitCode),
     }
     impl Walk<'_> {
         fn code(&mut self, c: &Rc<JitCode>) {
             if !self.seen.insert(Rc::as_ptr(c) as usize) {
                 return;
             }
+            (self.code)(c);
             ty(c.ret, self.out);
             for s in &c.forks {
                 self.site(unsafe { &*s.get() });
@@ -19545,7 +19600,7 @@ pub(crate) fn shape_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64)) -> bool 
             }
         }
     }
-    let mut w = Walk { seen: HashSet::default(), out };
+    let mut w = Walk { seen: HashSet::default(), out, code };
     for code in vm.codes.iter().chain(&vm.condemned) {
         ty(code.ret_hint.get(), w.out);
         let Ok(jit) = code.jit.try_borrow() else { return false };
@@ -19577,9 +19632,15 @@ pub(crate) fn shape_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64)) -> bool 
             (w.out)(v.root_func as u64);
             for p in v.props.some.iter() {
                 prop(p, w.out);
+                if all {
+                    other(p, w.out);
+                }
             }
             for c in v.polys.iter().flatten() {
                 case(c, w.out);
+                if all && let CaseLoc::Proto(addr) = c.loc {
+                    (w.out)(addr);
+                }
             }
             w.snap(&v.snap);
         }

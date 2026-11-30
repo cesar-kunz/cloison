@@ -343,7 +343,8 @@ checking references and poisoning what is freed), `CLOISON_GC_STRESS`
 policy's knobs are `CLOISON_GC_EVACUATE_*`, see `gc::Policy`),
 `CLOISON_GC_NO_NATIVE_ROOTS` (`pin`, the default: Rust frames older than any compiled code running pin what their native stack words point to but don't keep it; `off` keeps it; `drop` neither, a checker of Rust's roots under `CLOISON_GC_STRESS`, with evacuation off whatever `CLOISON_GC_EVACUATE` says, as a rooted cell's Rust copies aren't updated; `report` names the frames whose words kept a cell, on Linux; another value is refused),
 `CLOISON_GC_SLOTS` (check that slots reach every marked cell and none
-refers to a moved one),
+refers to a moved one, nor an address the JIT or a kept cell's owner holds,
+compiled code's immediates among them on x86-64),
 `CLOISON_GC_CYCLES` (major cycles back to back),
 `CLOISON_GC_THREADS` (threads a pause scans cards and traces with; 1 for none),
 `CLOISON_GC_CHECK_BARRIER` (find missed barriers), `CLOISON_HEAP_HIST` (cells by

@@ -986,7 +986,7 @@ fn inner_evaluate(vm: &mut Vm, m: usize, stack: &mut Vec<usize>, index: usize) -
     }
     index += 1;
     stack.push(m);
-    for dep in evaluation_list(vm, m) {
+    for dep in evaluation_list(vm, m)? {
         index = inner_evaluate(vm, dep, stack, index)?;
         let mut dep = dep;
         if rec(vm, dep).status == Status::Evaluating {
@@ -1033,12 +1033,12 @@ fn inner_evaluate(vm: &mut Vm, m: usize, stack: &mut Vec<usize>, index: usize) -
 /// requests, but for a deferred request, its module's asynchronous
 /// dependencies (the module itself if it is async), and nothing for a
 /// source.
-fn evaluation_list(vm: &Vm, m: usize) -> Vec<usize> {
+fn evaluation_list(vm: &Vm, m: usize) -> Result<Vec<usize>> {
     let mut list = Vec::new();
     for (i, &dep) in rec(vm, m).requested.iter().enumerate() {
         let add = match rec(vm, m).phase(i) {
             Phase::Evaluation => vec![dep],
-            Phase::Defer => async_dependencies(vm, dep, &mut Vec::new()),
+            Phase::Defer => async_dependencies(vm, dep, &mut Vec::new())?,
             Phase::Source => Vec::new(),
         };
         for k in add {
@@ -1047,37 +1047,40 @@ fn evaluation_list(vm: &Vm, m: usize) -> Vec<usize> {
             }
         }
     }
-    list
+    Ok(list)
 }
 
 /// GatherAsynchronousTransitiveDependencies: the async modules module
 /// `m`'s evaluation would wait for (`m` itself if it is one), not
-/// evaluating or evaluated yet.
-fn async_dependencies(vm: &Vm, m: usize, seen: &mut Vec<usize>) -> Vec<usize> {
+/// evaluating or evaluated yet. (Recursing as deep as the graph goes
+/// unevaluated, which loading in parts, a deferred import a part, makes
+/// deeper than one load did: the stack checked.)
+fn async_dependencies(vm: &Vm, m: usize, seen: &mut Vec<usize>) -> Result<Vec<usize>> {
+    check_stack()?;
     let mut out = Vec::new();
     if seen.contains(&m) {
-        return out;
+        return Ok(out);
     }
     seen.push(m);
     let r = rec(vm, m);
     if r.kind != Kind::Js || r.status == Status::Evaluating || scc_evaluated(vm, m) {
-        return out;
+        return Ok(out);
     }
     if r.info.has_await {
         out.push(m);
-        return out;
+        return Ok(out);
     }
     for (i, &dep) in r.requested.iter().enumerate() {
         if r.phase(i) == Phase::Source {
             continue;
         }
-        for k in async_dependencies(vm, dep, seen) {
+        for k in async_dependencies(vm, dep, seen)? {
             if !out.contains(&k) {
                 out.push(k);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// IsModuleSCCEvaluated: whether module `m`'s strongly connected
@@ -1089,27 +1092,30 @@ fn scc_evaluated(vm: &Vm, m: usize) -> bool {
 }
 
 /// ReadyForSyncExecution: whether module `m` (and what it requests)
-/// can be evaluated now, synchronously.
-fn ready_for_sync(vm: &Vm, m: usize, seen: &mut Vec<usize>) -> bool {
+/// can be evaluated now, synchronously. (As deep as
+/// [`async_dependencies`]: the stack checked.)
+fn ready_for_sync(vm: &Vm, m: usize, seen: &mut Vec<usize>) -> Result<bool> {
+    check_stack()?;
     if seen.contains(&m) {
-        return true;
+        return Ok(true);
     }
     seen.push(m);
     if scc_evaluated(vm, m) {
-        return true;
+        return Ok(true);
     }
     let r = rec(vm, m);
     if matches!(r.status, Status::Evaluating | Status::EvaluatingAsync) {
-        return false;
+        return Ok(false);
     }
     if r.info.has_await {
-        return false;
+        return Ok(false);
     }
-    r.requested
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| r.phase(i) != Phase::Source)
-        .all(|(_, &dep)| ready_for_sync(vm, dep, seen))
+    for (i, &dep) in r.requested.iter().enumerate() {
+        if r.phase(i) != Phase::Source && !ready_for_sync(vm, dep, seen)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A deferred namespace's module evaluated, if it wasn't (a TypeError if
@@ -1118,7 +1124,7 @@ fn evaluate_sync(vm: &mut Vm, m: usize) -> Result<()> {
     if rec(vm, m).kind != Kind::Js {
         return Ok(());
     }
-    if rec(vm, m).status != Status::Evaluated && !ready_for_sync(vm, m, &mut Vec::new()) {
+    if rec(vm, m).status != Status::Evaluated && !ready_for_sync(vm, m, &mut Vec::new())? {
         return Err(Error::type_error("A deferred module can't be evaluated now: it is evaluating, or async"));
     }
     let p = evaluate(vm, m)?;
@@ -1169,17 +1175,23 @@ fn execute_async(vm: &mut Vm, m: usize) -> Result<()> {
     crate::promise::await_then(vm, p, on_fulfilled, on_rejected)
 }
 
-/// GatherAvailableAncestors (§16.2.1.5.3.3).
+/// GatherAvailableAncestors (§16.2.1.5.3.3). A worklist, not a call an
+/// ancestor: the modules waiting on an async one, imported in parts while
+/// it waits, chain as long as memory lets them, deeper than any one load
+/// recursed. (`out` is sorted after: the order found doesn't matter.)
 fn gather_ancestors(vm: &mut Vm, m: usize, out: &mut Vec<usize>) {
-    for parent in rec(vm, m).async_parents.clone() {
-        let root = rec(vm, parent).cycle_root;
-        if !out.contains(&parent) && rec(vm, root).error.is_none() {
-            let r = rec_mut(vm, parent);
-            r.pending_deps -= 1;
-            if r.pending_deps == 0 {
-                out.push(parent);
-                if !r.info.has_await {
-                    gather_ancestors(vm, parent, out);
+    let mut work = vec![m];
+    while let Some(m) = work.pop() {
+        for parent in rec(vm, m).async_parents.clone() {
+            let root = rec(vm, parent).cycle_root;
+            if !out.contains(&parent) && rec(vm, root).error.is_none() {
+                let r = rec_mut(vm, parent);
+                r.pending_deps -= 1;
+                if r.pending_deps == 0 {
+                    out.push(parent);
+                    if !r.info.has_await {
+                        work.push(parent);
+                    }
                 }
             }
         }
@@ -1244,21 +1256,25 @@ fn async_rejected(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 }
 
 fn module_rejected(vm: &mut Vm, m: usize, error: Value) -> Result<()> {
-    if rec(vm, m).status == Status::Evaluated {
-        return Ok(());
-    }
-    {
-        let r = rec_mut(vm, m);
-        r.error = Some(error);
-        r.status = Status::Evaluated;
-        r.async_order = None;
-    }
-    // (Its own promise first, then those of the modules waiting.)
-    if let Some((_, _, reject)) = rec(vm, m).capability {
-        vm.call_b(reject, Value::UNDEFINED, &[error])?.take();
-    }
-    for parent in rec(vm, m).async_parents.clone() {
-        module_rejected(vm, parent, error)?;
+    // (Depth first, by a worklist: the modules waiting chain as long as
+    // [`gather_ancestors`] says. A module's parents pushed last first, to
+    // go in their order.)
+    let mut work = vec![m];
+    while let Some(m) = work.pop() {
+        if rec(vm, m).status == Status::Evaluated {
+            continue;
+        }
+        {
+            let r = rec_mut(vm, m);
+            r.error = Some(error);
+            r.status = Status::Evaluated;
+            r.async_order = None;
+        }
+        // (Its own promise first, then those of the modules waiting.)
+        if let Some((_, _, reject)) = rec(vm, m).capability {
+            vm.call_b(reject, Value::UNDEFINED, &[error])?.take();
+        }
+        work.extend(rec(vm, m).async_parents.iter().rev());
     }
     Ok(())
 }
@@ -1430,7 +1446,7 @@ fn import_job(vm: &mut Vm, _: Value, _: Args<'_>) -> Result<Value> {
         if phase == 1 {
             // (Each one's evaluation awaited, as by `Promise.all`, with no
             // `then` called.)
-            let deps = async_dependencies(vm, m, &mut Vec::new());
+            let deps = async_dependencies(vm, m, &mut Vec::new())?;
             // take: rooted on the next line.
             let count = vm.mu().new_array().v();
             // (`count`, then `done`, rooted across the evaluations, which

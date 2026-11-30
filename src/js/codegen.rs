@@ -4638,13 +4638,89 @@ impl<'a> Gen<'a> {
 
     /// Property `name` of the `with` object or scope object in `r`, into
     /// the accumulator: a scope object's binding not initialized yet (a
-    /// parameter held by `Gen::hold_params`) a ReferenceError.
-    fn with_get(&mut self, r: u8, name: &str) {
-        self.named(Op::GetNamed, r, original(name));
+    /// parameter held by `Gen::hold_params`) a ReferenceError. A `with`
+    /// object is asked again whether it has `name` (GetBindingValue,
+    /// ES2025 9.1.1.2.6): if not any more, `undefined`, or in strict code
+    /// a ReferenceError. The accumulator holds what `with_has` found (see
+    /// it): `true` where the second question can't be seen in sloppy code,
+    /// and is skipped.
+    fn with_get(&mut self, r: u8, name: &str, pos: Pos) -> R<()> {
         if self.found_scope {
+            self.named(Op::GetNamed, r, original(name));
             let k = self.const_str(original(name));
             self.emit(Op::CheckHole, &[Arg::Index(k)]);
+            return Ok(());
         }
+        let (gone, get, done) = (self.label(), self.label(), self.label());
+        if !self.f.strict {
+            self.jump_if(Jmp::True, get);
+        }
+        self.with_still_has(r, name, pos)?;
+        self.jump_if(Jmp::False, gone);
+        self.bind(get);
+        self.named(Op::GetNamed, r, original(name));
+        self.jump(done);
+        self.bind(gone);
+        if self.f.strict {
+            let m = self.temp;
+            let k = self.alloc(pos)?;
+            self.string(original(name));
+            self.star(k);
+            self.intrinsic("throw_not_defined", k, 1);
+            self.temp = m;
+        } else {
+            self.emit(Op::LdaUndefined, &[]);
+        }
+        self.bind(done);
+        Ok(())
+    }
+
+    /// Whether the object in `r` still has property `name`, into the
+    /// accumulator: an Object Environment Record's second HasProperty,
+    /// before the Get or the Set (ES2025 9.1.1.2.5, 9.1.1.2.6), which a
+    /// proxy's `has` trap sees.
+    fn with_still_has(&mut self, r: u8, name: &str, pos: Pos) -> R<()> {
+        let m = self.temp;
+        let k = self.alloc(pos)?;
+        self.string(original(name));
+        self.star(k);
+        self.ldar(r);
+        self.emit(Op::TestIn, &[Arg::Reg(k)]);
+        self.temp = m;
+        Ok(())
+    }
+
+    /// Store the accumulator in property `name` of the object in `r`, in
+    /// sloppy code (SetMutableBinding: whether it still has `name` asked
+    /// first, then the Set whatever the answer), unless `found`, what
+    /// `with_has` found, says nothing can see the question; the
+    /// accumulator keeps the value. `found` is `None` where code ran since
+    /// `with_has` (a right-hand side, a Get's getter, a conversion), which
+    /// may have put a proxy on the chain: the chain is checked again then
+    /// (`with_has_again`).
+    fn with_set_sloppy(&mut self, r: u8, name: &str, found: Option<u8>, pos: Pos) -> R<()> {
+        let m = self.temp;
+        let v = self.alloc(pos)?;
+        self.star(v);
+        if let Some(found) = found {
+            let set = self.label();
+            self.ldar(found);
+            self.jump_if(Jmp::True, set);
+            self.with_still_has(r, name, pos)?;
+            self.bind(set);
+        } else {
+            let k = self.alloc(pos)?;
+            self.string(original(name));
+            self.star(k);
+            let o = self.alloc(pos)?;
+            self.mov(r, o);
+            self.intrinsic("with_has_again", k, 2);
+        }
+        self.ldar(v);
+        self.named(Op::SetNamed, r, original(name));
+        self.ldar(v);
+        self.temp = m;
+        Ok(())
     }
 
     /// In a direct `eval`'s code, `super()`'s result (in the accumulator,
@@ -4701,21 +4777,13 @@ impl<'a> Gen<'a> {
     /// `name` inside `with` statements, into the accumulator (`typeof`:
     /// for `typeof name`, where an undeclared global is `undefined`).
     fn with_load(&mut self, name: &str, pos: Pos, type_of: bool) -> R<()> {
-        let end = self.with_lookup(
-            name,
-            pos,
-            &mut |g, r| {
-                g.with_get(r, name);
-                Ok(())
-            },
-            &mut |g| {
-                if type_of && matches!(g.resolve(name, pos)?, Var::Global) {
-                    g.global(Op::LdaGlobalInsideTypeof, name);
-                    return Ok(());
-                }
-                g.value_inner(&Expr { kind: ExprKind::Ident(name.into()), pos })
-            },
-        )?;
+        let end = self.with_lookup(name, pos, &mut |g, r| g.with_get(r, name, pos), &mut |g| {
+            if type_of && matches!(g.resolve(name, pos)?, Var::Global) {
+                g.global(Op::LdaGlobalInsideTypeof, name);
+                return Ok(());
+            }
+            g.value_inner(&Expr { kind: ExprKind::Ident(name.into()), pos })
+        })?;
         self.bind(end);
         Ok(())
     }
@@ -4730,8 +4798,31 @@ impl<'a> Gen<'a> {
             name,
             pos,
             &mut |g, r| {
+                if g.found_scope {
+                    g.ldar(v);
+                    g.named(Op::SetNamed, r, original(name));
+                    return Ok(());
+                }
+                let m = g.temp;
+                let found = g.alloc(pos)?;
+                g.star(found);
                 g.ldar(v);
-                g.named(Op::SetNamed, r, original(name));
+                if g.f.strict {
+                    // (Strict code: the property gone meanwhile is an error.)
+                    let m = g.temp;
+                    let a = g.alloc(pos)?;
+                    g.mov(r, a);
+                    let k = g.alloc(pos)?;
+                    g.string(original(name));
+                    g.star(k);
+                    let v2 = g.alloc(pos)?;
+                    g.mov(v, v2);
+                    g.intrinsic("with_set_strict", a, 3);
+                    g.temp = m;
+                    return Ok(());
+                }
+                g.with_set_sloppy(r, name, Some(found), pos)?;
+                g.temp = m;
                 Ok(())
             },
             &mut |g| {
@@ -4789,7 +4880,7 @@ impl<'a> Gen<'a> {
             self.temp = m;
         } else {
             self.ldar(val);
-            self.named(Op::SetNamed, target, original(name));
+            self.with_set_sloppy(target, name, None, pos)?;
         }
         self.jump(done);
         self.bind(own);
@@ -4819,7 +4910,8 @@ impl<'a> Gen<'a> {
             name,
             pos,
             &mut |g, r| {
-                g.with_get(r, name);
+                let m0 = g.temp;
+                g.with_get(r, name, pos)?;
                 apply(g)?;
                 if g.f.strict {
                     // (Strict code: the property gone meanwhile is an error.)
@@ -4835,9 +4927,12 @@ impl<'a> Gen<'a> {
                     g.mov(val, v2);
                     g.intrinsic("with_set_strict", a, 3);
                     g.temp = m;
-                } else {
+                } else if g.found_scope {
                     g.named(Op::SetNamed, r, original(name));
+                } else {
+                    g.with_set_sloppy(r, name, None, pos)?;
                 }
+                g.temp = m0;
                 Ok(())
             },
             &mut |g| {
@@ -4907,7 +5002,7 @@ impl<'a> Gen<'a> {
             name,
             pos,
             &mut |g, r| {
-                g.with_get(r, name);
+                g.with_get(r, name, pos)?;
                 g.star(c);
                 // (An `eval`'s scope object's binding: a plain call's, no
                 // `this`.)
@@ -6163,7 +6258,8 @@ impl<'a> Gen<'a> {
                     n,
                     pos,
                     &mut |g, r| {
-                        g.with_get(r, n);
+                        let m0 = g.temp;
+                        g.with_get(r, n, pos)?;
                         step(g);
                         if g.f.strict {
                             // (Strict code: the property gone meanwhile is an
@@ -6180,9 +6276,12 @@ impl<'a> Gen<'a> {
                             g.mov(val, v2);
                             g.intrinsic("with_set_strict", a, 3);
                             g.temp = m;
-                        } else {
+                        } else if g.found_scope {
                             g.named(Op::SetNamed, r, original(n));
+                        } else {
+                            g.with_set_sloppy(r, n, None, pos)?;
                         }
+                        g.temp = m0;
                         Ok(())
                     },
                     &mut |g| {
@@ -6331,7 +6430,7 @@ impl<'a> Gen<'a> {
                         "eval",
                         pos,
                         &mut |g, r| {
-                            g.with_get(r, "eval");
+                            g.with_get(r, "eval", pos)?;
                             g.star(fr);
                             if !g.found_scope {
                                 g.mov(r, rr);

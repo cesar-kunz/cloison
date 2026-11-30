@@ -65,6 +65,8 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("to_object", to_object),
     ("with_set_strict", with_set_strict),
     ("with_has", with_has),
+    ("with_has_again", with_has_again),
+    ("throw_not_defined", throw_not_defined),
     ("scope_delete", scope_delete),
     ("map_arguments_to_scope", map_arguments_to_scope),
     ("scope_var", scope_var),
@@ -1516,6 +1518,11 @@ fn with_has(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     if !vm.has_property(o, k)? {
         return Ok(Value::FALSE);
     }
+    // (Found: `true`, or 1 where the object's GetBindingValue and
+    // SetMutableBinding must ask again, a proxy's trap seeing it, see
+    // `Gen::with_get`; without one, the answer can't have changed in a
+    // way a sloppy read or write shows.)
+    let found = |vm: &Vm| if crate::proxy::chain_has_proxy(vm, Obj::of(o)) { Value::from_i32(1) } else { Value::TRUE };
     let au = vm.intern_name(&format!("{}Symbol.unscopables", crate::symbol::SYMBOL_MARK));
     // take: rooted below once an object; the check doesn't collect.
     let u = vm.get_atom_b(o, au)?.take();
@@ -1524,9 +1531,22 @@ fn with_has(vm: &mut Vm, a: &[Value]) -> Result<Value> {
         let sc = Scope::new(vm);
         let u = sc.root(u);
         let blocked = vm.get_keyed_b(u.peek(), k)?;
-        return Ok(Value::from_bool(!crate::interp::to_boolean(blocked.peek())));
+        return Ok(if crate::interp::to_boolean(blocked.peek()) { Value::FALSE } else { found(vm) });
     }
-    Ok(Value::TRUE)
+    Ok(found(vm))
+}
+
+/// SetMutableBinding's second HasProperty in sloppy code, `[k, o]`, after
+/// code that may have changed `o`'s chain since `with_has` (a right-hand
+/// side, a getter, a conversion): asked if a proxy is on the chain now,
+/// whose trap sees it; else skipped, as nothing can see it (see
+/// `Gen::with_set_sloppy`).
+fn with_has_again(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+    let (k, o) = (a[0], a[1]);
+    if crate::props::is_object(o) && crate::proxy::chain_has_proxy(vm, Obj::of(o)) {
+        vm.has_property(o, k)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 /// A mapped `arguments` object of a function with a direct `eval`, a
@@ -1763,6 +1783,12 @@ fn delegate_done(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 }
 
 /// Strict code's failed `delete`.
+/// `[name]`: a ReferenceError for a strict read of a `with` object's
+/// binding gone since its lookup (GetBindingValue, ES2025 9.1.1.2.6).
+fn throw_not_defined(_: &mut Vm, a: &[Value]) -> Result<Value> {
+    Err(Error::reference_error(format!("{} is not defined", crate::vm::shown(a[0]))))
+}
+
 fn throw_delete(_: &mut Vm, _: &[Value]) -> Result<Value> {
     Err(Error::type_error("Cannot delete a non-configurable property"))
 }

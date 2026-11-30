@@ -7340,11 +7340,15 @@ const FIRST_ELEMENTS: usize = 4;
 /// If the array at `o` has no room for elements at all, give it
 /// [`FIRST_ELEMENTS`] (`undefined`) from the heap's free space (`imm64`:
 /// `Heap::bump`), if there is that much: an array cell, its header word
-/// (`VALUES`, the capacity) and the values.
+/// (`VALUES`, the capacity) and the values. Only to an array of no
+/// elements' type yet (`NO_ELEMENTS`): `push_transition` would take one
+/// with a type for a value that doesn't fit it, where the runtime keeps
+/// the shape of an array whose elements take the value (which compiled
+/// code relies on: `jit::push_keeps_shape`).
 #[inline(always)]
 unsafe fn first_elements(o: *mut u8) {
     unsafe {
-        if elems_cap(header(o)) != 0 {
+        if elems_cap(header(o)) != 0 || (*shape_of(o)).elems_code != NO_ELEMENTS {
             return;
         }
         let heap = imm64() as *mut HeapPtrs;
@@ -7474,11 +7478,14 @@ unsafe fn pop_class_flags(a: Value) -> u16 {
     unsafe { (&raw const (*cell(a)).class).cast::<u16>().read() & (0xff | (POP_EXIT_FLAGS as u16) << 8) }
 }
 macro_rules! array_methods {
-    ($loc:tt, $nc:literal, $array:expr, $poppable:expr) => {
-        // target x86_64 array_push_nc_g{}: 38 now 42 the capacity in the elements' cell (`test rax, rax; je` for none, `cmp r10d, [rax-4]`), the barrier's cell test `test r12, r14; jne; test r12b, 2; jne; test r12, r12; je` (not 9), `elems` not reloaded, no `push rbp` (judged 2026-10-28)
-        // target x86_64 array_push_nc_m: 40 now 45 as `_g{}`, the receiver loaded again for the length store (judged 2026-10-28)
-        // target aarch64 array_push_nc_g{}: 10 the count stops at the code-2 `b slow` (a dispatch prefix); executed, an object no mark 26 for 24 (`elems` reloaded, `add`+`str` for `str [x9, w8, uxtw #3]`), a number 13 for 12 (judged 2026-10-26)
-        // target aarch64 array_push_nc_m: 11 as `_g{}` (judged 2026-10-26)
+    // `push`; `knc` (`$keep`) for an array the code takes to keep its
+    // shape (see `jit::select_types`): a value its elements don't take
+    // exits.
+    (push $loc:tt, $nc:literal, $array:expr, $keep:literal) => {
+        // target x86_64 array_push_nc_g{},array_push_knc_g{}: 38 now 42 the capacity in the elements' cell (`test rax, rax; je` for none, `cmp r10d, [rax-4]`), the barrier's cell test `test r12, r14; jne; test r12b, 2; jne; test r12, r12; je` (not 9), `elems` not reloaded, no `push rbp` (judged 2026-10-28)
+        // target x86_64 array_push_nc_m,array_push_knc_m: 40 now 45 as `_g{}`, the receiver loaded again for the length store (judged 2026-10-28)
+        // target aarch64 array_push_nc_g{},array_push_knc_g{}: 10 the count stops at the code-2 `b slow` (a dispatch prefix); executed, an object no mark 26 for 24 (`elems` reloaded, `add`+`str` for `str [x9, w8, uxtw #3]`), a number 13 for 12 (judged 2026-10-26)
+        // target aarch64 array_push_nc_m,array_push_knc_m: 11 as `_g{}` (judged 2026-10-26)
         stencil_slow!("array_push_", $nc, loc!($loc); |s| {
             let a = get!($loc, s);
             let v = s.acc;
@@ -7504,8 +7511,10 @@ macro_rules! array_methods {
             let v = s.acc;
             let o = a.to_bits() as *mut u8;
             let len = (*header(o)).elems_len;
-            // (Before anything changes: the interpreter does it all.)
-            if (*cell(a)).flags & PUSH_EXIT_FLAGS != 0 {
+            // (Before anything changes: the interpreter does it all. So
+            // too, for `knc`, where the code takes the array to keep its
+            // shape, a value its elements don't take.)
+            if (*cell(a)).flags & PUSH_EXIT_FLAGS != 0 || $keep && !fits_code(s.tag, (*shape_of(o)).elems_code, v) {
                 exit!(s)
             }
             first_elements(o);
@@ -7531,10 +7540,10 @@ macro_rules! array_methods {
         });
         // An int32 fits elements of any type but objects of a shape
         // (codes 0 to 2; `NO_ELEMENTS` is 3, a shape's address more).
-        // target x86_64 array_push_i_nc_g{}: 13 now 14 `or r12, r14` alone boxes the int32 (not `mov r10d, r12d; or r10, r14`), the capacity in the elements' cell (`test rax, rax; je` for none) (judged 2026-10-28)
-        // target x86_64 array_push_i_nc_m: 14 now 15 as `_g{}` plus the receiver's load (judged 2026-10-28)
-        // target aarch64 array_push_i_nc_m: 15 now 16 as `_g{}` plus the receiver's load (judged 2026-10-28)
-        // target aarch64 array_push_i_nc_g{}: 14 now 15 `orr x10, x22, x20` alone boxes the int32 (docs/arm64-targets.md), the capacity in the elements' cell (`cbz` for none, `ldur w, [x, #-4]`; judged 2026-10-28)
+        // target x86_64 array_push_i_nc_g{},array_push_i_knc_g{}: 13 now 14 `or r12, r14` alone boxes the int32 (not `mov r10d, r12d; or r10, r14`), the capacity in the elements' cell (`test rax, rax; je` for none) (judged 2026-10-28)
+        // target x86_64 array_push_i_nc_m,array_push_i_knc_m: 14 now 15 as `_g{}` plus the receiver's load (judged 2026-10-28)
+        // target aarch64 array_push_i_nc_m,array_push_i_knc_m: 15 now 16 as `_g{}` plus the receiver's load (judged 2026-10-28)
+        // target aarch64 array_push_i_nc_g{},array_push_i_knc_g{}: 14 now 15 `orr x10, x22, x20` alone boxes the int32 (docs/arm64-targets.md), the capacity in the elements' cell (`cbz` for none, `ldur w, [x, #-4]`; judged 2026-10-28)
         stencil_slow!("array_push_i_", $nc, loc!($loc); |s| {
             let a = get!($loc, s);
             if !$array(s.tag, a) {
@@ -7555,8 +7564,8 @@ macro_rules! array_methods {
             let v = Value::from_bits(s.acc.to_bits() as u32 as u64 | s.tag.to_bits());
             let o = a.to_bits() as *mut u8;
             let len = (*header(o)).elems_len;
-            // (Before anything changes: the interpreter does it all.)
-            if (*cell(a)).flags & PUSH_EXIT_FLAGS != 0 {
+            // (Before anything changes, as `array_push_`'s.)
+            if (*cell(a)).flags & PUSH_EXIT_FLAGS != 0 || $keep && (*shape_of(o)).elems_code > FIELD_NUM {
                 exit!(s)
             }
             first_elements(o);
@@ -7578,6 +7587,9 @@ macro_rules! array_methods {
             s.acc = unboxed(int(Value::from_bits(r)));
             next!(s)
         });
+    };
+    ($loc:tt, $nc:literal, $array:expr, $poppable:expr) => {
+        array_methods!(push $loc, $nc, $array, false);
         // Left to the interpreter's `pop` for an array frozen, sealed, of
         // a read-only `length` or sparse (`object::FROZEN`, `SEALED`,
         // `LENGTH_READ_ONLY`, `SPARSE`: it throws, or the elements aren't
@@ -7611,6 +7623,7 @@ macro_rules! array_methods {
     ($loc:tt) => {
         array_methods!($loc, "", is_array, |tag, a| is_cell(tag, a) && pop_class_flags(a) == class::ARRAY as u16);
         array_methods!($loc, "nc_", |_, _| true, |_, a| pop_class_flags(a) == class::ARRAY as u16);
+        array_methods!(push $loc, "knc_", |_, _| true, true);
     };
 }
 macro_rules! array_methods_gpr {

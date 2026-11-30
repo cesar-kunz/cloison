@@ -4755,6 +4755,32 @@ fn select(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
     sel
 }
 
+/// Whether a push of a value of type `v` onto an array of shape `s` leaves
+/// it that shape: its elements' type already takes any such value
+/// (`Vm::store_element` joins it with `FieldType::of`; the stencils'
+/// `fits_code` and `push_transition` agree). Not for `NO_ELEMENTS`, an
+/// empty array's or a flagged one's. An object of at least a stable shape
+/// has exactly it (relied on, as by `select_cached`).
+fn push_keeps_shape(s: u64, v: Ty, spec: &Spec) -> bool {
+    let s = (s as *const Shape).live();
+    if s.class != crate::object::Class::Array || s.elems_code == crate::layout::NO_ELEMENTS {
+        return false;
+    }
+    match (s.elems, v) {
+        (FieldType::Any, _) => true,
+        (FieldType::Int | FieldType::Num, Ty::I32) | (FieldType::Num, Ty::F64) => true,
+        (FieldType::Obj(e), Ty::Obj(x)) => e as u64 == x,
+        (FieldType::Obj(e), Ty::Ext(x)) if e as u64 == x => {
+            let e = e.live();
+            spec.stable_ok && e.is_stable() && {
+                e.relied.set(true);
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
 /// [`select`], but for the copies.
 fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
     use Ty::{Any, F64, I32};
@@ -4829,14 +4855,50 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 .get(a)
                 .and_then(|t| t.shape())
                 .is_some_and(|s| unsafe { (*(s as *const Shape)).class == crate::object::Class::Array });
+            // A push onto an array of numbers takes it to keep them numbers
+            // (int32s, or any), and so its shape: `knc` exits rather than
+            // widen them, and the push is then `widened` (as int32
+            // arithmetic that overflowed). Not an array of objects of a
+            // shape: one of another is common (a stack of a parser's
+            // nodes), and the exact type it keeps made other sites check
+            // for one shape, which univer's `_parse` failed at 250,000
+            // times (+1.2%).
+            let recv = st.regs.get(a).copied().unwrap_or(Any);
+            let keep = insn.native == 1
+                && !widened.contains(&i)
+                && recv.shape().is_some_and(|x| {
+                    let x = (x as *const Shape).live();
+                    x.class == crate::object::Class::Array && matches!(x.elems, FieldType::Int | FieldType::Num)
+                });
             let case = match (insn.native, st.acc == I32, array) {
+                (1, true, true) if keep => "i_knc",
                 (1, true, true) => "i_nc",
                 (1, true, false) => "i",
+                (1, false, true) if keep => "knc",
                 (_, _, true) => "nc",
                 _ => "",
             };
             let (base, acc) = if insn.native == 1 { ("array_push", I32) } else { ("array_pop", Any) };
             out.acc = acc;
+            // Otherwise a push may widen the array's elements' type, which
+            // changes its shape (`push_transition`, `Vm::store_element`): an
+            // array's exact shape, in any register that may hold it, becomes
+            // a lower bound, as after a keyed store that appended. Not a
+            // shape whose elements take the value as it is: an array of it
+            // keeps it, whichever the receiver is. And where the receiver's
+            // shape is exact, only registers of that shape may hold it.
+            if insn.native == 1 && !keep {
+                out.regs.map(|_, t| match t {
+                    Ty::Obj(x)
+                        if (x as *const Shape).live().class == crate::object::Class::Array
+                            && recv.shape().is_none_or(|r| r == x || recv != Ty::Obj(r))
+                            && !push_keeps_shape(x, st.acc, spec) =>
+                    {
+                        Ty::Ext(x)
+                    }
+                    t => t,
+                });
+            }
             return Sel { reg: (a < st.regs.len()).then(|| st.class(a)), ..Sel::new(base, case, out) };
         }
         // `charCodeAt`: the receiver in `reg2` (as `push`'s), the index in
@@ -17773,6 +17835,13 @@ impl JitFunction {
             vm.cool = cooling(&mut vm.coolings, out_of_compiles);
             (vm.settle_mark, vm.settles) = (vm.root.live().ic_misses.get(), 0);
             *vm.callee_exits.entry(origin).or_insert(0) += 1;
+            // A push taken to keep its array's shape (`knc`, see
+            // `select_types`) that left, maybe to widen the elements:
+            // lowered again, it widens them.
+            if insn.native == 1 {
+                vm.widened.insert(origin);
+                self.widened.insert(k);
+            }
         } else if insn.is_property() && matches!(vm.props.get(k), Some(Prop::Runtime)) {
             // Given up already (through the runtime, which left where only
             // the interpreter can go on: a function's property stored, a

@@ -41,11 +41,12 @@ const STORES_BEFORE_EXIT: &[(&str, &str)] = &[
 
 /// Whether stencil `name` may store before an exit: one of
 /// [`STORES_BEFORE_EXIT`], or a push's helper (`array_push`, `_nc`, `_i`,
-/// `_i_nc`, of a slot register `g<k>` or memory `m`). Before its runtime
-/// call, such a helper may give an array without elements an empty room
-/// for some (`first_elements`), which changes nothing a redo would see;
-/// its exit after the call is a panic's in it, never resumed in the
-/// interpreter (`jit::unwinding`). Its other exit is before that store.
+/// `_i_nc`, `_knc`, `_i_knc`, of a slot register `g<k>` or memory `m`).
+/// Before its runtime call, such a helper may give an array without
+/// elements an empty room for some (`first_elements`), which changes
+/// nothing a redo would see; its exit after the call is a panic's in it,
+/// never resumed in the interpreter (`jit::unwinding`). Its other exits
+/// (a flag, `knc`'s value the elements don't take) are before that store.
 fn stores_before_exit(name: &str) -> bool {
     if STORES_BEFORE_EXIT.iter().any(|&(n, _)| n == name) {
         return true;
@@ -53,7 +54,7 @@ fn stores_before_exit(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("array_push").and_then(|r| r.strip_suffix("__slow")) else {
         return false;
     };
-    let Some(loc) = ["_i_nc_", "_nc_", "_i_", "_"].iter().find_map(|k| rest.strip_prefix(k)) else {
+    let Some(loc) = ["_i_knc_", "_knc_", "_i_nc_", "_nc_", "_i_", "_"].iter().find_map(|k| rest.strip_prefix(k)) else {
         return false;
     };
     loc == "m" || loc.strip_prefix('g').is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))

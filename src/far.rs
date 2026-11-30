@@ -31,7 +31,7 @@
 use crate::raw::ObjectPtr;
 use std::sync::OnceLock;
 
-use crate::object::{Class, FROZEN, LENGTH_READ_ONLY, NOT_EXTENSIBLE, Obj, Object, SEALED};
+use crate::object::{Class, FROZEN, LENGTH_READ_ONLY, NOT_EXTENSIBLE, Obj, Object, SEALED, SPARSE};
 use crate::value::Value;
 use crate::vm::{MAX_ELEMENTS, Vm};
 
@@ -568,7 +568,9 @@ pub(crate) fn maybe_dense(vm: &mut Vm, o: Obj) {
     if !vm.density.goes_dense(present, len) {
         return;
     }
-    // (One that isn't extensible has the slow shape it would have anyway.)
+    // (One that isn't extensible has the slow shape it would have anyway,
+    // as one with an element of other attributes, a named property:
+    // stores must find it, `SPARSE`.)
     let flags = o.flags();
     let all = entries(o);
     unsafe {
@@ -583,7 +585,7 @@ pub(crate) fn maybe_dense(vm: &mut Vm, o: Obj) {
         crate::layout::store_word(store_slot(o), Value::UNDEFINED);
         o.set_flags(o.flags() & !FAR);
     }
-    if flags & (NOT_EXTENSIBLE | SEALED | FROZEN | LENGTH_READ_ONLY) == 0 {
+    if flags & (NOT_EXTENSIBLE | SEALED | FROZEN | LENGTH_READ_ONLY | SPARSE) == 0 {
         vm.dense_elements(o);
     }
 }

@@ -1332,7 +1332,14 @@ impl<'a> Parser<'_, 'a, '_> {
                 self.head_tdz(std::slice::from_ref(&name));
                 self.expect(")")?;
                 let body = stmt(self.arena, self.sub_statement()?);
-                return Ok(StmtKind::ForIn { var: false, fresh: true, name, object: expr(self.arena, object), body });
+                return Ok(StmtKind::ForIn {
+                    var: false,
+                    fresh: true,
+                    name,
+                    head: Vec::new(),
+                    object: expr(self.arena, object),
+                    body,
+                });
             }
             if constant && decls.iter().any(|d| d.1.is_none()) {
                 return self.err("missing initializer in a `const` declaration");
@@ -1433,6 +1440,13 @@ impl<'a> Parser<'_, 'a, '_> {
         let h: Name = format!("%forin{k}").into();
         self.hidden_var(h.clone());
         let object = self.expression(false)?;
+        // (A `let`/`const` pattern's names: uninitialized through the
+        // object, ForIn/OfHeadEvaluation steps 2-3.)
+        let head = match &target {
+            ForInTarget::Pattern(_, Some(_), names) => names.clone(),
+            _ => Vec::new(),
+        };
+        self.head_tdz(&head);
         self.expect(")")?;
         let body = self.loop_body(vars)?;
         let key = expr(self.arena, Expr { kind: ExprKind::Ident(h.clone()), pos });
@@ -1465,7 +1479,7 @@ impl<'a> Parser<'_, 'a, '_> {
             }
         };
         let body = stmt(self.arena, Stmt { kind: StmtKind::Block(vec![first, body]), pos });
-        Ok(StmtKind::ForIn { var: false, fresh: false, name: h, object: expr(self.arena, object), body })
+        Ok(StmtKind::ForIn { var: false, fresh: false, name: h, head, object: expr(self.arena, object), body })
     }
 
     /// A `for` head's block-scoped names (and `pending_head`'s): not
@@ -1742,7 +1756,7 @@ impl<'a> Parser<'_, 'a, '_> {
         let object = self.expression(false)?;
         self.expect(")")?;
         let body = stmt(self.arena, self.loop_body(vars)?);
-        Ok(StmtKind::ForIn { var, fresh: false, name, object: expr(self.arena, object), body })
+        Ok(StmtKind::ForIn { var, fresh: false, name, head: Vec::new(), object: expr(self.arena, object), body })
     }
 
     fn switch_rest(&mut self) -> R<StmtKind<'a>> {

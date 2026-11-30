@@ -412,6 +412,9 @@ pub enum StmtKind<'a> {
         /// `for (let x in e)` or `const`: a binding per iteration.
         fresh: bool,
         name: Name,
+        /// A `let`/`const` pattern's names (bound in `body`, see
+        /// `Parser::for_in_target`): uninitialized while `object` runs.
+        head: Vec<Name>,
         object: &'a Expr<'a>,
         body: &'a Stmt<'a>,
     },

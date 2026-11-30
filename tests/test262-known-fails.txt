@@ -680,8 +680,6 @@ language/statements/for-in/labelled-fn-stmt-let.js
 language/statements/for-in/labelled-fn-stmt-lhs.js
 language/statements/for-in/labelled-fn-stmt-var.js
 language/statements/for-in/let-array-with-newline.js
-language/statements/for-in/scope-body-lex-open.js
-language/statements/for-in/scope-head-lex-close.js
 language/statements/for-of/decl-fun.js
 language/statements/for-of/dstr/array-elem-iter-rtrn-close-null.js
 language/statements/for-of/dstr/array-elem-iter-rtrn-close.js

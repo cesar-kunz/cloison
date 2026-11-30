@@ -7583,9 +7583,9 @@ impl<'a> Gen<'a> {
                 self.withs.pop();
                 res?;
             }
-            StmtKind::ForIn { name, object, body, fresh, .. } => {
+            StmtKind::ForIn { name, object, body, fresh, head, .. } => {
                 self.fresh_box = self.enter_loop(s)?.map(|b| (b, Vec::new()));
-                self.for_in(labels, name, *fresh, object, body, s.pos)?
+                self.for_in(labels, name, *fresh, head, object, body, s.pos)?
             }
             StmtKind::ForOf { kind, target, iterable, body, pattern, is_await } => {
                 self.fresh_box = self.enter_loop(s)?.map(|b| (b, Vec::new()));
@@ -7925,10 +7925,26 @@ impl<'a> Gen<'a> {
     /// loop over them with an index in a temporary:
     /// `keys; i = 0; Jump test; body: x = keys[i]; …; continue: i++;
     /// test: keys.length > i, back to body; break:`.
-    fn for_in(&mut self, labels: Vec<Name>, name: &str, fresh: bool, object: &Expr, body: &'a Stmt, pos: Pos) -> R<()> {
+    #[expect(clippy::too_many_arguments, reason = "a statement's parts")]
+    fn for_in(
+        &mut self,
+        labels: Vec<Name>,
+        name: &str,
+        fresh: bool,
+        head: &[Name],
+        object: &Expr,
+        body: &'a Stmt,
+        pos: Pos,
+    ) -> R<()> {
         let scope = self.fresh_box.take();
         if fresh {
             self.fresh_binding(name, true, pos)?;
+        }
+        // (A pattern's names: not initialized while the object is
+        // evaluated, ForIn/OfHeadEvaluation steps 2-3; the body's
+        // declaration makes each iteration's.)
+        for n in head {
+            self.fresh_binding(n, true, pos)?;
         }
         // A key deleted before its turn isn't visited (§14.7.5.9): checked
         // before each, with the object and the key (`ForInHas`). Whatever

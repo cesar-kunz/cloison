@@ -71,7 +71,10 @@ instruction.
   than the platform's `libm`, whose last bits differ between systems
   (Apple's `tan(1)` against glibc's): `sin`, `cos`, `tan`, `asin`,
   `acos`, `atan`, `atan2`, `exp` and `log` are bit for bit Node's
-  on x86-64, checked on 57,000 inputs over every reduction path. Node's
+  on x86-64, checked on 57,000 inputs over every reduction path, and so
+  are `cbrt`, `cosh`, `sinh`, `tanh`, `acosh`, `asinh`, `atanh`,
+  `expm1`, `log1p`, `log2` and `log10` (FreeBSD's `cbrt` and `log2`,
+  V8's `cosh` and `sinh`), on 57,000 inputs each. Node's
   arm64 builds let the C++ compiler fuse multiply-adds in the same code,
   so about 0.5% of their results differ by one ulp; the tests' expected
   values come from x86-64. `pow` is the exception: fdlibm's has the last

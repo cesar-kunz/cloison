@@ -8,7 +8,10 @@
 //! Each function is a direct port of its fdlibm source (`k_sin.c`,
 //! `k_cos.c`, `k_tan.c`, `e_rem_pio2.c`, `k_rem_pio2.c`, `s_sin.c`,
 //! `s_cos.c`, `s_tan.c`, `e_asin.c`, `e_acos.c`, `s_atan.c`, `e_atan2.c`,
-//! `e_exp.c`, `e_log.c`, `s_scalbn.c`), with the same operation order,
+//! `e_exp.c`, `e_log.c`, `s_scalbn.c`, `s_expm1.c`, `s_log1p.c`,
+//! `e_log10.c`, `e_acosh.c`, `s_asinh.c`, `e_atanh.c`, `s_tanh.c`; and
+//! FreeBSD's `e_log2.c` and `s_cbrt.c`, and V8's `cosh` and `sinh`, as
+//! `ieee754.cc` has them), with the same operation order,
 //! since that is what fixes the rounding. `sqrt` is exact everywhere and
 //! stays the hardware's.
 //!
@@ -1009,6 +1012,528 @@ pub fn log(x: f64) -> f64 {
     }
 }
 
+// ---- The rest of ES2015's: logarithms, hyperbolics, cbrt ----
+//
+// As V8 has them (`base/ieee754.cc`): fdlibm's `s_expm1.c`, `s_log1p.c`,
+// `e_log10.c`, `e_acosh.c`, `s_asinh.c`, `e_atanh.c` and `s_tanh.c`, and
+// FreeBSD's `e_log2.c` (with `k_log.h`'s `k_log1p`) and `s_cbrt.c`, whose
+// `cosh` and `sinh` V8 rewrote around `expm1` and `exp`.
+
+const LN2_HI: f64 = 6.93147180369123816490e-01;
+const LN2_LO: f64 = 1.90821492927058770002e-10;
+const LG1: f64 = 6.666666666666735130e-01;
+const LG2: f64 = 3.999999999940941908e-01;
+const LG3: f64 = 2.857142874366239149e-01;
+const LG4: f64 = 2.222219843214978396e-01;
+const LG5: f64 = 1.818357216161805012e-01;
+const LG6: f64 = 1.531383769920937332e-01;
+const LG7: f64 = 1.479819860511658591e-01;
+
+/// `e^x - 1`, accurate near 0.
+pub fn expm1(x: f64) -> f64 {
+    const O_THRESHOLD: f64 = 7.09782712893383973096e+02;
+    const INVLN2: f64 = 1.44269504088896338700e+00;
+    const Q1: f64 = -3.33333333333331316428e-02;
+    const Q2: f64 = 1.58730158725481460165e-03;
+    const Q3: f64 = -7.93650757867487942473e-05;
+    const Q4: f64 = 4.00821782732936239552e-06;
+    const Q5: f64 = -2.01099218183624371326e-07;
+    let mut x = x;
+    let mut hx = hi(x) as u32;
+    let xsb = hx & 0x80000000; // sign bit of x
+    hx &= 0x7fffffff; // high word of |x|
+    // Huge and non-finite arguments.
+    if hx >= 0x4043687A {
+        // |x| >= 56 ln2
+        if hx >= 0x40862E42 {
+            // |x| >= 709.78...
+            if hx >= 0x7ff00000 {
+                if ((hx & 0xfffff) | lo(x)) != 0 {
+                    return x + x; // NaN
+                }
+                return if xsb == 0 { x } else { -1.0 }; // exp(+-inf) - 1 = {inf, -1}
+            }
+            if x > O_THRESHOLD {
+                return HUGE * HUGE; // overflow
+            }
+        }
+        if xsb != 0 && x + TINY < 0.0 {
+            // x < -56 ln2: -1, inexact
+            return TINY - 1.0;
+        }
+    }
+    // Argument reduction.
+    let (k, c);
+    if hx > 0x3fd62e42 {
+        // |x| > 0.5 ln2
+        let (hi_, lo_);
+        if hx < 0x3FF0A2B2 {
+            // and |x| < 1.5 ln2
+            if xsb == 0 {
+                hi_ = x - LN2_HI;
+                lo_ = LN2_LO;
+                k = 1;
+            } else {
+                hi_ = x + LN2_HI;
+                lo_ = -LN2_LO;
+                k = -1;
+            }
+        } else {
+            k = (INVLN2 * x + if xsb == 0 { 0.5 } else { -0.5 }) as i32;
+            let t = k as f64;
+            hi_ = x - t * LN2_HI; // t * LN2_HI is exact here
+            lo_ = t * LN2_LO;
+        }
+        x = hi_ - lo_;
+        c = (hi_ - x) - lo_;
+    } else if hx < 0x3c900000 {
+        // |x| < 2^-54: x
+        return x;
+    } else {
+        k = 0;
+        c = 0.0;
+    }
+    // x is now in the primary range.
+    let hfx = 0.5 * x;
+    let hxs = x * hfx;
+    let r1 = 1.0 + hxs * (Q1 + hxs * (Q2 + hxs * (Q3 + hxs * (Q4 + hxs * Q5))));
+    let t = 3.0 - r1 * hfx;
+    let mut e = hxs * ((r1 - t) / (6.0 - x * t));
+    if k == 0 {
+        return x - (x * e - hxs); // c is 0
+    }
+    let twopk = from_words(0x3ff00000 + (k << 20), 0); // 2^k
+    e = x * (e - c) - c;
+    e -= hxs;
+    if k == -1 {
+        return 0.5 * (x - e) - 0.5;
+    }
+    if k == 1 {
+        return if x < -0.25 { -2.0 * (e - (x + 0.5)) } else { 1.0 + 2.0 * (x - e) };
+    }
+    if k <= -2 || k > 56 {
+        // exp(x) - 1 is enough
+        let mut y = 1.0 - (e - x);
+        if k == 1024 {
+            y = y * 2.0 * 8.98846567431158e+307;
+        } else {
+            y *= twopk;
+        }
+        return y - 1.0;
+    }
+    if k < 20 {
+        let t = from_words(0x3ff00000 - (0x200000 >> k), 0); // 1 - 2^-k
+        (t - (e - x)) * twopk
+    } else {
+        let t = from_words((0x3ff - k) << 20, 0); // 2^-k
+        let y = x - (e + t) + 1.0;
+        y * twopk
+    }
+}
+
+/// `ln(1 + x)`, accurate near 0.
+pub fn log1p(x: f64) -> f64 {
+    const LP1: f64 = LG1;
+    const LP2: f64 = LG2;
+    const LP3: f64 = LG3;
+    const LP4: f64 = LG4;
+    const LP5: f64 = LG5;
+    const LP6: f64 = LG6;
+    const LP7: f64 = LG7;
+    let hx = hi(x);
+    let ax = hx & 0x7fffffff;
+    let mut k = 1;
+    let mut f = 0.0;
+    let mut hu = 0;
+    let mut c = 0.0;
+    if hx < 0x3FDA827A {
+        // 1 + x < sqrt(2)+
+        if ax >= 0x3ff00000 {
+            // x <= -1.0
+            return if x == -1.0 { f64::NEG_INFINITY } else { (x - x) / (x - x) }; // log1p(-1) = -inf, NaN below
+        }
+        if ax < 0x3e200000 {
+            // |x| < 2^-29
+            return if ax < 0x3c900000 { x } else { x - x * x * 0.5 };
+        }
+        if hx > 0 || hx <= 0xbfd2bec4_u32 as i32 {
+            // sqrt(2)/2- <= 1 + x < sqrt(2)+
+            k = 0;
+            f = x;
+            hu = 1;
+        }
+    }
+    if hx >= 0x7ff00000 {
+        return x + x;
+    }
+    if k != 0 {
+        let mut u;
+        if hx < 0x43400000 {
+            u = 1.0 + x;
+            hu = hi(u);
+            k = (hu >> 20) - 1023;
+            c = if k > 0 { 1.0 - (u - x) } else { x - (u - 1.0) }; // correction term
+            c /= u;
+        } else {
+            u = x;
+            hu = hi(u);
+            k = (hu >> 20) - 1023;
+            c = 0.0;
+        }
+        hu &= 0x000fffff;
+        // (The thresholds above are looser than this one, so that k = 0
+        // never comes from here, where the correction term is used.)
+        if hu < 0x6a09e {
+            // u ~< sqrt(2)
+            u = with_hi(u, hu | 0x3ff00000); // normalize u
+        } else {
+            k += 1;
+            u = with_hi(u, hu | 0x3fe00000); // normalize u/2
+            hu = (0x00100000 - hu) >> 2;
+        }
+        f = u - 1.0;
+    }
+    let hfsq = 0.5 * f * f;
+    let dk = k as f64;
+    if hu == 0 {
+        // |f| < 2^-20
+        if f == 0.0 {
+            if k == 0 {
+                return 0.0;
+            }
+            c += dk * LN2_LO;
+            return dk * LN2_HI + c;
+        }
+        let r = hfsq * (1.0 - 0.66666666666666666 * f);
+        return if k == 0 { f - r } else { dk * LN2_HI - ((r - (dk * LN2_LO + c)) - f) };
+    }
+    let s = f / (2.0 + f);
+    let z = s * s;
+    let r = z * (LP1 + z * (LP2 + z * (LP3 + z * (LP4 + z * (LP5 + z * (LP6 + z * LP7))))));
+    if k == 0 { f - (hfsq - s * (hfsq + r)) } else { dk * LN2_HI - ((hfsq - (s * (hfsq + r) + (dk * LN2_LO + c))) - f) }
+}
+
+/// `log(1 + f) - f + f*f/2` for `1 + f` in [sqrt(2)/2, sqrt(2)]
+/// (`k_log.h`'s `k_log1p`).
+fn k_log1p(f: f64) -> f64 {
+    let s = f / (2.0 + f);
+    let z = s * s;
+    let w = z * z;
+    let t1 = w * (LG2 + w * (LG4 + w * LG6));
+    let t2 = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)));
+    let r = t2 + t1;
+    let hfsq = 0.5 * f * f;
+    s * (hfsq + r)
+}
+
+/// `log2(x)`, FreeBSD's.
+pub fn log2(x: f64) -> f64 {
+    const IVLN2HI: f64 = 1.44269504072144627571e+00;
+    const IVLN2LO: f64 = 1.67517131648865118353e-10;
+    let mut x = x;
+    let mut hx = hi(x);
+    let lx = lo(x);
+    let mut k = 0;
+    if hx < 0x00100000 {
+        // x < 2^-1022
+        if ((hx & 0x7fffffff) as u32 | lx) == 0 {
+            return f64::NEG_INFINITY; // log(+-0) = -inf
+        }
+        if hx < 0 {
+            return (x - x) / 0.0; // log(-#) = NaN
+        }
+        k -= 54;
+        x *= TWO54; // subnormal: scaled up
+        hx = hi(x);
+    }
+    if hx >= 0x7ff00000 {
+        return x + x;
+    }
+    if hx == 0x3ff00000 && lx == 0 {
+        return 0.0; // log(1) = +0
+    }
+    k += (hx >> 20) - 1023;
+    hx &= 0x000fffff;
+    let i = (hx + 0x95f64) & 0x100000;
+    x = with_hi(x, hx | (i ^ 0x3ff00000)); // normalize x or x/2
+    k += i >> 20;
+    let y = k as f64;
+    let f = x - 1.0;
+    let hfsq = 0.5 * f * f;
+    let r = k_log1p(f);
+    // (`f - hfsq` in extra precision, as `hi + lo`, and `y` added in extra
+    // precision: see FreeBSD's comments.)
+    let hi_ = with_lo(f - hfsq, 0);
+    let lo_ = (f - hi_) - hfsq + r;
+    let mut val_hi = hi_ * IVLN2HI;
+    let mut val_lo = (lo_ + hi_) * IVLN2LO + lo_ * IVLN2HI;
+    let w = y + val_hi;
+    val_lo += (y - w) + val_hi;
+    val_hi = w;
+    val_lo + val_hi
+}
+
+/// `log10(x)`, fdlibm's (through [`log`]).
+pub fn log10(x: f64) -> f64 {
+    const IVLN10: f64 = 4.34294481903251816668e-01;
+    const LOG10_2HI: f64 = 3.01029995663611771306e-01;
+    const LOG10_2LO: f64 = 3.69423907715893078616e-13;
+    let mut x = x;
+    let mut hx = hi(x);
+    let lx = lo(x);
+    let mut k = 0;
+    if hx < 0x00100000 {
+        // x < 2^-1022
+        if ((hx & 0x7fffffff) as u32 | lx) == 0 {
+            return f64::NEG_INFINITY; // log(+-0) = -inf
+        }
+        if hx < 0 {
+            return (x - x) / 0.0; // log(-#) = NaN
+        }
+        k -= 54;
+        x *= TWO54; // subnormal: scaled up
+        hx = hi(x);
+    }
+    if hx >= 0x7ff00000 {
+        return x + x;
+    }
+    if hx == 0x3ff00000 && lo(x) == 0 {
+        return 0.0; // log(1) = +0
+    }
+    k += (hx >> 20) - 1023;
+    let i = ((k as u32 & 0x80000000) >> 31) as i32;
+    hx = (hx & 0x000fffff) | ((0x3ff - i) << 20);
+    let y = (k + i) as f64;
+    x = with_hi(x, hx);
+    let z = y * LOG10_2LO + IVLN10 * log(x);
+    z + y * LOG10_2HI
+}
+
+/// The inverse hyperbolic cosine.
+pub fn acosh(x: f64) -> f64 {
+    const LN2: f64 = 6.93147180559945286227e-01;
+    let hx = hi(x);
+    if hx < 0x3ff00000 {
+        // x < 1
+        (x - x) / (x - x)
+    } else if hx >= 0x41b00000 {
+        // x > 2^28
+        if hx >= 0x7ff00000 {
+            x + x // inf or NaN
+        } else {
+            log(x) + LN2 // acosh(huge) = log(2x)
+        }
+    } else if ((hx - 0x3ff00000) as u32 | lo(x)) == 0 {
+        0.0 // acosh(1) = 0
+    } else if hx > 0x40000000 {
+        // 2^28 > x > 2
+        let t = x * x;
+        log(2.0 * x - 1.0 / (x + (t - 1.0).sqrt()))
+    } else {
+        // 1 < x < 2
+        let t = x - 1.0;
+        log1p(t + (2.0 * t + t * t).sqrt())
+    }
+}
+
+/// The inverse hyperbolic sine.
+pub fn asinh(x: f64) -> f64 {
+    const LN2: f64 = 6.93147180559945286227e-01;
+    let hx = hi(x);
+    let ix = hx & 0x7fffffff;
+    if ix >= 0x7ff00000 {
+        return x + x; // inf or NaN
+    }
+    if ix < 0x3e300000 {
+        // |x| < 2^-28
+        return x;
+    }
+    let w = if ix > 0x41b00000 {
+        // |x| > 2^28
+        log(x.abs()) + LN2
+    } else if ix > 0x40000000 {
+        // 2^28 > |x| > 2.0
+        let t = x.abs();
+        log(2.0 * t + 1.0 / ((x * x + 1.0).sqrt() + t))
+    } else {
+        // 2.0 > |x| > 2^-28
+        let t = x * x;
+        log1p(x.abs() + t / (1.0 + (1.0 + t).sqrt()))
+    };
+    if hx > 0 { w } else { -w }
+}
+
+/// The inverse hyperbolic tangent: computed on |x|, so odd.
+pub fn atanh(x: f64) -> f64 {
+    let hx = hi(x);
+    let lx = lo(x);
+    let ix = hx & 0x7fffffff;
+    if (ix as u32 | ((lx | lx.wrapping_neg()) >> 31)) > 0x3ff00000 {
+        // |x| > 1
+        return (x - x) / (x - x);
+    }
+    if ix == 0x3ff00000 {
+        return x / 0.0;
+    }
+    if ix < 0x3e300000 {
+        // |x| < 2^-28
+        return x;
+    }
+    let x = with_hi(x, ix); // |x|
+    let t = if ix < 0x3fe00000 {
+        // |x| < 0.5
+        let t = x + x;
+        0.5 * log1p(t + t * x / (1.0 - x))
+    } else {
+        0.5 * log1p((x + x) / (1.0 - x))
+    };
+    if hx >= 0 { t } else { -t }
+}
+
+/// The hyperbolic cosine, V8's.
+pub fn cosh(x: f64) -> f64 {
+    const KCOSH_OVERFLOW: f64 = 710.4758600739439;
+    let ix = hi(x) & 0x7fffffff;
+    // |x| in [0, 0.5 ln2]: 1 + expm1(|x|)^2 / (2 exp(|x|))
+    if ix < 0x3fd62e43 {
+        let t = expm1(x.abs());
+        let w = 1.0 + t;
+        // For |x| < 2^-55, cosh(x) = 1
+        if ix < 0x3c800000 {
+            return w;
+        }
+        return 1.0 + (t * t) / (w + w);
+    }
+    // |x| in [0.5 ln2, 22]: (exp(|x|) + 1 / exp(|x|)) / 2
+    if ix < 0x40360000 {
+        let t = exp(x.abs());
+        return 0.5 * t + 0.5 / t;
+    }
+    // |x| in [22, log(maxdouble)]: exp(|x|) / 2
+    if ix < 0x40862e42 {
+        return 0.5 * exp(x.abs());
+    }
+    // |x| in [log(maxdouble), overflow threshold]
+    if x.abs() <= KCOSH_OVERFLOW {
+        let w = exp(0.5 * x.abs());
+        let t = 0.5 * w;
+        return t * w;
+    }
+    // inf or NaN
+    if ix >= 0x7ff00000 {
+        return x * x;
+    }
+    // |x| > the overflow threshold
+    HUGE * HUGE
+}
+
+/// The hyperbolic sine, V8's.
+pub fn sinh(x: f64) -> f64 {
+    const KSINH_OVERFLOW: f64 = 710.4758600739439;
+    const TWO_M28: f64 = 3.725290298461914e-9; // 2^-28, empty lower half
+    const LOG_MAXD: f64 = 709.7822265625; // 0x40862E42 00000000, empty lower half
+    const SHUGE: f64 = 1.0e307;
+    let h = if x < 0.0 { -0.5 } else { 0.5 };
+    // |x| in [0, 22]: sign(x) * 0.5 * (E + E / (E + 1))
+    let ax = x.abs();
+    if ax < 22.0 {
+        // For |x| < 2^-28, sinh(x) = x
+        if ax < TWO_M28 {
+            return x;
+        }
+        let t = expm1(ax);
+        if ax < 1.0 {
+            return h * (2.0 * t - t * t / (t + 1.0));
+        }
+        return h * (t + t / (t + 1.0));
+    }
+    // |x| in [22, log(maxdouble)]: exp(|x|) / 2
+    if ax < LOG_MAXD {
+        return h * exp(ax);
+    }
+    // |x| in [log(maxdouble), overflow threshold]
+    if ax <= KSINH_OVERFLOW {
+        let w = exp(0.5 * ax);
+        let t = h * w;
+        return t * w;
+    }
+    // |x| > the overflow threshold, or NaN
+    x * SHUGE
+}
+
+/// The hyperbolic tangent.
+pub fn tanh(x: f64) -> f64 {
+    let jx = hi(x);
+    let ix = jx & 0x7fffffff;
+    // inf or NaN
+    if ix >= 0x7ff00000 {
+        return if jx >= 0 { 1.0 / x + 1.0 } else { 1.0 / x - 1.0 }; // tanh(+-inf) = +-1, tanh(NaN) = NaN
+    }
+    let z = if ix < 0x40360000 {
+        // |x| < 22
+        if ix < 0x3e300000 {
+            // |x| < 2^-28
+            return x;
+        }
+        if ix >= 0x3ff00000 {
+            // |x| >= 1
+            let t = expm1(2.0 * x.abs());
+            1.0 - 2.0 / (t + 2.0)
+        } else {
+            let t = expm1(-2.0 * x.abs());
+            -t / (t + 2.0)
+        }
+    } else {
+        // |x| >= 22: +-1
+        1.0 - TINY
+    };
+    if jx >= 0 { z } else { -z }
+}
+
+/// The cube root, FreeBSD's (an estimate to 23 bits, rounded, then one
+/// Newton step): exact for exact cubes.
+pub fn cbrt(x: f64) -> f64 {
+    const B1: u32 = 715094163; // (1023 - 1023/3 - 0.03306235651) * 2^20
+    const B2: u32 = 696219795; // (1023 - 1023/3 - 54/3 - 0.03306235651) * 2^20
+    // |1/cbrt(x) - p(x)| < 2^-23.5 (~[-7.93e-8, 7.929e-8]).
+    const P0: f64 = 1.87595182427177009643;
+    const P1: f64 = -1.88497979543377169875;
+    const P2: f64 = 1.621429720105354466140;
+    const P3: f64 = -0.758397934778766047437;
+    const P4: f64 = 0.145996192886612446982;
+    let mut hx = hi(x) as u32;
+    let low = lo(x);
+    let sign = hx & 0x80000000;
+    hx ^= sign;
+    if hx >= 0x7ff00000 {
+        return x + x; // cbrt(NaN, inf) is itself
+    }
+    // A rough cbrt, to 5 bits.
+    let mut t;
+    if hx < 0x00100000 {
+        // zero or subnormal
+        if (hx | low) == 0 {
+            return x; // cbrt(+-0) is itself
+        }
+        t = from_words(0x43500000, 0) * x; // 2^54 x
+        let high = hi(t) as u32;
+        t = from_words((sign | ((high & 0x7fffffff) / 3 + B2)) as i32, 0);
+    } else {
+        t = from_words((sign | (hx / 3 + B1)) as i32, 0);
+    }
+    // To 23 bits: cbrt(x) = t * cbrt(x / t^3) ~= t * P(t^3 / x).
+    let r = (t * t) * (t / x);
+    t *= (P0 + r * (P1 + r * P2)) + ((r * r) * r) * (P3 + r * P4);
+    // Rounded away from zero to 23 bits.
+    t = f64::from_bits((t.to_bits().wrapping_add(0x80000000)) & 0xffffffffc0000000);
+    // One Newton step, to 53 bits with an error below 0.667 ulps.
+    let s = t * t; // exact
+    let r = x / s; // error <= 0.5 ulps; |r| < |t|
+    let w = t + t; // exact
+    let r = (r - t) / (w + r); // r - t exact; w + r ~= 3t
+    t + t * r // error <= 0.5 + 0.5/3 + epsilon
+}
+
 /// The top 12 bits of a double: its sign and exponent.
 #[inline(always)]
 fn top12(x: f64) -> u32 {
@@ -1390,6 +1915,112 @@ mod tests {
         assert_eq!(pow(f64::NAN, 0.0), 1.0);
         assert_eq!(b(pow(-0.0, -3.0)), b(f64::NEG_INFINITY));
         assert_eq!(b(atan2(-0.0, -1.0)), b(-std::f64::consts::PI));
+    }
+
+    /// The ES2015 functions against Node's (V8's) results, as bits, on
+    /// x86-64: each one's ranges and thresholds, `atanh`'s cancellation for
+    /// negative arguments, and libm's misses (`cbrt(27)`).
+    #[test]
+    fn es2015_functions_bit_for_bit_with_v8() {
+        let b = f64::to_bits;
+        assert_eq!(b(cbrt(27.0)), 0x4008000000000000);
+        assert_eq!(b(cbrt(0.125)), 0x3fe0000000000000);
+        assert_eq!(b(cbrt(5.960464477539063e-8)), 0x3f70000000000000);
+        assert_eq!(b(cbrt(-1000.0)), 0xc024000000000000);
+        assert_eq!(b(cbrt(3.0)), 0x3ff7137449123ef6);
+        assert_eq!(b(cbrt(-0.3)), 0xbfe56bfea66ef78d);
+        assert_eq!(b(cbrt(1.0e-310)), 0x2a7a9d1b0b5d7427);
+        assert_eq!(b(cbrt(1e+300)), 0x54b249ad2594c37d);
+        assert_eq!(b(cbrt(1.5523733198283213e+201)), 0x4ddb7ca7dab9519e);
+        assert_eq!(b(cosh(1.0e-17)), 0x3ff0000000000000);
+        assert_eq!(b(cosh(0.3)), 0x3ff0b9b4e0b6ec4c);
+        assert_eq!(b(cosh(-0.3)), 0x3ff0b9b4e0b6ec4c);
+        assert_eq!(b(cosh(1.5)), 0x4002d1bc21e22022);
+        assert_eq!(b(cosh(21.9)), 0x41d82afcca727c18);
+        assert_eq!(b(cosh(-30.0)), 0x429370470aec28ed);
+        assert_eq!(b(cosh(709.9)), 0x7fe1fdb71f9335b9);
+        assert_eq!(b(cosh(710.4)), 0x7feda98a7371610a);
+        assert_eq!(b(sinh(1.0e-10)), 0x3ddb7cdfd9d7bdbb);
+        assert_eq!(b(sinh(0.3)), 0x3fd37d42af54b926);
+        assert_eq!(b(sinh(-0.7)), 0xbfe8465153d5bdbc);
+        assert_eq!(b(sinh(1.5)), 0x400108c3aabd6a60);
+        assert_eq!(b(sinh(-6.4632415771484375)), 0xc07409134cc32c3b);
+        assert_eq!(b(sinh(30.0)), 0x429370470aec28ed);
+        assert_eq!(b(sinh(709.9)), 0x7fe1fdb71f9335b9);
+        assert_eq!(b(sinh(-710.4)), 0xffeda98a7371610a);
+        assert_eq!(b(tanh(1.0e-10)), 0x3ddb7cdfd9d7bdbb);
+        assert_eq!(b(tanh(0.3)), 0x3fd2a4dda7d914fa);
+        assert_eq!(b(tanh(-0.7)), 0xbfe356fb17af2e92);
+        assert_eq!(b(tanh(1.5)), 0x3fecf6f9786df577);
+        assert_eq!(b(tanh(-21.0)), 0xbff0000000000000);
+        assert_eq!(b(acosh(1.0000001)), 0x3f3d4effc065cae4);
+        assert_eq!(b(acosh(1.5)), 0x3feecc2caec5160a);
+        assert_eq!(b(acosh(3.0)), 0x3ffc34366179d426);
+        assert_eq!(b(acosh(100000.0)), 0x402869825a921700);
+        assert_eq!(b(acosh(10000000000.0)), 0x4037b810429a7c2a);
+        assert_eq!(b(asinh(1.0e-10)), 0x3ddb7cdfd9d7bdbb);
+        assert_eq!(b(asinh(-0.3)), 0xbfd2ec4ea565fcc1);
+        assert_eq!(b(asinh(1.5)), 0x3ff31dc0090b63d9);
+        assert_eq!(b(asinh(-3.0)), 0xbffd185b507edc0e);
+        assert_eq!(b(asinh(100000.0)), 0x402869825a9284f4);
+        assert_eq!(b(asinh(-10000000000.0)), 0xc037b810429a7c2a);
+        assert_eq!(b(atanh(1.0e-10)), 0x3ddb7cdfd9d7bdbb);
+        assert_eq!(b(atanh(0.3)), 0x3fd3cf2b50617c96);
+        assert_eq!(b(atanh(-0.3)), 0xbfd3cf2b50617c96);
+        assert_eq!(b(atanh(-0.5)), 0xbfe193ea7aad030a);
+        assert_eq!(b(atanh(0.75)), 0x3fef2272ae325a57);
+        assert_eq!(b(atanh(-0.9999999999999999)), 0xc032b708872320e2);
+        assert_eq!(b(atanh(0.9999999999999999)), 0x4032b708872320e2);
+        assert_eq!(b(expm1(1.0e-20)), 0x3bc79ca10c924223);
+        assert_eq!(b(expm1(1.0e-10)), 0x3ddb7cdfd9dda4e3);
+        assert_eq!(b(expm1(-0.3)), 0xbfd0966f2c7907f6);
+        assert_eq!(b(expm1(0.5)), 0x3fe4c2531c3c0d38);
+        assert_eq!(b(expm1(-1.0)), 0xbfe43a54e4e98864);
+        assert_eq!(b(expm1(1.0)), 0x3ffb7e151628aed2);
+        assert_eq!(b(expm1(5.0)), 0x40626d389970338f);
+        assert_eq!(b(expm1(-5.0)), 0xbfefc8cd803fe559);
+        assert_eq!(b(expm1(30.0)), 0x42a370470aec26ed);
+        assert_eq!(b(expm1(50.0)), 0x44719103e4080b45);
+        assert_eq!(b(expm1(700.0)), 0x7f0d945df4f8ec8e);
+        assert_eq!(b(expm1(-40.0)), 0xbff0000000000000);
+        assert_eq!(b(log1p(1.0e-20)), 0x3bc79ca10c924223);
+        assert_eq!(b(log1p(1.0e-10)), 0x3ddb7cdfd9d1d693);
+        assert_eq!(b(log1p(-0.3)), 0xbfd6d3c324e13f4e);
+        assert_eq!(b(log1p(0.5)), 0x3fd9f323ecbf984c);
+        assert_eq!(b(log1p(-0.9)), 0xc0026bb1bbb55516);
+        assert_eq!(b(log1p(1.0)), 0x3fe62e42fefa39ef);
+        assert_eq!(b(log1p(5.0)), 0x3ffcab0bfa2a2002);
+        assert_eq!(b(log1p(100000000000000000000.0)), 0x4047069e2aa2aa5b);
+        assert_eq!(b(log1p(1e+300)), 0x4085963447f87fb5);
+        assert_eq!(b(log2(3.0)), 0x3ff95c01a39fbd68);
+        assert_eq!(b(log2(0.3)), 0xbffbca9c6f53897b);
+        assert_eq!(b(log2(1.5)), 0x3fe2b803473f7ad1);
+        assert_eq!(b(log2(1.0e-310)), 0xc0901730dabca5f6);
+        assert_eq!(b(log2(1e+300)), 0x408f24a09f1a8b89);
+        assert_eq!(b(log2(0.7071067811865476)), 0xbfdffffffffffffe);
+        assert_eq!(b(log10(3.0)), 0x3fde8927964fd5fd);
+        assert_eq!(b(log10(0.3)), 0xbfe0bb6c34d81502);
+        assert_eq!(b(log10(1.392209529876709)), 0x3fc264e9937602c0);
+        assert_eq!(b(log10(1.0e-310)), 0xc073600000000000);
+        assert_eq!(b(log10(1e+300)), 0x4072c00000000000);
+        assert_eq!(b(log10(1e+23)), 0x4037000000000000);
+    }
+
+    /// Exact cubes give their cube root back, and `atanh` is odd.
+    #[test]
+    fn cbrt_of_cubes_and_atanh_odd() {
+        for i in 1..=100_000u64 {
+            let c = (i * i * i) as f64;
+            assert_eq!(cbrt(c), i as f64, "cbrt({c})");
+            assert_eq!(cbrt(-c), -(i as f64), "cbrt(-{c})");
+        }
+        for i in 1..100_000 {
+            let x = i as f64 / 100_000.0;
+            assert_eq!(atanh(-x), -atanh(x), "atanh(-{x})");
+        }
+        assert!(atanh(-0.0).is_sign_negative() && expm1(-0.0).is_sign_negative() && log1p(-0.0).is_sign_negative());
+        assert_eq!((atanh(1.0), atanh(-1.0), log1p(-1.0)), (f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+        assert!(atanh(1.5).is_nan() && acosh(0.5).is_nan() && log2(-1.0).is_nan() && log10(-1.0).is_nan());
     }
 
     /// `pow` against Arm Optimized Routines' `pow.c` compiled without fused

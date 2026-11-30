@@ -1862,44 +1862,40 @@ pub(crate) fn math_acos(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     Ok(num(crate::math::acos(math_arg(&a, 0))))
 }
 pub(crate) fn math_cbrt(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    Ok(num(math_arg(&a, 0).cbrt()))
+    Ok(num(crate::math::cbrt(math_arg(&a, 0))))
 }
 pub(crate) fn math_clz32(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     Ok(Value::from_i32((crate::interp::to_int32(math_arg(&a, 0)) as u32).leading_zeros() as i32))
 }
 pub(crate) fn math_cosh(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    Ok(num(math_arg(&a, 0).cosh()))
+    Ok(num(crate::math::cosh(math_arg(&a, 0))))
 }
 pub(crate) fn math_sinh(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    Ok(num(math_arg(&a, 0).sinh()))
+    Ok(num(crate::math::sinh(math_arg(&a, 0))))
 }
 pub(crate) fn math_tanh(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    Ok(num(math_arg(&a, 0).tanh()))
+    Ok(num(crate::math::tanh(math_arg(&a, 0))))
 }
 pub(crate) fn math_acosh(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    Ok(num(math_arg(&a, 0).acosh()))
+    Ok(num(crate::math::acosh(math_arg(&a, 0))))
 }
 pub(crate) fn math_asinh(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    let x = math_arg(&a, 0);
-    Ok(num(if x == 0.0 { x } else { x.asinh() }))
+    Ok(num(crate::math::asinh(math_arg(&a, 0))))
 }
 pub(crate) fn math_atanh(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    let x = math_arg(&a, 0);
-    Ok(num(if x == 0.0 { x } else { x.atanh() }))
+    Ok(num(crate::math::atanh(math_arg(&a, 0))))
 }
 pub(crate) fn math_expm1(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    let x = math_arg(&a, 0);
-    Ok(num(if x == 0.0 { x } else { x.exp_m1() }))
+    Ok(num(crate::math::expm1(math_arg(&a, 0))))
 }
 pub(crate) fn math_log1p(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    let x = math_arg(&a, 0);
-    Ok(num(if x == 0.0 { x } else { x.ln_1p() }))
+    Ok(num(crate::math::log1p(math_arg(&a, 0))))
 }
 pub(crate) fn math_log2(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    Ok(num(math_arg(&a, 0).log2()))
+    Ok(num(crate::math::log2(math_arg(&a, 0))))
 }
 pub(crate) fn math_log10(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    Ok(num(math_arg(&a, 0).log10()))
+    Ok(num(crate::math::log10(math_arg(&a, 0))))
 }
 pub(crate) fn math_sign(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let x = math_arg(&a, 0);

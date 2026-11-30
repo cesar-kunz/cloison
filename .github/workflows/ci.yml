@@ -102,5 +102,9 @@ jobs:
       # Every raw value taken out of a branded result and bound to a name
       # says why it is safe (`// take:`): the borrow checker can't see it.
       - run: python3 -I scripts/brand-takes.py
+      # Every field of the VM's that keeps an address says how it stays
+      # valid, and the functions it names handle it (docs/gc.md, "Tables
+      # that keep addresses").
+      - run: python3 -I scripts/gc-fields.py
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features intl -- -D warnings

@@ -801,6 +801,103 @@ same run time, and the JIT's own memory at exit from 207 MB to 120 MB;
 echarts' peak from 1.04 GB to 0.63 GB, TiddlyWiki's from 1.29 to 0.85,
 Sass's from 0.70 to 0.51.
 
+### Tables that keep addresses
+
+The `Vm` and the structures it holds keep cells, shapes, codes and inline
+caches by address in a few hundred fields and tables. The hazard analysis
+follows locals, not fields ([gc-hazards.md](gc-hazards.md)), and a table the
+collector doesn't know of works until the cell it names dies or moves. Five
+S1 bugs of November were one (the 2026-11-30 survey): `typeof`'s names
+and the typed `length` holders, updated by no evacuation; the key cache's
+keys and the intrinsics `Math.sqrt` and `RegExp.prototype.exec`, never
+marked; `Symbol.for`'s registry. `Vm::megamorphic` kept freed
+code's caches.
+
+So each field whose type can hold such an address says how it stays
+valid, on a `// gc:` line above it, and `scripts/gc-fields.py` (CI) checks
+that every function it names exists and mentions the field (as a field,
+`.name`): a field added without one, or a function changed to leave one
+out, fails. Which types can is not guessed (a type alias, a structure
+wrapping a `Value`, an `AtomicUsize` or a tuple of `usize` went through
+a list of address-holding types): every field needs a line but those
+whose type is made only of plain types (numbers too small for an address,
+`bool`, `String`, std's containers of them), so a `usize`, an `Atom`
+(which `prune_atoms` frees) or a type of the crate's is asked about. Its
+kinds:
+
+| Kind | Means | Checked |
+|---|---|---|
+| `root F, G` | a root: marked, and updated when cells move | `F` a marking function, `G` a moving one |
+| `realm` | an intrinsic of the current realm | in `realm_fields!`, which marks and updates it |
+| `moved F` | a copy of a value something else roots | `F` updates it when cells move |
+| `pinned F` | what it names doesn't move | `F` pins it in an evacuation |
+| `kept F` | what it names stays allocated (a shape, a code) | `F` keeps it |
+| `cleared F`, `pruned F` | forgotten when cells move or its targets die | `F` drops it, or its dead entries |
+| `compared`, `transient`, `rust`, `fixed`, `none` | only compared; set and read with nothing collecting between; no cell's address; what never dies; no address at all (a count, a mode) | a reason, in parentheses |
+
+`scripts/gc-fields.py --list` prints them all. The structures checked are
+`Vm`, `Code`, `jit::Caches`, `module::Modules`, the shared memory's,
+agent's, Temporal's and Intl's states, `Heap` and `gc::Gc`. By kind, on
+2026-11-30:
+
+- **Roots** (`named_roots` and `named_root_slots`, `mark_roots` and
+  `each_root_slot`): the VM stack and `pending_args`, `handles`,
+  `globals`, `kept_alive`, `eval_envs`, `open_upvalues`, `error` and a
+  conversion's pending error (`conv_error`, a root since this audit:
+  only the conversions' stopping at the first that throws kept it), the
+  key cache, `mapped_args`, `single_chars`, `job_queue`, the modules',
+  shared memory's, agent's, Temporal's and the other realms' cells,
+  tagged templates' arrays (pinned, and pruned once their codes are
+  freed and nothing else holds them), symbols (pinned, pruned by
+  `prune_symbols`), `Symbol.for`'s registry; a live code's constants and
+  inline caches' holders (weak in a full marking: `weak_kept` clears a
+  way whose holder died); the collector's logs of what Rust structures
+  took, and the cells compiled code keeps (`KeptCells`: pinned).
+- **Realm intrinsics** (`realm_fields!`): the global object, the
+  builtins' prototypes and functions the runtime and compiled code
+  compare callees with, the shapes made from them (kept by
+  `fixed_shapes`).
+- **Weak tables**, not roots, updated when cells move and pruned after a
+  full marking: the string constants (`strings`, `atom_strings`, and
+  `typeof`'s copies, `type_names`), `keyed_strings`, `collections`,
+  `weak_tables`. A young cell one takes is logged (`Heap::note`), so the
+  next minor collection keeps it.
+- **Keyed by a cell's address, which pins it**: the shape trees' roots
+  (by prototype), `regexp_literals` (by their constants), constructor
+  tracking (`ctor_protos`, `Code::ctor_proto`), `relied_slots`.
+  `Code::ctor_proto` and `relied_slots` aren't pruned: a dead cell's
+  address only skews a heuristic or bumps the prototype epoch.
+- **Caches dropped when cells move** (`forget_lookups`, `evacuate_from`):
+  `lookups`, `megas` (their holders' slots), `typed_lengths`, the far
+  keys'; at each collection's start, `short_strings` and `split_cache`.
+- **Keyed by shape**: shapes die as zombies, freed once nothing compares
+  with them (`free_zombies` holds what the lookup and megamorphic tables,
+  inline caches, constructor tracking and `jit::shape_words` name);
+  `interp_megas` and `typed_lengths` are cleared when shapes die,
+  `wide_transitions`, `roots` and `mega_stores` pruned.
+- **Keyed by code** (codes never move; freed by `condemn_codes`, which
+  prunes): `jitted`, `field_deps`, `relied_cells`, `through_deps`,
+  `megamorphic` (`forget_megamorphic`, also as a script's caches are
+  released), the JIT's per-function analyses (`Caches::forget`), nested
+  codes in `Code::closures` (nulled), `eval_cache`'s (kept alive by
+  `age_eval_cache` while cached).
+- **Transient**: the call being made (`callee`, `new_target`,
+  `native_new_target`, `derived_construct`: their callers hold them;
+  updated when cells move), `intrinsic_code`, `host_error` (cleared as
+  each run or operation begins).
+- **Rust memory**: the field cells, `regexps`' boxes (pruned by
+  `prune_regexps`), the VM stack's bounds, where the VM was.
+
+What the JIT keeps per function (`JitFunction`: its lowering's
+instructions and properties, versions, snapshots, call sites) isn't
+annotated yet; `jit::shape_words` lists what of it is compared or read
+by address, which evacuation pins and `free_zombies` keeps, and what it
+embeds in code is kept by owner. The audit found one miss there: a
+lowering's inlined function's upvalue cell (`Prop::Upvalue`), read by
+address by the versions compiled from it but pinned only by those
+already made. A version compiled after the cell moved read its old copy
+(fixed 2026-11-30, as `Prop::Proto`'s slot was on 2026-11-06).
+
 ### What `object-model.md` keeps
 
 Virtual objects at the bytecode level (A), compact layouts (B), the

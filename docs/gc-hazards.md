@@ -186,6 +186,10 @@ It is a heuristic, not a proof:
   native stack pins a few KiB per collection (at most 0.034 MiB on
   Octane and the web apps, 2026-11-27), not worth that rewrite.
 
+It follows locals, not fields: the tables the `Vm` keeps addresses in
+are checked by `scripts/gc-fields.py` instead (gc.md, "Tables that keep
+addresses").
+
 What it can't see is stated in `tools/gc-hazards/annotations.txt`, each
 directive with its reason:
 

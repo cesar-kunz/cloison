@@ -127,16 +127,21 @@ impl Record {
 /// The VM's modules.
 #[derive(Default)]
 pub(crate) struct Modules {
+    // gc: root roots, root_slots
     records: Vec<Record>,
     /// Each module's index, by its path and whether it is JSON.
+    // gc: none (indices into `records`)
     by_path: std::collections::HashMap<(String, Kind), usize>,
     /// The natives the closures here are made of (see [`Template`]).
+    // gc: root roots, root_slots
     templates: Vec<*mut Object>,
     /// The next [[AsyncEvaluation]] order.
+    // gc: none (a counter)
     async_order: u64,
     /// The script's file (a script's `import()`s resolve from it).
     pub(crate) script_path: Option<String>,
     /// `%AbstractModuleSource%` and its prototype (see [`install`]).
+    // gc: realm; root roots, root_slots
     pub(crate) abstract_source: Vec<Value>,
     /// A walk of re-exports stopped near the stack's end (see
     /// [`resolve_export`]): its caller throws a RangeError.

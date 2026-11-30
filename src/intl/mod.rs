@@ -31,7 +31,9 @@ const DEFAULT_LOCALE: &str = "en-US";
 /// The VM's `Intl` state: the collators made, the locales asked about.
 #[derive(Default)]
 pub(crate) struct State {
+    // gc: none (ICU's collators)
     collators: Vec<icu::Collator>,
+    // gc: none (locales and options, to indices into `collators`)
     collator_ids: HashMap<icu::CollatorKey, u32>,
     available: HashMap<String, bool>,
     /// The collator of no locales and no options (`localeCompare`'s),
@@ -42,6 +44,7 @@ pub(crate) struct State {
     locale_collators: HashMap<Box<[u16]>, u32>,
     /// The segmenter of each granularity (all `Intl.Segmenter`s'), once
     /// made.
+    // gc: none (ICU's segmenters)
     breakers: [Option<icu::Breaker>; 3],
 }
 

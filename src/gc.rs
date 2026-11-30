@@ -210,38 +210,49 @@ pub(crate) fn lap(t: &mut std::time::Instant) -> f64 {
 #[derive(Default)]
 pub struct Gc {
     /// Cells marked and not yet traced.
+    // gc: transient (the marking's work list: empty between collections)
     stack: Vec<usize>,
     /// Collect every that many bytes, checking references and poisoning
     /// what is freed (`CLOISON_GC_VERIFY`; 0: off).
+    // gc: none (a byte count)
     pub verify: usize,
     /// Collect at every safepoint (`CLOISON_GC_STRESS`).
     stress: bool,
     /// Print each collection (`CLOISON_GC_STATS`).
     pub(crate) stats: bool,
     /// What this collection's shape phases took, for `stats`.
+    // gc: none (timings)
     pub(crate) shape_phases: ShapePhases,
     /// Collections so far.
+    // gc: none (a count)
     pub count: usize,
     /// The native stack's base: the highest address roots may be at
     /// (`Vm::run` records it).
+    // gc: rust (a native stack address)
     pub stack_base: usize,
     /// Cells Rust structures refer to (compiled code's constants, call
     /// sites' closures), each an address in or at a cell, with how many
     /// live owners refer to it (see [`KeptCells`]).
+    // gc: via kept_addrs; root mark_structures, each_root_slot; cleared weak_kept
     kept: KeptTable,
     /// Addresses taken by [`Heap::keep`] for an owner not made yet (a
     /// lowering, a compilation): roots until [`Heap::kept_since`] hands
     /// them to it.
+    // gc: via kept_addrs; root mark_structures, each_root_slot
     pending_kept: Vec<usize>,
     /// Cells stored into Rust structures since the last collection (their
     /// first granules), and addresses in or at cells taken for good since
     /// (see [`Heap::keep`]).
+    // gc: root mark_roots, each_root_slot; cleared collect_from
     log: Vec<usize>,
+    // gc: root mark_roots, each_root_slot; cleared collect_from
     log_kept: Vec<usize>,
     /// Slots of Rust structures (call caches) a young cell was stored in
     /// since the last collection: what they hold then is a root.
+    // gc: root mark_roots, each_root_slot; cleared collect_from
     log_slots: Vec<usize>,
     /// The heap's blocks in use above which the next collection is full.
+    // gc: none (a count of blocks)
     full_at: usize,
     /// Every collection full (`CLOISON_GC_FULL`).
     always_full: bool,
@@ -268,32 +279,43 @@ pub struct Gc {
     /// What code may take (see [`code_bytes`]) before a full collection
     /// looks for dead code: what the last found live, at least `code_min`
     /// ([`CODE_MIN`]; less for tests).
+    // gc: none (a byte count)
     pub(crate) code_room: usize,
+    // gc: none (a byte count)
     pub(crate) code_min: usize,
     /// [`CODE_BYTES`] when the current or last full collection began.
+    // gc: none (a byte count)
     code_at_start: usize,
     /// The marker thread is sweeping after a final pause.
     pub(crate) sweeping: bool,
     /// What the heap may grow by before the next full collection (see
     /// [`GROWTH`]).
+    // gc: none (a byte count)
     pub(crate) room: usize,
     /// [`GROWTH`], or `CLOISON_GC_GROWTH`'s.
+    // gc: none (a share)
     growth: usize,
     /// The heap's blocks in use when the current cycle started, and what
     /// the last cycle grew them by while marking: the next one starts that
     /// much earlier, so the heap peaks where a stop-the-world collection
     /// would have let it.
+    // gc: none (a count of blocks)
     cycle_from: usize,
+    // gc: none (a count of blocks)
     lead: usize,
     /// Bytes the last full collection found live (for `CLOISON_GC_STATS`).
+    // gc: none (a byte count)
     live: usize,
     /// Dirty card runs, kept for the next collection's (see
     /// `Heap::scan_cards`).
+    // gc: transient (dirty cards' runs, made anew by each scan: only the buffer kept)
     card_runs: Vec<(usize, usize)>,
     /// Threads that scan dirty cards (`CLOISON_GC_THREADS`; 1: on the
     /// collecting thread only).
+    // gc: none (a count)
     threads: usize,
     /// Bytes minor collections promoted since the last major one.
+    // gc: none (a byte count)
     promoted: usize,
     /// The full marking under way, or the last, collects shapes (see
     /// [`SHAPE_SWEEP_MIN`]).
@@ -304,10 +326,13 @@ pub struct Gc {
     /// pause's or the marker's to count. (Not the cells later minor
     /// collections promote: made since, they are marked as they come, dead
     /// or not: Splay's live peak read 241 MiB with them, 140 stop-the-world.)
+    // gc: none (a byte count)
     start_marked: usize,
     /// Old cells a minor collection during marking shaded for the marker.
+    // gc: transient (cells a minor collection of a cycle shaded, handed to the marker in its pause)
     shade: Vec<usize>,
     /// The marker thread, once a cycle needed it.
+    // gc: transient (the marker thread: its work lists the cycle's, handed back at its final pause)
     pub(crate) marker: Option<Marker>,
     /// The full collections left stop-the-world before the marker
     /// thread, which couldn't be started, is tried again (#341).
@@ -316,13 +341,16 @@ pub struct Gc {
     marker_retry_every: u32,
     /// Bytes allocated between minor collections (`CLOISON_GC_NURSERY`, MiB:
     /// fixed), and whether it grows (see [`NURSERY`]).
+    // gc: none (a byte count)
     nursery: usize,
     nursery_fixed: bool,
     /// Since the last resize: minor collections, their pauses, and the time
     /// from the end of the collection before the first to the end of the
     /// last (ns).
     minors_sampled: u32,
+    // gc: none (a time)
     minor_pause_ns: u64,
+    // gc: none (a time)
     minor_span_ns: u64,
     /// When the last collection ended.
     last_end: Option<std::time::Instant>,
@@ -344,16 +372,21 @@ pub struct Gc {
     /// code running count (`CLOISON_GC_NO_NATIVE_ROOTS`, see [`NoNative`]):
     /// pins by default. They still find the VM stack's top and the codes
     /// running.
+    // gc: none (a mode)
     pub(crate) no_native_roots: NoNative,
     /// `NoNative::Report`'s native stack words that point into cells
     /// (their address, their value), this collection.
+    // gc: transient (CLOISON_GC_NO_NATIVE_ROOTS=report: read in the collection that found them)
     native_words: Vec<(usize, usize)>,
     /// What full collections move ([`Vm::evacuate`]).
+    // gc: none (a mode)
     evacuate: Evacuate,
     /// The stress mode's blocks this time: odd or even ones.
     evacuate_parity: bool,
     /// The slots into the cycle's evacuation candidates its start pause
     /// and minor collections traced (the marker's are its own).
+    // gc: cleared collect_from; transient (slots of cells marked for the cycle, updated by its
+    //     final pause)
     evac_rec: Vec<usize>,
     /// Cycles to start without candidates, and how many the next
     /// fruitless evacuation makes it (see `Vm::evacuate_from`).
@@ -4066,8 +4099,8 @@ impl Vm {
     /// is updated: the roots' slots (`each_root_slot`), the recorded ones,
     /// the candidates' cells' (`trace`), the weak collections and their
     /// entries, the collections' list, the state of a call being made,
-    /// `typeof`'s strings, a conversion's pending error. Dropped: the lookup
-    /// and megamorphic tables, the far keys' cache. The cells moved from are
+    /// `typeof`'s strings. Dropped: the lookup and megamorphic tables, the
+    /// far keys' cache. The cells moved from are
     /// freed (and, stressed or verified, filled with [`POISON`], so a
     /// reference left reads that).
     #[cold]
@@ -4400,9 +4433,6 @@ impl Vm {
                 &mut self.derived_construct,
             ] {
                 fw.value(v);
-            }
-            if let Some(crate::vm::Error(_, Some(e), _)) = &mut self.conv_error {
-                fw.value(e);
             }
             // (Copies of string constants, which the table's slots have.)
             for v in self.type_names.iter_mut().flatten() {

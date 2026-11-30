@@ -106,26 +106,38 @@ pub(crate) fn release(b: *mut Block) {
 /// tells the blocks still referred to: see [`prune`]), and its async
 /// waiters, with their promises' resolve functions.
 pub(crate) struct State {
+    // gc: realm; root roots, root_slots
     pub(crate) prototype: *mut Object,
+    // gc: realm; root roots, root_slots
     pub(crate) constructor: *mut Object,
+    // gc: root roots, root_slots; pruned prune
     live: *mut Object,
     /// The growable ones among them (a weak set too, null until there is
     /// one): what [`catch_up`] brings up to date.
+    // gc: root roots, root_slots; pruned prune
     growing: *mut Object,
+    // gc: pruned prune; rust (shared memory blocks, counted: not cells)
     blocks: Vec<*mut Block>,
+    // gc: none (a count)
     prune_at: usize,
     /// The collections there had been at the last pruning.
+    // gc: none (a count)
     pruned: usize,
     /// The bytes of `blocks`, and how many make for a full collection
     /// (see [`new_shared`]).
+    // gc: none (a byte count)
     external: usize,
+    // gc: none (a byte count)
     external_at: usize,
+    // gc: root roots, root_slots
     waits: Vec<(Arc<Waiter>, Value, Value)>,
     /// The grows in the process (`GROWS`) the buffers' lengths are up to
     /// date to (see [`catch_up`]).
+    // gc: none (a count)
     grows: usize,
     /// What wakes this VM's event loop: a notify of one of its async
     /// waiters (its `Waiter::wake`).
+    // gc: rust (a condition variable)
     signal: Arc<Condvar>,
 }
 

@@ -457,16 +457,21 @@ pub struct Code {
     /// Its inline caches, one slot per `ic_names` entry, made when first
     /// asked for (see [`Code::ics`]): most functions loaded never run. A
     /// script's are dropped once it has run (see [`Code::release`]).
+    // gc: via ics_cell, made_ics; root mark_ic_holders, each_root_slot; cleared weak_kept, release; kept
+    //     free_zombies
     ics: UnsafeCell<std::cell::OnceCell<Box<[UnsafeCell<[Ic; IC_WAYS]>]>>>,
     /// The property name of each inline-cache slot.
+    // gc: kept prune_atoms
     pub ic_names: Box<[Atom]>,
     /// The `SetNamed` slots that define their property, an object
     /// literal's: what a prototype's setter or read-only property of the
     /// name doesn't change (see `Vm::set_named_miss`).
     pub define_ics: Box<[u32]>,
     /// The nested functions, by `CreateClosure` operand.
+    // gc: pruned condemn_codes
     pub closures: Vec<*const Code>,
     /// `LdaConstant`'s values.
+    // gc: root mark_code_refs, each_root_slot
     pub constants: Box<[Value]>,
     /// Exception handlers (see `FunctionDef::handlers`). A function with
     /// any runs only in the interpreter, which unwinds into them
@@ -490,6 +495,7 @@ pub struct Code {
     /// JIT waits for its feedback to settle before compiling it again
     /// (see `jit::VmState::cool`).
     pub ic_misses: Cell<u32>,
+    // gc: rust (a Rust function)
     pub native: Option<NativeFn>,
     /// A native that `new` may call (`Array`, `Object`): it makes its own
     /// object.
@@ -518,21 +524,26 @@ pub struct Code {
     /// [`Vm::construct_done`]). The capacity grows afterwards if a
     /// constructed object outgrows it, with a new root.
     pub ctor_capacity: Cell<u32>,
+    // gc: kept free_zombies
     pub ctor_shape: Cell<*const Shape>,
     pub ctor_settled: Cell<bool>,
     /// The shape of the objects `new` has given, once constructed: null if
     /// none yet, [`MANY_SHAPES`] if not always the same. Compiled code
     /// predicts it for the result of a `new` through the runtime.
+    // gc: kept free_zombies
     pub(crate) ctor_result: Cell<*const Shape>,
     /// The prototype of the objects the first `new` made, and whether a
     /// later one made objects with another: one code for several classes
     /// (Prototype's `Class.create` constructors), whose slack tracking is
     /// then each prototype's ([`CtorProto`]): else every class's objects
     /// had room for the largest one's fields (Raytrace's `Color`, 3, for 7).
+    // gc: pinned ctor_protos_keys; compared (the first prototype `new` met: one made where a dead
+    //     one was is taken for it, which only picks the capacity tracked)
     pub(crate) ctor_proto: Cell<u64>,
     pub(crate) ctor_shared: Cell<bool>,
     /// Compiled code, once a loop or the function got hot (see
     /// `jit::vm_run`).
+    // gc: pruned condemn_codes, rehome, release
     pub(crate) jit: RefCell<Option<Box<crate::jit::JitFunction>>>,
     /// Calls left before calls enter compiled code (below zero: they do;
     /// `i32::MAX`: never).
@@ -557,6 +568,7 @@ pub struct Code {
     /// compilation, or the one in progress: a direct call to it from a
     /// function compiled meanwhile (mutual recursion) has no version of it
     /// to predict from (see `jit::JitCode::compile`).
+    // gc: kept jit_words
     pub(crate) ret_hint: Cell<crate::jit::Ty>,
     /// The collection epoch (`gc::CODE_EPOCH`) it was last found live in:
     /// a closure of it traced or made, it on a stack, loaded or the
@@ -570,6 +582,7 @@ pub struct Code {
     pub(crate) pinned: Cell<bool>,
     /// Not compiled yet: its bytecode is `CompileLazy`, which compiles
     /// it from this (see `Vm::compile_lazy`).
+    // gc: none (source text and names)
     pub(crate) lazy: Option<Box<crate::asm::LazyFn>>,
     /// The realm it was made in (see `realm`): its calls run there.
     /// `realm::NONE` for code that runs in its caller's (a proxy's).
@@ -963,35 +976,47 @@ pub(crate) const STACK_SPARE: usize = 1;
 // addresses stay put as the vectors grow.
 #[allow(clippy::vec_box)]
 pub struct Vm {
+    // gc: rust (the heap: its tables are the collector's own, see gc.rs)
     pub(crate) heap: Heap,
+    // gc: pruned sweep_shapes
     shapes: Vec<crate::object::ShapeBox>,
     /// Shapes a full marking found dead (see [`Vm::sweep_shapes`]) that a
     /// cache or the JIT may still compare with or read: kept, so that
     /// their addresses aren't reused (see [`Vm::free_zombies`]).
+    // gc: pruned free_zombies
     pub(crate) zombies: Vec<crate::object::ShapeBox>,
     /// Zombies nothing held at a full marking's end, freed once the sweep
     /// that frees their objects is done (as `condemned` codes).
+    // gc: pruned free_condemned_shapes
     pub(crate) condemned_shapes: Vec<crate::object::ShapeBox>,
     /// Shapes made since a full marking last collected them.
+    // gc: none (a count)
     shapes_made: usize,
     /// Field cells made since then.
+    // gc: none (a count)
     cells_made: usize,
     /// The field cells, each of the slot tables that have it (see
     /// `free_condemned_shapes`). (After the shapes: dropped after their
     /// tables.)
+    // gc: rust (field cells are Rust memory: freed once no slot table has them,
+    //     free_condemned_shapes)
     field_cells: crate::object::CellSlab,
     /// The field cell of every dictionary shape's slots (`Any`, mutable,
     /// held for good: see `Shape::dictionary`); null till the first.
+    // gc: rust (a field cell, held for good)
     dictionary_cell: *const FieldCell,
+    // gc: pinned address_keyed_cells; pruned sweep_shapes
     roots: HashMap<(Class, u64, u32), *const Shape>,
     /// The transitions of shapes with [`WIDE_TRANSITIONS`] or more, by
     /// shape, property and attributes, as their `transitions` lists them
     /// (see `Vm::find_transition`): an object given each of many names
     /// in turn (`o["p" + i] = 1`) made adding one search them all.
+    // gc: pruned sweep_shapes
     wide_transitions: crate::jit::HashMap<(usize, u32, u8), *const Shape>,
     /// Each atom's name, once (the map's key shares it); `None` once freed
     /// (see `Vm::prune_atoms`), its index then on `atoms_free`.
     pub(crate) atoms: Vec<Option<std::rc::Rc<str>>>,
+    // gc: pruned prune_atoms
     pub(crate) atom_ids: HashMap<std::rc::Rc<str>, Atom>,
     /// Each atom's last use (`intern_name`), by the code epoch then, or
     /// `PINNED_ATOM` once `intern` gave it: one a full
@@ -1002,6 +1027,7 @@ pub struct Vm {
     /// Each atom's name as a string value once asked for (`atom_string`),
     /// `EMPTY` till then: a string constant, forgotten with them when a
     /// full marking doesn't find it (`prune_strings`).
+    // gc: pruned prune_strings, prune_atoms; moved string_constant_slots
     pub(crate) atom_strings: Vec<Value>,
     pub(crate) atoms_free: Vec<u32>,
     /// The atoms the natives running took (`intern_name`, a key list, a
@@ -1012,74 +1038,101 @@ pub struct Vm {
     /// `defineProperty`'s key across its descriptor's getters). Taken only
     /// while a native is the innermost activation (`holding`, false in
     /// what it calls back: `run_js`), so a callback's own names aren't.
+    // gc: kept prune_atoms
     pub(crate) held_atoms: Vec<Atom>,
     pub(crate) holding: bool,
     /// The running native's activation, and each atom's last to take it
     /// (one takes it once).
+    // gc: none (a serial number)
     held_serial: u64,
+    // gc: none (a serial number)
     held_next: u64,
+    // gc: none (serial numbers, by atom)
     held_by: Vec<u64>,
     /// The strings that keep their atom (`Object::string_atom`), the young
     /// ones from `keyed_young` on: a full marking keeps the live ones'
     /// atoms (see `gc::prune_collections`).
+    // gc: pruned prune_collections; moved evacuate_from
     pub(crate) keyed_strings: Vec<*mut Object>,
+    // gc: none (an index into `keyed_strings`)
     pub(crate) keyed_young: usize,
     /// The atoms made with the VM (its builtins' names, its fields'): for
     /// good.
+    // gc: none (a count of atoms)
     pub(crate) atoms_fixed: usize,
     /// `CLOISON_GC_ATOMS_POISON`: a freed atom's index isn't used again, and
     /// its name read panics (for finding what still names one).
     pub(crate) atoms_poison: bool,
+    // gc: pruned condemn_codes
     pub(crate) codes: Vec<Box<Code>>,
     /// Fields that went from `Int` to `Num` whose int32s haven't become
     /// doubles yet (see `int_fields_to_doubles`).
+    // gc: pruned free_condemned_shapes
     int_fields: Vec<*const FieldCell>,
     /// The addresses of `codes`, to find them among a stack's words.
+    // gc: pruned condemn_codes
     pub(crate) code_set: crate::jit::HashSet<usize>,
     /// Codes found dead, freed once the sweep that frees their closures
     /// (which `heap::cell_size` reads them for) is done.
+    // gc: pruned collect_from
     pub(crate) condemned: Vec<Box<Code>>,
+    // gc: realm
     pub(crate) global: *mut Object,
     /// The global scope's block-scoped bindings (scripts' top-level
     /// `let`s, `const`s and classes: see `codegen::global_lexical`), which
     /// global names find before the global object's properties: an object
     /// no code sees, with a property of each (read-only for a `const`),
     /// `HOLE` until initialized (see [`Vm::get_global_lexical`]).
+    // gc: realm
     pub(crate) global_lexicals: *mut Object,
+    // gc: realm
     pub(crate) object_prototype: *mut Object,
+    // gc: realm
     pub(crate) function_prototype: *mut Object,
+    // gc: realm
     pub(crate) array_prototype: *mut Object,
+    // gc: realm
     pub(crate) string_prototype: *mut Object,
     /// An object whose one slot always holds `undefined`: a cached miss
     /// (a property found nowhere on the chain) is a prototype load from it.
+    // gc: root named_roots, named_root_slots
     missing_holder: *mut Object,
+    // gc: kept fixed_shapes
     pub(crate) string_shape: *const Shape,
     /// String constants by contents, so equal literals are one string,
     /// and keys' strings (`key_string`): while live (see
     /// `Vm::prune_strings`), a code's kept by its constants.
+    // gc: pruned prune_strings; moved string_constant_slots
     strings: HashMap<Vec<u16>, Value>,
     /// Bumped whenever a prototype changes shape; see [`Ic`].
     pub(crate) proto_epoch: u32,
     /// [`Vm::lookup`]'s results, by the receiver's shape and the name (see
     /// [`LookupEntry`]).
+    // gc: cleared forget_lookups; kept free_zombies
     lookups: Box<[std::cell::Cell<LookupEntry>]>,
     /// See [`MegaEntry`].
+    // gc: cleared forget_lookups; kept free_zombies
     megas: Box<[MegaEntry]>,
     /// See [`MegaStore`].
+    // gc: pruned sweep_shapes; kept free_zombies
     mega_stores: Box<[MegaStore]>,
     /// Named-access cache slots (way 0's address) that met more receiver
     /// shapes than they have ways: compiled through `megas`, not a
     /// dispatch on the shapes the ways hold at the time.
+    // gc: pruned forget_megamorphic; compared (a cache's address, asked for live code's caches: one
+    //     of freed code's left would only make a new cache at its address megamorphic)
     pub(crate) megamorphic: crate::jit::HashSet<usize>,
     /// The interpreter's megamorphic named-load cache: where receivers of
     /// a shape have an own data property, by (shape, name), for loads
     /// whose four ways are taken (`interp::poly_get_named`). Cleared when
     /// shapes are freed (their addresses then others').
+    // gc: cleared sweep_shapes
     pub(crate) interp_megas: Box<[InterpMega]>,
     /// Typed array shapes whose `length` is %TypedArray%.prototype's
     /// builtin getter's (see [`TypedLength`]). Cleared when shapes are
     /// freed, as `interp_megas`, and when cells move (`forget_lookups`):
     /// it holds its holders by address.
+    // gc: cleared forget_lookups, sweep_shapes
     typed_lengths: [TypedLength; TYPED_LENGTHS],
     /// Some typed array's shape has had an own `length` (a transition
     /// adding it), or some typed array a prototype other than its kind's
@@ -1095,32 +1148,41 @@ pub struct Vm {
     /// a store of another value to one bumps `proto_epoch`; to another
     /// prototype slot, nothing (compiled code reads those when it runs).
     /// Cleared with each bump, which drops all compiled code anyway.
+    // gc: pinned evacuate_from; compared (a slot's address, which stores compare theirs with: a
+    //     dead cell's only costs a needless epoch bump)
     pub(crate) relied_slots: crate::jit::HashSet<usize>,
     /// The functions the JIT has state for (see `bump_code_epoch`).
+    // gc: pruned condemn_codes, rehome
     pub(crate) jitted: Vec<*const Code>,
     /// Where the VM was when the JIT last made code for it: that code and
     /// the JIT's tables hold addresses of its fields. A run starting
     /// elsewhere (the VM moved between runs, as safe code may: returned,
     /// boxed, swapped) drops them first (see `Vm::rehome`, #330).
+    // gc: rust (where the VM was: compared with where it is, rehome)
     pub(crate) home: *const Vm,
     /// The runs that dropped compiled code so (see [`Vm::jit_rehomes`]).
     pub(crate) rehomes: u32,
     /// Where the VM was as the run going on entered it (`interp::Running`),
     /// null between runs: see [`Vm::entered`].
+    // gc: rust (where the VM was as the run began)
     pub(crate) entered_at: *const Vm,
     /// Which VM this is, of all those the process made: what a native's
     /// return compares, a swap moving it with the VM (see
     /// [`Vm::run_native`]). Not an address: a VM made where one was
     /// dropped has the same.
+    // gc: none (a serial number, not an address)
     pub(crate) serial: u64,
     /// By field cell (its address), the functions whose compiled code took
     /// its type (see `object::FieldCell::relied`).
+    // gc: pruned condemn_codes, free_condemned_shapes
     pub(crate) field_deps: HashMap<usize, Vec<usize>>,
     /// By function, the field cells in `field_deps` it is listed for.
+    // gc: pruned condemn_codes, free_condemned_shapes
     pub(crate) relied_cells: HashMap<usize, Vec<usize>>,
     /// By field cell, the functions whose compiled code calls straight
     /// into one listed for it in `field_deps`, with that callee (see
     /// [`Vm::rely_through`]).
+    // gc: pruned condemn_codes, free_condemned_shapes
     pub(crate) through_deps: HashMap<usize, Vec<(usize, usize)>>,
     /// Bumped whenever a field's type generalizes (see [`FieldType`]).
     pub(crate) field_epoch: u32,
@@ -1133,8 +1195,10 @@ pub struct Vm {
     /// a proxy (see `protect_indices`).
     pub(crate) indices_protected: bool,
     /// When arrays go far, and back (see `far::Density`).
+    // gc: none (shares and byte counts)
     pub(crate) density: crate::far::Density,
     /// The far keys `far::next_key` searched last.
+    // gc: cleared evacuate_from
     pub(crate) far_keys: crate::far::SortedKeys,
     /// A fixed-length buffer has been detached (see `typed::detach`): its
     /// views' lengths, which nothing brought up to date, may be stale.
@@ -1155,23 +1219,31 @@ pub struct Vm {
     pub(crate) function_prototype_loc: i32,
     /// The codes of callable proxies (a non-constructor's, a
     /// constructor's) and of a revocable proxy's `revoke`.
+    // gc: fixed (natives' codes, pinned: never freed)
     pub(crate) proxy_codes: [*const Code; 3],
     /// The `WeakMap`s and `WeakSet`s, live or not yet found dead by a
     /// collection (not roots: see `Vm::ephemerons`).
+    // gc: pruned ephemerons; moved evacuate_from
     pub(crate) weak_tables: Vec<*mut Object>,
     /// The collections whose keys are hashed by address, maybe (`Map`,
     /// `Set`, the weak ones, `FinalizationRegistry`): a collection that
     /// moves cells pins their keys (`gc::Evacuation`). Not roots: those
     /// not live go at each collection.
+    // gc: pruned prune_collections; moved evacuate_from
     pub(crate) collections: Vec<*mut Object>,
     /// Where the collections made since the last collection start in
     /// [`Vm::collections`]: a minor collection frees no other.
+    // gc: none (an index into `collections`)
     pub(crate) collections_young: usize,
     /// The targets of the `WeakRef`s made or dereferenced in the current
     /// job, kept alive until it ends (the spec's KeepDuringJob).
+    // gc: root mark_roots, each_root_slot
     pub(crate) kept_alive: Vec<Value>,
+    // gc: root named_roots, named_root_slots
     pub(crate) error: Option<Error>,
+    // gc: root mark_roots, each_root_slot
     pub(crate) stack: Box<[Value]>,
+    // gc: rust (the VM stack's end)
     pub(crate) stack_end: *mut Value,
     /// Loop back edges a new frame runs in the interpreter before tiering
     /// up into the JIT: `CLOISON_TIER` if set, `i64::MAX` (never) with
@@ -1184,9 +1256,11 @@ pub struct Vm {
     /// `Code::calls_left`); `i32::MAX` with `CLOISON_NO_JIT`.
     pub(crate) tier_calls: i32,
     /// The frame that left the interpreter to tier up.
+    // gc: rust (a frame's registers, on the VM stack)
     pub(crate) osr_regs: *mut Value,
     /// The native stack address below which compiled code makes no more
     /// calls on the native stack (see `interp::native_stack_low`).
+    // gc: rust (a native stack address)
     pub(crate) native_limit: usize,
     /// A call from compiled code found no room for another nested native
     /// call: the code leaves, and the interpreter makes the call instead
@@ -1208,6 +1282,7 @@ pub struct Vm {
     /// What a `valueOf` or `toString` a conversion called threw, for the
     /// operation converting to throw (conversions can't fail themselves);
     /// `conv_thrown` says there is one (a flag: cheaper to test).
+    // gc: root named_roots, named_root_slots
     pub(crate) conv_error: Option<Error>,
     pub(crate) conv_thrown: bool,
     /// A store just did nothing, as it can't happen (to a read-only
@@ -1217,17 +1292,21 @@ pub struct Vm {
     pub(crate) store_failed: bool,
     /// The open upvalues (see [`Upvalue`]), by the address of the register
     /// they point to, lowest first.
+    // gc: root mark_roots, each_root_slot
     pub(crate) open_upvalues: Vec<*mut Upvalue>,
     /// `typeof`'s results, once made (see [`Vm::type_of_own`]), then the
     /// strings of `true`, `false` and `null` (`undefined`'s is `typeof`'s;
     /// see [`Vm::primitive_string`]): string constants, forgotten with
     /// them (`Vm::prune_strings`).
+    // gc: pruned prune_strings; moved evacuate_from
     pub(crate) type_names: [Option<Value>; 11],
     /// Values Rust code holds in heap containers across a call into JS
     /// (see [`Vm::handle_scope`]): roots.
+    // gc: root mark_roots, each_root_slot
     pub(crate) handles: Vec<Value>,
     /// (The `gc-check` feature: how many of `handles` live Scopes rooted, for their
     /// check that nothing else was pushed above them; see `brand::Scope`.)
+    // gc: none (a count)
     #[cfg(feature = "gc-check")]
     pub(crate) scope_roots: usize,
     /// (`gc-check`: how many `Mu`s' work, where no point may collect, is
@@ -1240,12 +1319,16 @@ pub struct Vm {
     /// less than the depth they found. What scans the runtime's own
     /// handles starts after them, so that its cost doesn't depend on how
     /// many a host holds (#371: `join`'s cycle check).
+    // gc: none (a count of handles)
     pub(crate) host_slots: usize,
     /// The values the host keeps as [`Global`]s: roots.
+    // gc: root mark_roots, each_root_slot
     pub(crate) globals: std::rc::Rc<Globals>,
     /// The value thrown by the last run or operation, if a cell, for
     /// [`Vm::uncaught_message`]: the only one an [`Error`] may hold that
     /// is still what it was.
+    // gc: cleared host_enter; transient (compared with an error's value only; cleared as each run
+    //     or operation begins, before anything collects, and `message_of`'s call moves no cell)
     host_error: Option<(Value, u64)>,
     /// Scopes open in which Rust code holds values in copies of its own (a
     /// handle scope's `Vec`s), which a collection can neither find nor
@@ -1255,33 +1338,46 @@ pub struct Vm {
     /// The most values a frame spans from its registers: its own and, for
     /// compiled code, its inlined frames' (the collector scans the VM stack
     /// that far past the deepest frame's registers).
+    // gc: none (a count of values)
     pub(crate) max_frame: usize,
+    // gc: realm
     pub(crate) function_shape: *const Shape,
     /// The shape of closures that aren't constructors (arrows, methods):
     /// `function_shape` without `prototype`.
+    // gc: realm
     pub(crate) method_shape: *const Shape,
     /// Generator functions' (`function_shape` from `%GeneratorFunction.
     /// prototype%`) and async functions' (`method_shape` from
     /// `%AsyncFunction.prototype%`), once made (see `generator::install`).
+    // gc: realm
     pub(crate) generator_function_shape: *const Shape,
+    // gc: realm
     pub(crate) async_function_shape: *const Shape,
+    // gc: realm
     pub(crate) async_generator_function_shape: *const Shape,
     /// The root shape of arrays (cached: `root_shape` hashes).
+    // gc: realm
     pub(crate) array_shape: *const Shape,
+    // gc: realm
     pub(crate) proto_object_shape: *const Shape,
     /// `Function.prototype.call`'s code: a call through it is a call of its
     /// receiver (see `interp::unwrap_call`).
+    // gc: realm
     pub(crate) function_call: *const Code,
     /// `Function.prototype.call` itself.
+    // gc: realm
     pub(crate) function_call_fn: *mut Object,
     /// `Function.prototype.apply`'s code (see `interp::unwrap_apply`).
+    // gc: realm
     pub(crate) function_apply: *const Code,
     /// The arguments of a call the runtime makes from compiled code, for
     /// the callee's `CreateArguments` (its frame has no call instruction to
     /// find them by).
+    // gc: root mark_roots, each_root_slot
     pub(crate) pending_args: (*const Value, usize),
     /// The VM stack's free top while runtime code that may call a
     /// function runs (null elsewhere): see `interp::call_function`.
+    // gc: rust (the VM stack's free top)
     pub(crate) native_top: *mut Value,
     /// The native being called is called by `new` (see
     /// [`Vm::construct_other`]): a constructor takes it at entry
@@ -1290,30 +1386,42 @@ pub struct Vm {
     /// The native being called (set by every call of one): a native with
     /// hidden slots of its own reads them through it, first thing (see
     /// `promise::closure`).
+    // gc: moved evacuate_from; transient (the native being called, which its caller holds)
     pub(crate) callee: *mut Object,
     /// The `Array` constructor: compiled code makes `new Array()` itself.
+    // gc: realm
     pub(crate) array_fn: *mut Object,
+    // gc: realm
     pub(crate) date_prototype: *mut Object,
+    // gc: realm
     pub(crate) number_prototype: *mut Object,
+    // gc: realm
     pub(crate) bigint_prototype: *mut Object,
     /// Each typed array kind's prototype (`TypedKind` order), and
     /// `ArrayBuffer.prototype`.
+    // gc: realm
     pub(crate) typed_prototypes: Vec<Obj>,
     /// The typed array kinds' constructors, then `ArrayBuffer` (see `typed`).
+    // gc: realm
     pub(crate) typed_constructors: Vec<Obj>,
     /// `Map.prototype`, `Set.prototype`, `WeakMap.prototype`,
     /// `WeakSet.prototype`, `DataView.prototype`, then the map and set
     /// iterator prototypes (see `collections::Proto`).
+    // gc: realm
     pub(crate) collection_prototypes: Vec<Obj>,
     /// `Promise.prototype`, `Promise`, the job queue, … (see
     /// `promise::Root`).
+    // gc: realm
     pub(crate) promise_roots: Vec<*mut Object>,
     /// `Iterator`, `%IteratorHelperPrototype%` and
     /// `%WrapForValidIteratorPrototype%` (see `iterator`).
+    // gc: realm
     pub(crate) iterator_roots: Vec<Obj>,
     /// The builtin constructor a subclass's constructor constructs
     /// through (`new.target` another), while it runs (see
     /// `intrinsics::construct_with`); `undefined` otherwise.
+    // gc: moved evacuate_from; transient (the constructor a subclass's constructor constructs
+    //     through, which its frame holds)
     pub(crate) derived_construct: Value,
     /// Tagged templates' strings arrays, by site (see
     /// `intrinsics::template_object`), with the codes whose site it is
@@ -1322,24 +1430,37 @@ pub struct Vm {
     /// once all are freed (`gc::condemn_codes`), kept while the array is
     /// (a full marking finds it), so that the module run again gives it
     /// again, then forgotten (`Vm::prune_templates`).
+    // gc: root mark_roots, each_root_slot; pinned evacuate_from; pruned prune_templates,
+    //     condemn_codes
     pub(crate) template_cache: crate::jit::HashMap<u64, (*mut Object, Vec<*const Code>)>,
     /// The code of the frame running an intrinsic (`interp::op_intrinsic`).
+    // gc: transient (the code of the frame calling an intrinsic, set before the call)
     pub(crate) intrinsic_code: *const Code,
     /// Symbols, by their key atoms (see `symbol`).
+    // gc: root mark_roots, each_root_slot; pinned evacuate_from; pruned prune_symbols
     pub(crate) symbols: crate::jit::HashMap<Atom, *mut Object>,
     /// `Symbol.for`'s registry, the agent's (every realm's): its symbols
     /// never die (see `registered_symbols`).
+    // gc: root registered_symbols, each_root_slot
     pub(crate) symbol_registry: crate::jit::HashMap<Vec<u16>, *mut Object>,
+    // gc: none (a count)
     pub(crate) symbol_count: u64,
     /// `Symbol.prototype`, the iterator prototypes, … (see `symbol::Root`).
+    // gc: realm
     pub(crate) symbol_roots: Vec<Obj>,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_sym_iterator: Atom,
     /// The key of a dictionary shape's buried slots (`Slots::bury`): a
     /// private name's atom, of no symbol.
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_hole: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_sym_species: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_sym_spreadable: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_sym_to_string_tag: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_sym_to_primitive: Atom,
     /// Some object has had a `Symbol.toPrimitive` property, or a proxy
     /// became a prototype, which conversions then look for (see
@@ -1349,23 +1470,31 @@ pub struct Vm {
     /// property, or a proxy became a prototype, which `instance_of` then
     /// looks for.
     pub(crate) has_instance_defined: bool,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_sym_has_instance: Atom,
     /// `Function.prototype[Symbol.hasInstance]` (see `instance_of`).
+    // gc: realm
     pub(crate) has_instance_fn: *mut Object,
     /// The `new.target` of the frame about to start (set by
     /// `intrinsics::construct_with` for a function whose first instruction
     /// is `LdaNewTarget`, which takes it); `EMPTY` otherwise.
+    // gc: moved evacuate_from; transient (the `new.target` of the frame about to start, which its
+    //     caller holds)
     pub(crate) new_target: Value,
     /// A native constructor called with another `new.target` from the
     /// runtime (`Reflect.construct`, `super()`), and that target: for a
     /// constructor that reads its prototype itself, before allocating
     /// (see [`Vm::take_new_target`]).
+    // gc: moved evacuate_from; transient (a native constructor's `new.target`, which its caller
+    //     holds)
     pub(crate) native_new_target: (Value, Value),
     /// The scope objects of the direct `eval`s running (see
     /// `intrinsics::direct_eval`), innermost last: the caller's, the
     /// eval's own, then the `with` objects around it. Roots.
+    // gc: root mark_roots, each_root_slot
     pub(crate) eval_envs: Vec<Vec<Value>>,
     /// Those of `eval_envs` in use (the rest kept for their room).
+    // gc: none (a count)
     pub(crate) eval_depth: usize,
     /// `eval`s' code, by their source and where they run: what it
     /// compiles to depends on nothing else (see `Vm::cached_eval`). By
@@ -1373,38 +1502,50 @@ pub struct Vm {
     /// units, with nothing made). At most `EVAL_CACHE_MAX` (`eval_kept`),
     /// the least recently used out; those unused since the last full
     /// marking go at the next (see `Vm::age_eval_cache`).
+    // gc: kept age_eval_cache; pruned age_eval_cache
     pub(crate) eval_cache: crate::jit::HashMap<u64, Vec<EvalCode>>,
+    // gc: none (a count)
     pub(crate) eval_kept: usize,
     /// `eval`s run from the cache: its clock.
+    // gc: none (a clock)
     pub(crate) eval_uses: u64,
     /// The keys of `eval`s compiled once, hashed: code is kept for one seen
     /// again only (most texts run once; code-load's, made unique, all do).
     /// Cleared past `EVAL_SEEN_MAX`.
+    // gc: rust (hashes of sources)
     pub(crate) eval_seen: crate::jit::HashSet<u64>,
     /// `%ThrowTypeError%`.
+    // gc: realm
     pub(crate) thrower: *mut Object,
     /// The mapped `arguments` objects of the frames running, innermost
     /// last: each index mapped to its parameter's register (see
     /// `Vm::mapped_get`), until the frame ends.
+    // gc: root named_roots, named_root_slots
     pub(crate) mapped_args: Vec<MappedArgs>,
     /// The atom of `builtins::ARGUMENTS_MARK` (pinned), once a mapped
     /// `arguments` object that may outlive its frame got a mark other
     /// than `true` at its end (see `Vm::keep_mapped`): until then none
     /// has, and `Vm::mapped_get` looks no further than `mapped_args`.
+    // gc: fixed (interned with `Vm::intern`: pinned, never pruned)
     pub(crate) released_mark: Option<Atom>,
     /// Sloppy functions' `arguments` objects' shape (see
     /// `builtins::arguments_object_of`).
+    // gc: realm
     pub(crate) arguments_shape: *const Shape,
     /// The shape of this realm's `{value, done}` iterator results, once
     /// one is made (see `symbol::iter_result`).
+    // gc: realm
     pub(crate) iter_result_shape: *const Shape,
     /// The `callee` accessor pair of the first strict function's
     /// `arguments` object made: the others get it and its shape (with
     /// elements of any type, `strict_arguments_shape`) (see
     /// `builtins::arguments_object_of`).
+    // gc: realm
     pub(crate) strict_arguments_callee: Value,
+    // gc: realm
     pub(crate) strict_arguments_shape: *const Shape,
     /// Their shape when mapped (see `builtins::mapped_arguments_object`).
+    // gc: realm
     pub(crate) mapped_arguments_shape: *const Shape,
     /// The object keys read-modify-writes' `GetKeyed`s converted, what to,
     /// in which frame (its registers) and for the `SetKeyed` at which offset
@@ -1412,133 +1553,185 @@ pub struct Vm {
     /// it again (see `interp::slow_set_keyed`), no other. One per such
     /// assignment under way (nested in calls in another's value); one an
     /// exception left goes once there are `KEY_CACHE` more.
+    // gc: root named_roots, named_root_slots; pinned address_keyed_cells; cleared prune_atoms
     pub(crate) key_cache: Vec<(Value, Value, *mut Value, u32)>,
     /// The global `eval` (what a direct `eval` calls: see
     /// `intrinsics::direct_eval`).
+    // gc: realm
     pub(crate) eval_function: *mut Object,
+    // gc: realm
     pub(crate) regexp_prototype: *mut Object,
     /// `RegExp.prototype.exec` and `[Symbol.match]`, `[Symbol.matchAll]`,
     /// `[Symbol.replace]`, `[Symbol.search]`, `[Symbol.split]` as made,
     /// then the getters of `flags` and of the flags it reads (see
     /// `builtins::pristine`).
+    // gc: realm
     pub(crate) regexp_fns: [*mut Object; REGEXP_FNS],
     /// Their keys: `exec`, `Symbol.match`, … (as `regexp_fns`).
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) regexp_atoms: [Atom; REGEXP_FNS],
     /// `RegExp.prototype`'s shape when `regexp_fns` were last found its
     /// properties, and their slots' locations there (see
     /// `builtins::pristine`).
+    // gc: realm
     pub(crate) regexp_proto_shape: *const crate::object::Shape,
     pub(crate) regexp_slots: [i32; REGEXP_FNS],
     /// `RegExp.prototype`'s and `RegExp`'s shapes when the first's
     /// `constructor` and the second's `@@species` were last found the
     /// builtin ones, their slots' locations there and that getter (see
     /// `builtins::species_pristine`).
+    // gc: realm
     pub(crate) regexp_species_shapes: (*const crate::object::Shape, *const crate::object::Shape),
     pub(crate) regexp_species_slots: [i32; 2],
+    // gc: realm
     pub(crate) regexp_species_getter: Value,
+    // gc: realm
     pub(crate) boolean_prototype: *mut Object,
     /// Loaded scripts' `var` and function names (see `Module::declared`).
+    // gc: kept prune_atoms
     pub(crate) declared: crate::jit::HashSet<Atom>,
     /// Loaded scripts' block-scoped names (see `Module::lexical`).
+    // gc: kept prune_atoms
     pub(crate) lexical_declared: crate::jit::HashSet<Atom>,
     /// Scripts' (not `eval`s') `var` and function names: their globals
     /// can't be deleted.
+    // gc: kept prune_atoms
     pub(crate) script_declared: crate::jit::HashSet<Atom>,
     /// Bound functions' templates, once made: one that calls only, one
     /// that constructs too (see `builtins::function_bind`).
+    // gc: realm
     pub(crate) bound_fns: [*mut Object; 2],
     /// `Array.fromAsync`'s JS helper, once made.
+    // gc: realm
     pub(crate) from_async_helper: Value,
     /// `dispose`'s prototypes and helpers (see `dispose::Root`).
+    // gc: realm
     pub(crate) dispose_roots: Vec<Value>,
     /// The modules loaded (see `module`).
+    // gc: root named_roots, named_root_slots
     pub(crate) modules: crate::module::Modules,
     /// Compiled regular expressions, by pattern and flags (a literal makes
     /// a new object each time it runs, sharing one), while a `RegExp` uses
     /// one: a full marking drops the others (`Vm::prune_regexps`).
+    // gc: pruned prune_regexps
     pub(crate) regexps: HashMap<(Vec<u16>, String), Box<crate::regexp::Regex>>,
     /// The same, by a literal's pattern and flags constants (a `Value`'s
     /// bits each, kept by its `Code::constants`), while both are live and
     /// the pattern is in `regexps`.
+    // gc: pinned address_keyed_cells; pruned prune_regexps
     pub(crate) regexp_literals: HashMap<(u64, u64), *const crate::regexp::Regex>,
     /// Captures for `exec`, `test`, `match` and `replace` to match into
     /// (taken while in use).
+    // gc: rust (capture offsets)
     pub(crate) caps_buf: crate::regexp::Captures,
     /// `exec` arrays' shapes, by their elements' type (a few): a new
     /// array's with elements of it, then with `index` and with `input`
     /// added.
+    // gc: realm
     pub(crate) match_shapes: Vec<(FieldType, *const Shape, *const Shape, *const Shape, *const Shape)>,
     /// A `RegExp` object's shape when made, and with its two properties
     /// (see `builtins::regexp_object`).
+    // gc: realm
     pub(crate) regexp_shapes: (*const Shape, *const Shape),
     /// Names of `RegExp` objects' and `exec` results' properties.
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_last_index: Atom,
     /// A bound function's target, a hidden key (see `function_bind`).
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_source: Atom,
     /// A `RegExp`'s source, a hidden key (its `source` is the prototype's
     /// accessor).
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_regexp_source: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_index: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_input: Atom,
+    // gc: realm
     pub(crate) array_buffer_prototype: *mut Object,
     /// The legacy static properties of `RegExp` (`RegExp.$1`, …): the last
     /// match's input and groups, `input` (set apart), and whether they are
     /// valid (not after a subclass's match). See `builtins::note_legacy`.
+    // gc: realm
     pub(crate) legacy_match: (Value, crate::regexp::Captures),
+    // gc: realm
     pub(crate) legacy_input: Value,
     pub(crate) legacy_valid: bool,
     /// `%RegExp%`.
+    // gc: realm
     pub(crate) regexp_constructor: *mut Object,
     /// The shared memory's state: `SharedArrayBuffer`s' blocks, async
     /// waiters (see `shared`).
+    // gc: root named_roots, named_root_slots
     pub(crate) shared: crate::shared::State,
+    // gc: realm
     pub(crate) shared_atomics: *mut Object,
     /// Whether `Atomics.wait` may block this agent.
     pub(crate) can_block: bool,
     /// Temporal's state: its prototypes, the time zones in use.
+    // gc: root named_roots, named_root_slots
     pub(crate) temporal: crate::temporal::State,
     /// `Intl`'s prototypes and the like (empty without the `intl`
     /// feature: see `intl::Root`).
+    // gc: realm
     pub(crate) intl_roots: Vec<*mut Object>,
     /// `Intl`'s state: its collators (see `intl`).
+    // gc: rust (ICU4X's collators and segmenters: no cells)
     #[cfg(feature = "intl")]
     pub(crate) intl: crate::intl::State,
     /// The agent's part, if it is one (see `agent`).
+    // gc: root named_roots, named_root_slots
     pub(crate) agent: crate::agent::State,
     /// `Error.prototype` and its kinds' (see `builtins::ERROR_KINDS`).
+    // gc: realm
     pub(crate) error_prototypes: Vec<Obj>,
     /// Strings of one code unit below 256, made on first use.
+    // gc: root named_roots, named_root_slots
     single_chars: Vec<Value>,
     /// Short strings substrings made, by a hash of their units, to give
     /// an equal one again (see [`Vm::short_string`]). Emptied as each
     /// collection starts, so it holds no string the collector has found
     /// dead nor one a concurrent marking hasn't seen.
+    // gc: cleared collect_from
     pub(crate) short_strings: Vec<Value>,
     /// What `split` last made of a string by a separator (a string, or a
     /// regular expression's program), by a hash of the two: the subject's
     /// and the separator's bits, and an array of the pieces no code has
     /// (empty after the first split; see `builtins::split_fast`). Emptied as each collection starts, as
     /// [`Vm::short_strings`]: the keys are addresses.
+    // gc: cleared collect_from
     pub(crate) split_cache: Vec<(u64, u64, Value)>,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_to_string: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_value_of: Atom,
     /// `Array.prototype.push` and `pop`, which the JIT compiles inline.
+    // gc: realm
     pub(crate) array_push_fn: *mut Object,
     /// %TypedArray%.prototype (see `jit::typed_lengths_standard`).
+    // gc: realm
     pub(crate) typed_array_prototype: *mut Object,
+    // gc: realm
     pub(crate) array_pop_fn: *mut Object,
     /// `String.prototype.charCodeAt` and `String.fromCharCode`, which
     /// compiled code inlines (see `jit::Insn::native`).
+    // gc: realm
     pub(crate) char_code_at_fn: *mut Object,
+    // gc: realm
     pub(crate) from_char_code_fn: *mut Object,
     /// `Math.sqrt`, `Math.pow`, `Math.max` and `Math.min`, which compiled
     /// code computes itself.
+    // gc: realm
     pub(crate) math_sqrt_fn: *mut Object,
+    // gc: realm
     pub(crate) math_pow_fn: *mut Object,
+    // gc: realm
     pub(crate) math_max_fn: *mut Object,
+    // gc: realm
     pub(crate) math_min_fn: *mut Object,
     /// The slack tracking of `new` for each prototype, for constructors
     /// that have made objects with several (see `Code::ctor_shared`).
+    // gc: pinned ctor_protos_keys; pruned sweep_ctor_protos
     ctor_protos: HashMap<u64, Box<CtorProto>>,
     /// The entries of `ctor_protos` found last, by their prototype's
     /// address: each `new` of a shared constructor (Prototype's
@@ -1546,17 +1739,27 @@ pub struct Vm {
     /// instructions. Its pointers are valid while their entries are in
     /// the map: entries leave only in `sweep_ctor_protos`, which clears
     /// this first, and any other removal must too.
+    // gc: cleared sweep_ctor_protos
     ctor_cache: Box<[(u64, *const CtorProto); CTOR_CACHE]>,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_prototype: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_constructor: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_length: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_name: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_value: Atom,
     /// `done` and `then`, for iterator results and promises.
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_done: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_then: Atom,
     /// `next` and `return`, for iterators (pinned: see `Vm::intern`).
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_next: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_return: Atom,
     /// The iteration protector (see `symbol::protector`): its bits, as
     /// of prototype epoch `iter_epoch` (`None`: not computed yet). The
@@ -1564,22 +1767,31 @@ pub struct Vm {
     /// prototypes, which entering it swaps in without bumping the epoch.
     pub(crate) iter_bits: u8,
     pub(crate) iter_epoch: Option<u32>,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_writable: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_enumerable: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_configurable: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_get: Atom,
+    // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_set: Atom,
     /// What the JIT worked out about functions' bytecode, for every
     /// function's compilations.
+    // gc: pruned condemn_codes
     pub(crate) jit_caches: crate::jit::Caches,
     /// The current realm (see `realm`), and every realm's intrinsics but
     /// the current's (whose slot is blank): empty until a second realm is
     /// made.
     pub(crate) realm: u32,
+    // gc: root named_roots, named_root_slots
     pub(crate) realms: Vec<Box<crate::realm::Realm>>,
     /// The promise job queue, which the realms share.
+    // gc: root named_roots, named_root_slots
     pub(crate) job_queue: *mut Object,
     /// `ShadowRealm.prototype`, … (see `shadow::Root`).
+    // gc: realm
     pub(crate) shadow_roots: Vec<Obj>,
 }
 
@@ -8196,8 +8408,8 @@ impl Vm {
     }
 
     /// The cells the VM refers to itself: the global object, the builtins'
-    /// prototypes and functions, `single_chars`, a pending error's value,
-    /// the key cache's objects and converted keys.
+    /// prototypes and functions, `single_chars`, a pending error's value
+    /// (a conversion's too), the key cache's objects and converted keys.
     pub(crate) fn named_roots(&self) -> Vec<Value> {
         let mut v: Vec<Value> = [
             self.global,
@@ -8253,8 +8465,11 @@ impl Vm {
         if !self.job_queue.is_null() {
             v.push(object_value(self.job_queue));
         }
-        if let Some(Error(_, Some(e), _)) = &self.error {
-            v.push(*e);
+        // (A conversion's error too: what keeps it until the operation
+        // converting throws it is that conversions stop at the first that
+        // throws, which nothing checks.)
+        for Error(_, e, _) in self.error.iter().chain(&self.conv_error) {
+            v.extend(e.filter(|v| v.is_cell()));
         }
         for &(k, c, _, _) in &self.key_cache {
             v.extend([k, c].into_iter().filter(|v| v.is_cell()));
@@ -8328,8 +8543,10 @@ impl Vm {
         for r in &mut self.realms {
             r.slots(f);
         }
-        if let Some(Error(_, Some(e), _)) = &mut self.error {
-            f(Root::Value(e));
+        for Error(_, e, _) in self.error.iter_mut().chain(&mut self.conv_error) {
+            if let Some(e) = e {
+                f(Root::Value(e));
+            }
         }
         for (k, c, _, _) in &mut self.key_cache {
             f(Root::Value(k));

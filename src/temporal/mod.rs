@@ -88,11 +88,16 @@ impl Slots {
 /// the system's named zones.
 #[derive(Default)]
 pub(crate) struct State {
+    // gc: realm; root roots, root_slots
     pub(crate) protos: Vec<*mut Object>,
+    // gc: realm; root roots, root_slots
     pub(crate) ctors: Vec<*mut Object>,
+    // gc: root roots, root_slots
     no_options: Option<*mut Object>,
+    // gc: none (time zone rules)
     zones: Vec<tz::Zone>,
     zone_ids: HashMap<String, u32>,
+    // gc: none (time zone rules)
     registry: tz::Registry,
 }
 

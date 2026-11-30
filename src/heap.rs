@@ -293,23 +293,34 @@ crate::layout::same_layout!(Heap, crate::layout::HeapPtrs: ptr, end);
 pub struct Heap {
     // Read by compiled code (`Heap::bump`, `layout::HeapPtrs`): keep first,
     // in this order.
+    // gc: rust (the allocation buffer's bounds)
     ptr: *mut u8,
+    // gc: rust (the allocation buffer's bounds)
     end: *mut u8,
     /// Where the current hole started (allocations since are a region).
+    // gc: rust (the allocation buffer's bounds)
     hole: *mut u8,
     /// The slice's start, its index, and how much of it may be used.
+    // gc: rust (the slice's address: the heap's own memory)
     base: usize,
+    // gc: none (an index)
     slice: usize,
+    // gc: none (a byte count)
     limit: usize,
     /// Bytes from `base` committed so far.
+    // gc: none (a byte count)
     committed: usize,
     /// Blocks handed out of the slice so far.
+    // gc: none (a count of blocks)
     top: usize,
+    // gc: none (each block's kind)
     blocks: Vec<Block>,
     /// Blocks with free granules to allocate in, and the one being
     /// allocated in: where its next hole may start, and its end.
     recycle: Vec<u32>,
+    // gc: rust (an address in the block allocated in: the heap's own memory)
     cursor: usize,
+    // gc: rust (an address in the block allocated in: the heap's own memory)
     cursor_end: usize,
     /// Blocks that hold nothing: given back to the system (their memory
     /// zero, their metadata not), and kept (see `add_swept`).
@@ -317,17 +328,23 @@ pub struct Heap {
     empty: Vec<u32>,
     /// The ranges cells were allocated in since the last collection, in
     /// order, the current hole's not yet (its end is `ptr`).
+    // gc: rust (ranges of the heap's blocks cells were made in, cleared by each collection)
     pub(crate) regions: Vec<(usize, usize)>,
     /// The room a minor collection left in each of `regions` (see
     /// `free_young`).
+    // gc: rust (byte counts)
     pub(crate) room: Vec<usize>,
     /// Bytes handed out since the last collection, and blocks in use.
+    // gc: none (a byte count)
     since: usize,
+    // gc: none (a count of blocks)
     used: usize,
     /// Bytes cells took since the last collection (`gc::ALLOCATED`): the
     /// regions' and large cells', not the holes' room left unused.
+    // gc: none (a byte count)
     filled: usize,
     /// Bytes handed out after which the next collection is requested.
+    // gc: none (a byte count)
     pub(crate) budget: usize,
     /// A collection is due at the next safepoint (`Vm::safepoint`); the
     /// marker thread sets it too, for the final pause: it shares it, as an
@@ -337,11 +354,14 @@ pub struct Heap {
     pub(crate) color: u8,
     /// Since the last collection: holes taken, holes too small for the
     /// cell asked for, granules looked at to find them (`CLOISON_GC_STATS`).
+    // gc: none (counts)
     pub(crate) holes: [usize; 3],
     /// Since the last full collection's sweep began: blocks it left with
     /// cells, the bytes free in them, those of them allocated in again,
     /// and blocks it emptied (`CLOISON_GC_STATS`).
+    // gc: none (counts)
     pub(crate) swept: [usize; 4],
+    // gc: rust (the collector's state, checked as `gc::Gc`)
     pub(crate) gc: crate::gc::Gc,
     /// The small blocks the next full collection stopping the world, or
     /// the cycle under way, evacuates, a byte per block (see
@@ -352,6 +372,7 @@ pub struct Heap {
     /// The blocks the last full collection's sweep left in use, with their
     /// free bytes (those swept so far, if it runs), which evacuation's
     /// candidates are chosen from.
+    // gc: rust (blocks' addresses and free bytes, made anew by each sweep)
     pub(crate) swept_free: Vec<(usize, usize)>,
 }
 

@@ -95,10 +95,14 @@ type Reports = Arc<Mutex<VecDeque<String>>>;
 /// and where its reports go (its starter's).
 #[derive(Default)]
 pub(crate) struct State {
+    // gc: root roots, root_slots
     callback: Option<Value>,
     leaving: bool,
+    // gc: rust (agents' mailboxes and threads, each agent a VM of its own)
     started: Vec<Started>,
+    // gc: none (strings, as code units)
     reports: Reports,
+    // gc: none (strings, as code units)
     report_to: Option<Reports>,
 }
 

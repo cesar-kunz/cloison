@@ -11083,24 +11083,30 @@ type Decoded = Rc<(Vec<Insn>, Vec<bool>, Vec<bool>)>;
 pub(crate) struct Caches {
     /// Code call sites were bound to before, kept alive (see
     /// `CallSite::bind`).
+    // gc: kept jit_words; pruned free_retired, drop_retired_of
     retired: Vec<Rc<JitCode>>,
     /// Direct calls' exits that left one of them (for tests).
     retired_exits: std::cell::Cell<u32>,
     /// Decoded code of functions inlined, with accumulator liveness after
     /// each instruction.
+    // gc: pruned forget
     decoded: HashMap<*const crate::vm::Code, Decoded>,
     /// Those not asked for since the last full collection, which the next
     /// one drops (see [`Caches::age`]).
+    // gc: pruned forget
     decoded_old: HashMap<*const crate::vm::Code, Decoded>,
     /// Per callee of a direct call, its registers live at entry (see
     /// [`Lowering::entry_live`]).
+    // gc: pruned forget
     entry_live: HashMap<*const crate::vm::Code, Rc<Vec<bool>>>,
     /// Per function inlined, its registers live into each instruction as
     /// the interpreter runs it, by bytecode offset (see [`interp_live`]).
+    // gc: pruned forget
     pc_live: HashMap<*const crate::vm::Code, Rc<PcLive>>,
     /// Per function, the registers live into each of its instructions, in
     /// its own frame, its handlers' reads included (see
     /// [`Lowering::dead_after`]).
+    // gc: pruned forget
     reg_live: HashMap<*const crate::vm::Code, Rc<RegSets>>,
     /// Per (function, upvalue), whether code may assign the variable (see
     /// [`variable_assigned`]); per function, what that reads of its
@@ -11108,9 +11114,13 @@ pub(crate) struct Caches {
     /// ([`lazy_writes`]); per function, its registers only ever set to one
     /// int32 ([`smi_registers`]). (Here, the functions pinned: a freed
     /// one's address may be another's.)
+    // gc: pruned forget
     assigned: HashMap<(*const crate::vm::Code, usize), bool>,
+    // gc: pruned forget
     facts: HashMap<*const crate::vm::Code, Rc<(bool, Vec<usize>)>>,
+    // gc: pruned forget
     lazy_writes: HashMap<*const crate::vm::Code, Option<Rc<Vec<usize>>>>,
+    // gc: pruned forget
     smis: HashMap<*const crate::vm::Code, Rc<Vec<Option<i32>>>>,
 }
 

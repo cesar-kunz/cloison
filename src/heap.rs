@@ -5,7 +5,11 @@
 //! cell up to [`LARGE`] bytes is allocated by bumping a pointer through a
 //! *hole* (free granules) of a block, and never crosses a block's end; a
 //! larger one gets a run of blocks of its own. Cells are 16-byte aligned
-//! and sized in 16-byte granules, and never move.
+//! and sized in 16-byte granules. A cell stays where it was allocated,
+//! unless a full collection's evacuation moves it out of a fragmented
+//! block (`Vm::evacuate`), which it does only to cells nothing pins (a
+//! native stack word, compiled code, a table keyed by address): see
+//! `docs/gc.md`. Large cells never move.
 //!
 //! Beside the reservation, two side tables, shared too, so that the write
 //! barrier needs no heap at hand ([`card_mark`]):

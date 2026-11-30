@@ -241,7 +241,8 @@ const NONE: i32 = -1;
 /// A key's hash, equal for keys SameValueZero finds equal: a number's by
 /// its value (an integral double as the int32), a string's by its units,
 /// a BigInt's by its value, anything else's by its bits (a cell's
-/// address: cells never move).
+/// address: evacuation pins the cells collections hash so, see
+/// [`address_keys`], and no other collection moves a cell).
 fn hash(k: Value) -> u32 {
     let bits = if let Some(f) = k.as_number() {
         if f.is_nan() {
@@ -267,8 +268,8 @@ pub(crate) fn hashed_by_address(k: Value) -> bool {
     k.is_cell() && k.as_number().is_none() && !is_string(k) && !crate::bigint::is_bigint(k)
 }
 
-/// The keys of collection `o` that are hashed by their address (for
-/// `CLOISON_GC_FRAG`: they could not move).
+/// The keys of collection `o` that are hashed by their address: what
+/// evacuation pins (and `CLOISON_GC_FRAG` reports as unable to move).
 pub(crate) fn address_keys(o: Obj, f: &mut dyn FnMut(usize)) {
     if !matches!(o.class(), Class::Map | Class::Set | Class::WeakMap | Class::WeakSet | Class::FinalizationRegistry) {
         return;

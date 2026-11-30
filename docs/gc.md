@@ -45,9 +45,15 @@ moves cells only to empty fragmented blocks:
   Rust structure or compiled code refers to.
 
 Collections run only at safepoints: allocation never collects, so Rust
-runtime code may hold values in locals across allocations; the native
-stack scan covers them, and the few natives that keep values in Rust
-heap containers across a call into JS hold them in a handle scope.
+runtime code may hold values in locals across allocations. Across a
+call that may collect (into JS, or a safepoint), a value in a Rust local
+stays valid because the native stack scan finds the word and pins its
+cell: it is kept alive and does not move, so the copy stays its address
+(the design). A value anywhere the scan doesn't see, a Rust heap
+container (`Vec`, `HashMap`), is neither: it goes in a handle (which a
+moving collection updates: read it back through the handle after the
+call), or the holder keeps every cell still meanwhile (`Vm::unmovable`,
+`with_args_on_stack`).
 
 ## Why not a copying nursery
 
@@ -79,10 +85,20 @@ pointers and slices of string units across allocations everywhere
 (`string_units` returns a slice into the heap), and a moving collector
 needs each one in a handle.
 
-With cells that never move, compiled code keeps embedding what it likes
-(the collector keeps those cells alive), conservative roots cost a
-metadata check per word, and Rust code needs no handles except across a
-call into JS. What is given up is compaction of the nursery: survivors
+So the nursery doesn't move cells, and the old generation moves only
+those whose every reference it can update. Evacuation (above, and
+`Vm::evacuate`) copies old cells out of fragmented blocks in a cycle's
+final pause and pins the rest: what a native stack word points to, what
+compiled code embeds (`Root::Pinned`) or compares by address
+(`jit::shape_words`), what the VM's tables and the collections key by
+address (`Vm::address_keyed_cells`, `collections::address_keys`), byte
+buffers, large cells; and nothing moves while Rust code holds copies of
+values a collection can't find (`Vm::unmovable`). So compiled code keeps
+embedding what it likes (the collector keeps those cells alive and
+still), conservative roots cost a metadata check per word, and Rust code
+needs a handle, or `unmovable`, only for a value held across a call
+that may collect somewhere other than its own stack frame. What is given
+up is compaction of the nursery: survivors
 stay where they were allocated, interleaved with the holes that dead
 cells leave, and allocation bumps through holes rather than one free
 range. V8 measured its non-moving young generation as a loss against

@@ -381,23 +381,31 @@ pub(crate) fn intrinsic<T>(vm: &mut Vm, r: u32, f: impl FnOnce(&Vm) -> T) -> T {
 /// GetFunctionRealm(f): the realm of function `f` (a bound function's,
 /// a proxy's target's); the current one for anything else.
 pub(crate) fn function_realm(vm: &mut Vm, f: Value) -> Result<u32> {
-    if vm.realms.is_empty() || !f.is_cell() {
+    if vm.realms.is_empty() {
         return Ok(vm.realm);
     }
-    let o = Obj::of(f);
-    match o.class() {
-        Class::Function | Class::Native => {
-            if crate::proxy::is_proxy(vm, o) {
-                return function_realm(vm, crate::proxy::target(o)?);
-            }
-            if let Some(t) = vm.bound_target(f) {
-                return function_realm(vm, t);
-            }
-            let r = o.code().live().realm;
-            Ok(if r == NONE { vm.realm } else { r })
+    // (A loop down a chain of bound functions and proxies, as long as
+    // memory lets it be: not a call a link.)
+    let mut f = f;
+    loop {
+        if !f.is_cell() {
+            return Ok(vm.realm);
         }
-        Class::Proxy => function_realm(vm, crate::proxy::target(o)?),
-        _ => Ok(vm.realm),
+        let o = Obj::of(f);
+        match o.class() {
+            Class::Function | Class::Native => {
+                if crate::proxy::is_proxy(vm, o) {
+                    f = crate::proxy::target(o)?;
+                } else if let Some(t) = vm.bound_target(f) {
+                    f = t;
+                } else {
+                    let r = o.code().live().realm;
+                    return Ok(if r == NONE { vm.realm } else { r });
+                }
+            }
+            Class::Proxy => f = crate::proxy::target(o)?,
+            _ => return Ok(vm.realm),
+        }
     }
 }
 

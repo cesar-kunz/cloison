@@ -5185,6 +5185,10 @@ impl Vm {
             return Ok(false);
         }
         if let Some(t) = self.bound_target(f) {
+            // (InstanceofOperator of the target, its `Symbol.hasInstance`
+            // looked up again: a chain of bound functions recurses as deep
+            // as it is long.)
+            crate::interp::check_native_stack(self)?;
             return self.instance_of(v, t);
         }
         // Strings (and symbols) are primitives.

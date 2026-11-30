@@ -1708,29 +1708,40 @@ fn array_from(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let that = arg(&a, 2);
     let custom = crate::intrinsics::is_constructor(this) && !(this.is_cell() && as_object(this) == vm.array_fn);
     // An iterable: its values (into `this`'s new object, if a constructor).
+    // (Steps 4-5: `@@iterator` read once, GetMethod, and that method
+    // called, GetIteratorFromMethod.)
     if !items.is_undefined() && !items.is_null() {
-        let a_iter = vm.a_sym_iterator;
-        let m = vm.get_atom_b(items, a_iter)?;
-        if !m.peek().is_undefined() && !m.peek().is_null() && (custom || !is_string(items)) {
+        // An iterable the builtins iterate, into a new array: the read
+        // runs no code and gives the builtin, skipped; a string's code
+        // points split at once, a dense array copied at once (see
+        // `symbol::append_dense`).
+        if !custom && crate::symbol::iterates_by_builtins(vm, items) {
             let sc = Scope::new(vm);
+            let out = vm.mu().new_array().root(&sc).v();
+            if is_string(items) {
+                return array_from_string(vm, items, out, mapfn, that).map(Fresh::take);
+            }
+            if mapfn.is_undefined() && crate::symbol::append_dense(vm, out, items) {
+                return Ok(out);
+            }
+            return array_from_iterable(vm, items, None, out, mapfn, that).map(Fresh::take);
+        }
+        let a_iter = vm.a_sym_iterator;
+        // take: rooted below before anything that may collect.
+        let m = vm.get_atom_b(items, a_iter)?.take();
+        if !m.is_undefined() && !m.is_null() {
+            if !is_callable(m) {
+                return Err(Error::type_error(format!("{} is not iterable", crate::vm::shown(items))));
+            }
+            // (Held across the constructor: rooted.)
+            let sc = Scope::new(vm);
+            let m = sc.root(m).v();
             let out = if custom {
                 vm.fresh(|vm| crate::intrinsics::construct(vm, this, &[]))?.root(&sc).v()
             } else {
                 vm.mu().new_array().root(&sc).v()
             };
-            // (A dense array copied at once: see `symbol::append_dense`.)
-            if !custom && mapfn.is_undefined() && crate::symbol::append_dense(vm, out, items) {
-                return Ok(out);
-            }
-            let mut n = 0.0;
-            crate::symbol::iterate(vm, items, |vm, v| {
-                let v = if mapfn.is_undefined() { v } else { vm.call_b(mapfn, that, &[v, Value::number(n)])?.take() };
-                create(vm, out, n, v)?;
-                n += 1.0;
-                Ok(())
-            })?;
-            set_length_or_throw(vm, out, n)?;
-            return Ok(out);
+            return array_from_iterable(vm, items, Some(m), out, mapfn, that).map(Fresh::take);
         }
     }
     if custom {
@@ -1753,29 +1764,72 @@ fn array_from(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     array_from_list(vm, items, out.v(), mapfn, that).map(Fresh::take)
 }
 
-/// [`array_from`] of an array-like or string `items`, into `out`.
+/// [`array_from`] of an iterable `items`, into `out`: iterated with its
+/// `@@iterator` method `m` read before, or read now if none (where that
+/// read is the builtins' and unobservable).
+#[inline(always)]
+fn array_from_iterable(
+    vm: &mut Vm,
+    items: Value,
+    m: Option<Value>,
+    out: Value,
+    mapfn: Value,
+    that: Value,
+) -> Result<Fresh<'_>> {
+    array_from_iterable_raw(vm, items, m, out, mapfn, that).map(Fresh::new)
+}
+
+fn array_from_iterable_raw(
+    vm: &mut Vm,
+    items: Value,
+    m: Option<Value>,
+    out: Value,
+    mapfn: Value,
+    that: Value,
+) -> Result<Value> {
+    let mut n = 0.0;
+    crate::symbol::iterate_with(vm, items, m, |vm, v| {
+        let v = if mapfn.is_undefined() { v } else { vm.call_b(mapfn, that, &[v, Value::number(n)])?.take() };
+        create(vm, out, n, v)?;
+        n += 1.0;
+        Ok(())
+    })?;
+    set_length_or_throw(vm, out, n)?;
+    Ok(out)
+}
+
+/// [`array_from`] of an array-like `items`, into `out`.
 #[inline(always)]
 fn array_from_list(vm: &mut Vm, items: Value, out: Value, mapfn: Value, that: Value) -> Result<Fresh<'_>> {
     array_from_list_raw(vm, items, out, mapfn, that).map(Fresh::new)
 }
 
-fn array_from_list_raw(vm: &mut Vm, items: Value, out: Value, mapfn: Value, that: Value) -> Result<Value> {
-    if let Some(u) = string_units(items) {
-        let mut n = 0.0;
-        let mut i = 0;
-        while i < u.len() {
-            let c = u[i];
-            let pair = (0xD800..0xDC00).contains(&c) && i + 1 < u.len() && (0xDC00..0xE000).contains(&u[i + 1]);
-            // take: given at once to the map function, or to create.
-            let s = if pair { vm.mu().new_string(&u[i..i + 2]).v() } else { vm.single_char(c) };
-            i += if pair { 2 } else { 1 };
-            let v = if mapfn.is_undefined() { s } else { vm.call_b(mapfn, that, &[s, Value::number(n)])?.take() };
-            create(vm, out, n, v)?;
-            n += 1.0;
-        }
-        set_length(vm, out, n)?;
-        return Ok(out);
+/// [`array_from`] of a string `items` iterated by the builtins, into
+/// `out`: its code points.
+#[inline(always)]
+fn array_from_string(vm: &mut Vm, items: Value, out: Value, mapfn: Value, that: Value) -> Result<Fresh<'_>> {
+    array_from_string_raw(vm, items, out, mapfn, that).map(Fresh::new)
+}
+
+fn array_from_string_raw(vm: &mut Vm, items: Value, out: Value, mapfn: Value, that: Value) -> Result<Value> {
+    let u = string_units(items).unwrap_or_default();
+    let mut n = 0.0;
+    let mut i = 0;
+    while i < u.len() {
+        let c = u[i];
+        let pair = (0xD800..0xDC00).contains(&c) && i + 1 < u.len() && (0xDC00..0xE000).contains(&u[i + 1]);
+        // take: given at once to the map function, or to create.
+        let s = if pair { vm.mu().new_string(&u[i..i + 2]).v() } else { vm.single_char(c) };
+        i += if pair { 2 } else { 1 };
+        let v = if mapfn.is_undefined() { s } else { vm.call_b(mapfn, that, &[s, Value::number(n)])?.take() };
+        create(vm, out, n, v)?;
+        n += 1.0;
     }
+    set_length(vm, out, n)?;
+    Ok(out)
+}
+
+fn array_from_list_raw(vm: &mut Vm, items: Value, out: Value, mapfn: Value, that: Value) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, items)?;
     let mut i = 0.0;

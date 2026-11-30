@@ -3,6 +3,7 @@
 array::array_copy_within	passed to `_: value::Value` → `array::put`	# put stores at an index key: vm.set/set_keyed hold the value across a conversion only for `length` (set_array_length) or an object key; a setter or trap gets it as an argument, rooted, and generic_set roots it
 array::array_from	passed to `v: value::Value` → `array::create`	# create defines an index key on what the constructor made: define_own_property holds the value only on define_array_length's path (key `length`); the proxy path roots it, a typed array's converts it in to_primitive, which roots it
 array::array_from_list_raw	passed to `v: value::Value` → `array::create`	# as array_from: create defines an index, never `length`
+array::array_from_string_raw	passed to `v: value::Value` → `array::create`	# as array_from: create defines an index, never `length`
 array::array_shift	passed to `_: value::Value` → `array::put`	# as array_copy_within: put at an index key
 array::array_slice	passed to `_: value::Value` → `array::create`	# as array_from: create defines an index, never `length`
 array::array_splice	passed to `_: value::Value` → `array::create`	# as array_from: create defines an index, never `length`

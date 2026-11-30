@@ -880,7 +880,65 @@ pub(crate) fn close(vm: &mut Vm, it: Value) -> Result<()> {
 
 /// Each value `v` iterates over, to `f` (the iterator closed if `f`
 /// fails).
-pub(crate) fn iterate(vm: &mut Vm, v: Value, mut f: impl FnMut(&mut Vm, Value) -> Result<()>) -> Result<()> {
+pub(crate) fn iterate(vm: &mut Vm, v: Value, f: impl FnMut(&mut Vm, Value) -> Result<()>) -> Result<()> {
+    iterate_with(vm, v, None, f)
+}
+
+/// Whether `m` is the `@@iterator` builtin [`fast_open`] stands for with
+/// iterable `v` (what it checks of `v` then says it is `v`'s own). (The
+/// method read before, by code that may have run since, or a getter
+/// which put the builtin back.)
+fn fast_method(vm: &Vm, v: Value, m: Value) -> bool {
+    if !v.is_cell() {
+        return false;
+    }
+    let n: NativeFn = match Obj::of(v).class() {
+        Class::Array => array_values,
+        Class::String => string_iterator,
+        Class::Map => crate::collections::map_entries,
+        Class::Set => crate::collections::set_values,
+        _ => return false,
+    };
+    is_native(vm, m, n)
+}
+
+/// Whether iterating `v` is by the builtins: reading its `@@iterator`
+/// would run no code and give the builtin, whose iterator's steps are
+/// the builtins' too, as [`fast_open`] or [`append_dense`] find (a typed
+/// array included). Nothing of GetIterator(v) is observable then, nor
+/// of its steps, until code runs.
+pub(crate) fn iterates_by_builtins(vm: &mut Vm, v: Value) -> bool {
+    if iterates_as_array(vm, v) {
+        return true;
+    }
+    if !v.is_cell() {
+        return false;
+    }
+    match Obj::of(v).class() {
+        Class::String => protector(vm) & ITER_STRING != 0,
+        Class::Map => collection_iterates_by_builtins(vm, Obj::of(v), ITER_MAP, crate::collections::Proto::Map),
+        Class::Set => collection_iterates_by_builtins(vm, Obj::of(v), ITER_SET, crate::collections::Proto::Set),
+        Class::TypedArray => iterates_as_typed(vm, v),
+        _ => false,
+    }
+}
+
+/// Whether map or set `o` iterates by the builtins: of its kind's
+/// prototype, no own `@@iterator`, while the [`protector`] has `bit`.
+fn collection_iterates_by_builtins(vm: &mut Vm, o: Obj, bit: u8, proto: crate::collections::Proto) -> bool {
+    o.shape().live().proto == object_value((vm.collection_prototypes[proto as usize]).ptr())
+        && o.shape().live().lookup(vm.a_sym_iterator).is_none()
+        && protector(vm) & bit != 0
+}
+
+/// [`iterate`], with `v`'s `@@iterator` method `m` if already read
+/// (GetIteratorFromMethod(v, m), which doesn't read it again).
+pub(crate) fn iterate_with(
+    vm: &mut Vm,
+    v: Value,
+    m: Option<Value>,
+    mut f: impl FnMut(&mut Vm, Value) -> Result<()>,
+) -> Result<()> {
     // An iteration by the builtins: its values as `next()` gives them,
     // with no result objects (see `IteratorOpen`). (The state on the
     // native stack, which pins what it holds; rooted, with each value
@@ -889,7 +947,9 @@ pub(crate) fn iterate(vm: &mut Vm, v: Value, mut f: impl FnMut(&mut Vm, Value) -
     let s = Scope::new(vm);
     // (The current value, rooted while `f` runs.)
     let x_root = s.root(Value::UNDEFINED);
-    if unsafe { fast_open(vm, st.as_mut_ptr()) } {
+    // (A method read before: the fast state only if it is the builtin
+    // the iterable's checks find.)
+    if m.is_none_or(|m| fast_method(vm, v, m)) && unsafe { fast_open(vm, st.as_mut_ptr()) } {
         let _iterable = s.root(st[0]);
         loop {
             let x = unsafe { iterator_next(vm, st.as_mut_ptr())? };
@@ -905,7 +965,16 @@ pub(crate) fn iterate(vm: &mut Vm, v: Value, mut f: impl FnMut(&mut Vm, Value) -
             }
         }
     }
-    let it = vm.get_iterator_b(v)?.root(&s);
+    let it = match m {
+        None => vm.get_iterator_b(v)?.root(&s),
+        Some(m) => {
+            let it = vm.call_b(m, v, &[])?.root(&s);
+            if !is_object(it.v()) {
+                return Err(Error::type_error("Result of the Symbol.iterator method is not an object"));
+            }
+            it
+        }
+    };
     let a_next = vm.a_next;
     let next = vm.get_atom_b(it.v(), a_next)?.root(&s);
     while let Some(x) = vm.step_b(it.v(), next.v())?.take() {
@@ -1153,10 +1222,7 @@ unsafe fn fast_open_other(vm: &mut Vm, slots: *mut Value) -> bool {
             Class::Set => (ITER_SET, crate::collections::Proto::Set),
             _ => return false,
         };
-        if o.shape().live().proto != object_value((vm.collection_prototypes[proto as usize]).ptr())
-            || o.shape().live().lookup(vm.a_sym_iterator).is_some()
-            || protector(vm) & bit == 0
-        {
+        if !collection_iterates_by_builtins(vm, o, bit, proto) {
             return false;
         }
         *slots = crate::collections::default_iterator(vm, o);

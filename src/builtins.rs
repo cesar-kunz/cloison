@@ -651,8 +651,29 @@ fn string_locale_compare(_vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value
         crate::intl::locale_compare(_vm, &u, &v, arg(&a, 1), arg(&a, 2))?
     };
     #[cfg(not(feature = "intl"))]
-    let ord = u.cmp(&v);
+    let ord = nfd_order(&u, &v);
     Ok(Value::from_i32(ord as i32))
+}
+
+/// `localeCompare`'s order without ECMA-402: the code units' of the two
+/// strings in NFD, so that canonically equivalent ones compare equal
+/// (ES2025 22.1.3.12). Where they first differ, an ASCII character on
+/// each side (or the end) decides as their units do: a starter with no
+/// decomposition, it ends the run of marks reordering can reach, and
+/// what comes before is the same in both. Only otherwise are they
+/// normalized.
+#[cfg(not(feature = "intl"))]
+fn nfd_order(u: &[u16], v: &[u16]) -> std::cmp::Ordering {
+    use crate::normalize::{Form, normalize};
+    let i = u.iter().zip(v).position(|(a, b)| a != b).unwrap_or(u.len().min(v.len()));
+    match (u.get(i), v.get(i)) {
+        (Some(&a), Some(&b)) if a < 0x80 && b < 0x80 => return a.cmp(&b),
+        (None, None) => return std::cmp::Ordering::Equal,
+        (None, Some(&c)) | (Some(&c), None) if c < 0x80 => return u.len().cmp(&v.len()),
+        _ => {}
+    }
+    let (nu, nv) = (normalize(u, Form::Nfd), normalize(v, Form::Nfd));
+    nu.as_deref().unwrap_or(u).cmp(nv.as_deref().unwrap_or(v))
 }
 
 /// The search string of `startsWith` and the like: a `TypeError` for a

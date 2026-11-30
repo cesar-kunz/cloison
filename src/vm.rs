@@ -3353,6 +3353,22 @@ impl Vm {
         for &c in &cells {
             unsafe { (*c).set_ints(false) };
         }
+        // Whether the slot at `loc` of shape `s` is of `cells`. (The slot,
+        // inverting `Shape::location`: not a search of every field, which
+        // shapes of objects with hundreds of properties out of line made
+        // slow.)
+        let of_cells = |s: *const Shape, loc: i32| {
+            let s = unsafe { &*s };
+            let cap = s.capacity.get() as i64;
+            let slot = if loc >= 0 {
+                (loc as i64 - crate::layout::slots_offset(s.class) as i64) / 8
+            } else {
+                cap + !loc as i64
+            };
+            (0..s.fields().len() as i64).contains(&slot)
+                && s.location(slot as u32) == loc
+                && cells.contains(&s.fields()[slot as usize])
+        };
         // Stores the interpreter's caches took for the int32s the field
         // held check for a number now (see `FieldType::encode`).
         let int = FieldType::Int.encode() as *mut Object;
@@ -3362,23 +3378,20 @@ impl Vm {
                     if w.holder != int || w.shape.is_null() {
                         continue;
                     }
-                    let s = unsafe { &*if w.new_shape.is_null() { w.shape } else { w.new_shape } };
-                    // (The slot at `w.loc`, inverting `Shape::location`: not a
-                    // search of every field, which shapes of objects with
-                    // hundreds of properties out of line made slow.)
-                    let cap = s.capacity.get() as i64;
-                    let slot = if w.loc >= 0 {
-                        (w.loc as i64 - crate::layout::slots_offset(s.class) as i64) / 8
-                    } else {
-                        cap + !w.loc as i64
-                    };
-                    if (0..s.fields().len() as i64).contains(&slot)
-                        && s.location(slot as u32) == w.loc
-                        && cells.contains(&s.fields()[slot as usize])
-                    {
+                    if of_cells(if w.new_shape.is_null() { w.shape } else { w.new_shape }, w.loc) {
                         w.holder = FieldType::Num.encode() as *mut Object;
                     }
                 }
+            }
+        }
+        // And compiled code's megamorphic stores (`MegaStore`), which would
+        // store int32s there as they are, read as doubles.
+        for e in self.mega_stores[1..].iter_mut() {
+            if e.ft == crate::layout::FIELD_INT
+                && e.shape != 0
+                && of_cells((if e.new_shape == 0 { e.shape } else { e.new_shape }) as *const Shape, e.loc)
+            {
+                e.ft = crate::layout::FIELD_NUM;
             }
         }
         // Per shape, its slots of `cells` in objects' own memory, as offsets.

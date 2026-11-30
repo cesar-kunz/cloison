@@ -1111,6 +1111,15 @@ handlers! {
         next_or_throw!(Op::TestIn.size(), r.map(Value::from_bool))
     }
 
+    fn op_for_in_has(pc, acc, regs, tag) {
+        let k = *reg(pc, 1, regs);
+        if let Some(r) = crate::intrinsics::for_in_has_fast(&*frame_vm(regs), acc, k) {
+            next!(any, Op::ForInHas.size(), Value::from_bool(r))
+        }
+        let r = with_top_acc(regs, acc, |vm, a| crate::intrinsics::for_in_has(vm, a.get(), *reg(pc, 1, regs)));
+        next_or_throw!(Op::ForInHas.size(), r.map(Value::from_bool))
+    }
+
     fn op_delete_property(pc, acc, regs, tag) {
         let r = with_top_acc(regs, acc, |vm, a| {
             let r = vm.delete_property(*reg(pc, 1, regs), a.get());
@@ -4533,6 +4542,7 @@ static TABLE: Table = {
     t[Op::CompileLazy as usize] = op_compile_lazy;
     t[Op::TestInstanceOf as usize] = op_test_instance_of;
     t[Op::TestIn as usize] = op_test_in;
+    t[Op::ForInHas as usize] = op_for_in_has;
     t[Op::DeleteProperty as usize] = op_delete_property;
     t[Op::DeleteGlobal as usize] = op_delete_global;
     t[Op::InitGlobal as usize] = op_init_global;

@@ -414,6 +414,12 @@ define_ops! {
     /// `acc = ToNumeric(acc)`: a postfix `++`'s or `--`'s old value (a
     /// number, or a BigInt).
     ToNumeric(),
+    /// `acc` = whether `for … in`'s key `r[a]` is still to visit in object
+    /// `acc`: it still has the property, not deleted since the keys were
+    /// listed (always true of a primitive, and of a proxy or an object
+    /// with one on its prototype chain, whose traps aren't run). Laid out
+    /// as `TestIn`, as which the JIT reads it.
+    ForInHas(Reg),
 
     // ---- Superinstructions of the interpreter alone (see `quicken`) ----
     // Laid out as their first instruction, the rest kept after them: the

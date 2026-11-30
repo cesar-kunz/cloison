@@ -5659,6 +5659,17 @@ impl Vm {
 
     // ---- Elements ----
 
+    /// The atom string `key` keeps (see [`Vm::property_key`]), if it is a
+    /// flat string that has one.
+    #[inline]
+    pub(crate) fn cached_atom(key: Value) -> Option<Atom> {
+        if string_len(key).is_none() || Obj::of(key).elems().is_null() {
+            return None;
+        }
+        let cached = unsafe { Object::string_atom(as_object(key)) };
+        (cached != 0).then(|| Atom(cached - 1))
+    }
+
     /// What `o[key]` accesses: an element, for an array index (a number,
     /// or its canonical string, below 2^32 - 1), else the property named
     /// by the key's string.
@@ -5683,12 +5694,9 @@ impl Vm {
         // a flat string's): a key looked up again isn't converted and hashed
         // again (PdfJS's `map[command]`).
         let flat = |key: Value| string_len(key).is_some() && (!Obj::of(key).elems().is_null());
-        if flat(key) {
-            let cached = unsafe { Object::string_atom(as_object(key)) };
-            if cached != 0 {
-                self.hold_atom(Atom(cached - 1));
-                return Key::Name(Atom(cached - 1));
-            }
+        if let Some(a) = Self::cached_atom(key) {
+            self.hold_atom(a);
+            return Key::Name(a);
         }
         let units = crate::interp::to_string_units(key);
         if let Some(i) = canonical_index(&units) {

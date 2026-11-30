@@ -67,7 +67,6 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("delegate_done", delegate_done),
     ("throw_delete", throw_delete),
     ("throw_super_delete", throw_super_delete),
-    ("for_in_has", for_in_has),
     ("exp", exp),
     ("copy_data_properties", copy_data_properties),
     ("private_name", private_name),
@@ -819,14 +818,35 @@ fn iterator_close(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     crate::symbol::close(vm, iterator_of(a[0])).map(|()| Value::UNDEFINED)
 }
 
-/// A `for … in`'s key `[object, key]` still to visit: the object (if not
-/// a primitive, whose keys stay) still has it, not deleted in the loop.
-fn for_in_has(vm: &mut Vm, a: &[Value]) -> Result<Value> {
-    // (Nor through a proxy's traps.)
-    if !crate::props::is_object(a[0]) || crate::proxy::chain_has_proxy(vm, Obj::of(a[0])) {
-        return Ok(Value::TRUE);
+/// Whether `for … in`'s key `k` is still to visit in `o` (`ForInHas`):
+/// the object (if not a primitive, whose keys stay) still has it, not
+/// deleted in the loop.
+pub(crate) fn for_in_has(vm: &mut Vm, o: Value, k: Value) -> Result<bool> {
+    if let Some(r) = for_in_has_fast(vm, o, k) {
+        return Ok(r);
     }
-    vm.has_property(a[0], a[1]).map(Value::from_bool)
+    // (Nor through a proxy's traps.)
+    if !crate::props::is_object(o) || crate::proxy::chain_has_proxy(vm, Obj::of(o)) {
+        return Ok(true);
+    }
+    vm.has_property(o, k)
+}
+
+/// [`for_in_has`] where it is quick to tell, as `has_property` would
+/// (no proxy, a named key whose atom its string keeps, found): what
+/// compiled code and the interpreter ask first, before each key. Calls
+/// nothing, allocates nothing.
+#[inline]
+pub(crate) fn for_in_has_fast(vm: &Vm, o: Value, k: Value) -> Option<bool> {
+    if !crate::props::is_object(o) {
+        return Some(true);
+    }
+    let obj = Obj::of(o);
+    if vm.proxies_exist || obj.class() == Class::TypedArray {
+        return None;
+    }
+    let a = Vm::cached_atom(k)?;
+    vm.lookup(obj, a).map(|_| true)
 }
 
 /// A `for … of` left by an exception: `[iterator]` closed, its own errors

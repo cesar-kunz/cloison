@@ -171,6 +171,7 @@ unsafe extern "C" {
     fn cloison_rt_materialize();
     fn cloison_rt_instance_of();
     fn cloison_rt_in();
+    fn cloison_rt_for_in_has();
     fn cloison_rt_get_keyed();
     fn cloison_rt_get_named();
     fn cloison_rt_set_named();
@@ -2541,6 +2542,17 @@ stencil!("delete_m"; |s| {
 stencil!("delete_global_m"; |s| {
     let r = rt_call!(s, cloison_rt_delete_global, Value::UNDEFINED, s.acc);
     if r == 0 || *(imm64b() as *const u32) != imm64() as u32 {
+        exit!(s)
+    }
+    s.acc = Value::from_bits(r);
+    next!(s)
+});
+
+// `ForInHas`: whether `for … in` still visits key `r` of object `acc`,
+// from the runtime; 0: the interpreter's to tell.
+stencil!("for_in_has_m"; |s| {
+    let r = rt_call!(s, cloison_rt_for_in_has, load_m(s.regs), s.acc);
+    if r == 0 {
         exit!(s)
     }
     s.acc = Value::from_bits(r);

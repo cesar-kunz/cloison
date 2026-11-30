@@ -1994,33 +1994,6 @@ fn arguments_escape(p: &Program, f: &Function) -> bool {
     found
 }
 
-/// Whether running `body` may delete a property: a `delete` in it, or code
-/// it calls (a getter's or a setter's aside).
-fn may_delete(body: &Stmt) -> bool {
-    fn expr(e: &Expr) -> bool {
-        use ExprKind::*;
-        match &e.kind {
-            Unary(UnOp::Delete, _)
-            | Call(..)
-            | New(..)
-            | SuperCall(..)
-            | Yield(..)
-            | Await(..)
-            | Spread(_)
-            | Destructure(..)
-            | Intrinsic(..) => true,
-            _ => {
-                let mut sub = Vec::new();
-                children(e, &mut sub);
-                sub.into_iter().any(expr)
-            }
-        }
-    }
-    let mut found = false;
-    for_each_expr(std::slice::from_ref(body), &mut |e| found |= expr(e));
-    found
-}
-
 /// The expressions directly in `e`.
 fn children<'a>(e: &'a Expr<'a>, out: &mut Vec<&'a Expr<'a>>) {
     use ExprKind::*;
@@ -7876,14 +7849,13 @@ impl<'a> Gen<'a> {
         if fresh {
             self.fresh_binding(name, true, pos)?;
         }
-        // A key deleted before its turn isn't visited: checked where the
-        // body may delete (see `may_delete`), with the object and the key.
-        let check = may_delete(body);
-        let pair = if check { Some((self.alloc(pos)?, self.alloc(pos)?)) } else { None };
+        // A key deleted before its turn isn't visited (§14.7.5.9): checked
+        // before each, with the object and the key (`ForInHas`). Whatever
+        // the body, as a getter, a setter, a conversion or a proxy's trap
+        // it runs may delete one, and so may the target's store.
+        let (o, k) = (self.alloc(pos)?, self.alloc(pos)?);
         self.value(object)?;
-        if let Some((o, _)) = pair {
-            self.star(o);
-        }
+        self.star(o);
         self.emit(Op::ForInKeys, &[]);
         let keys = self.alloc(pos)?;
         self.star(keys);
@@ -7900,12 +7872,11 @@ impl<'a> Gen<'a> {
         self.ldar(i);
         let ic = self.auto_ic("[]keyed");
         self.emit(Op::GetKeyed, &[Arg::Reg(keys), ic]);
-        if let Some((o, k)) = pair {
-            self.star(k);
-            self.intrinsic("for_in_has", o, 2);
-            self.jump_if(Jmp::False, cont);
-            self.ldar(k);
-        }
+        self.star(k);
+        self.ldar(o);
+        self.emit(Op::ForInHas, &[Arg::Reg(k)]);
+        self.jump_if(Jmp::False, cont);
+        self.ldar(k);
         if fresh {
             let t = self.alloc(pos)?;
             self.star(t);

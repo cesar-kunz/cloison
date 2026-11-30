@@ -1537,12 +1537,34 @@ extern "C" fn cloison_rt_in(a: Value, b: Value) -> u64 {
     unwinding(0, || rt_in(a, b))
 }
 
+/// Whether `for … in` still visits key `a` of `b` (`for_in_has_m`
+/// stencils): a boolean, 0 where the interpreter is to tell.
+extern "C" fn cloison_rt_for_in_has(a: Value, b: Value) -> u64 {
+    unwinding(0, || rt_for_in_has(a, b))
+}
+
+fn rt_for_in_has(a: Value, b: Value) -> u64 {
+    rt_has(a, b, true)
+}
+
 fn rt_in(a: Value, b: Value) -> u64 {
     if crate::props::is_object(a) {
         return 0;
     }
+    rt_has(a, b, false)
+}
+
+/// Whether `b` has key `a` (`for_in`: as `for … in` checks it, see
+/// `intrinsics::for_in_has`), through no user code.
+fn rt_has(a: Value, b: Value, for_in: bool) -> u64 {
     let vm = unsafe { &mut *crate::interp::current_vm() };
-    reading(vm, |vm| vm.has_property(b, a).map_or(0, |r| Value::from_bool(r).to_bits()))
+    if !for_in {
+        return reading(vm, |vm| vm.has_property(b, a).map_or(0, |r| Value::from_bool(r).to_bits()));
+    }
+    if let Some(r) = crate::intrinsics::for_in_has_fast(vm, b, a) {
+        return Value::from_bool(r).to_bits();
+    }
+    reading(vm, |vm| crate::intrinsics::for_in_has(vm, b, a).map_or(0, |r| Value::from_bool(r).to_bits()))
 }
 
 /// ToBoolean of a string or a BigInt (`jtotrue` and `jtofalse`'s helpers
@@ -1581,6 +1603,7 @@ fn runtime_function(name: &str) -> usize {
         "cloison_rt_delete_global" => cloison_rt_delete_global as *const () as usize,
         "cloison_rt_set_keyed" => cloison_rt_set_keyed as *const () as usize,
         "cloison_rt_in" => cloison_rt_in as *const () as usize,
+        "cloison_rt_for_in_has" => cloison_rt_for_in_has as *const () as usize,
         "cloison_rt_call" => cloison_rt_call as *const () as usize,
         "cloison_rt_enter" => cloison_rt_enter as *const () as usize,
         "cloison_rt_construct" => cloison_rt_construct as *const () as usize,
@@ -2743,6 +2766,10 @@ struct Insn {
     /// known, and which code moved or reused across it must not cross, as
     /// a call (see `delete_m` in the stencils).
     delete: u8,
+    /// A `TestIn` decoded from `ForInHas` (`reg` the key, the object in
+    /// `acc`): whether `for … in` still visits the key, through the
+    /// runtime (`for_in_has_m`), which runs no user code.
+    for_in: bool,
     /// A `Nop` [`lower`] adds before the `Return` of a function whose
     /// registers closures capture: its open upvalues closed.
     close: bool,
@@ -2904,6 +2931,7 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
             let mut sub = false;
             let mut forward = false;
             let mut delete = 0;
+            let mut for_in = false;
             // `PushLiteral`: a `push` onto the literal's array (see
             // `Insn::native`, `Insn::own_push`).
             let mut native = 0;
@@ -2918,6 +2946,10 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 }
                 Op::DeleteGlobal if vm => {
                     delete = 2;
+                    Op::TestIn
+                }
+                Op::ForInHas if vm => {
+                    for_in = true;
                     Op::TestIn
                 }
                 Op::SubSmi if imm_at(pc + 1) != i32::MIN => {
@@ -3070,6 +3102,7 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 this_object: false,
                 forward,
                 delete,
+                for_in,
                 close: false,
                 soft: false,
             }
@@ -5496,6 +5529,10 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             out.acc = Any;
             let base = if insn.delete == 2 { "delete_global" } else { "delete" };
             return Sel { ops: Some((0, epoch as u64, addr)), ..Sel::new(base, "", out) };
+        }
+        Op::TestIn if insn.for_in => {
+            out.acc = Any;
+            ("for_in_has", "")
         }
         Op::TestIn => {
             out.acc = Any;
@@ -8012,8 +8049,8 @@ fn stencil_for(
         // Group 2's generic stencils only exist on memory: a slot is
         // written back first (they are the slow, untyped paths).
         (
-            "sub" | "mul" | "div" | "jrel" | "test_rel" | "test_seq" | "test_instanceof" | "test_in" | "delete"
-            | "delete_global" | "bit_and" | "bit_or" | "bit_xor" | "shl" | "sar" | "shr",
+            "sub" | "mul" | "div" | "jrel" | "test_rel" | "test_seq" | "test_instanceof" | "test_in" | "for_in_has"
+            | "delete" | "delete_global" | "bit_and" | "bit_or" | "bit_xor" | "shl" | "sar" | "shr",
             _,
         ) if sel.case.is_empty() => {
             box_acc(&mut pre);
@@ -12167,6 +12204,7 @@ fn synth(op: Op, reg: u8, frame: usize, pc: usize) -> Insn {
         this_object: false,
         forward: false,
         delete: 0,
+        for_in: false,
         close: false,
         soft: false,
     }

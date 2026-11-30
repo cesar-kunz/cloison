@@ -13655,14 +13655,27 @@ fn fold_constant_loads(out: &mut Lowered, exits: &HashMap<(usize, usize), u32>) 
                 (!(oop && check != 0) && !stored.contains(&name)).then(|| (word(at), check, word(at), ft, global))
             }
             (Op::GetNamed, Prop::Own { shape, off, ft }) => {
-                of(i.reg).and_then(object).filter(|&o| word(o as u64) == shape).map(|o| {
+                of(i.reg).and_then(object).filter(|&o| word(o as u64) == shape).and_then(|o| {
                     let at = o as u64 + off as u64;
                     let name = out.fbs[i.ic_frame()].name(&i);
                     let fixed = proto(o) || constant(o, name).is_some();
                     if proto(o) {
                         rely_on_slot(at);
                     }
-                    (word(at), if fixed { 0 } else { at }, word(at), ft, o as u64)
+                    // Checked by the slot's word only, which holds the
+                    // field while the object keeps its shape's slots: a
+                    // delete of another property moves the next one's
+                    // value into it (`Vm::delete_named`), which may be the
+                    // same. The object leaving its shape drops the code
+                    // (`Shape::lineage_relied`, as for an `Ext` type).
+                    if !fixed {
+                        let s = (shape as *const Shape).live();
+                        if s.left.get() {
+                            return None;
+                        }
+                        s.lineage_relied.set(true);
+                    }
+                    Some((word(at), if fixed { 0 } else { at }, word(at), ft, o as u64))
                 })
             }
             (Op::GetNamed, Prop::Proto { shape, addr, ft }) => {

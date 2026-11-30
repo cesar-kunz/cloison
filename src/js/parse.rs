@@ -328,6 +328,11 @@ impl Table {
 const LET: u8 = 0;
 const CONST: u8 = 1;
 const BLOCK_FUNCTION: u8 = 2;
+/// A generator's or an async function's declaration in a block: no
+/// Annex B `var`, and not declared again in the block, unlike a plain
+/// function's (ECMA-262 B.3.2: "each FunctionDeclaration"; 14.2.1: the
+/// duplicates "only bound by FunctionDeclarations").
+const BLOCK_OTHER_FUNCTION: u8 = 3;
 const CATCH: u8 = 4;
 /// An imported binding (see `ast::Import`): a constant, initialized
 /// before the module runs (reading one before its exporter sets it is a
@@ -3577,7 +3582,7 @@ impl<'a> Parser<'_, 'a, '_> {
             Lexical {
                 original: name.clone(),
                 constant: kind == CONST || kind == IMPORT,
-                hoisted: kind == BLOCK_FUNCTION || kind == CATCH || kind == IMPORT,
+                hoisted: kind == BLOCK_FUNCTION || kind == BLOCK_OTHER_FUNCTION || kind == CATCH || kind == IMPORT,
                 end,
                 func: self.current,
                 switch,
@@ -3605,7 +3610,9 @@ impl<'a> Parser<'_, 'a, '_> {
             }
             // (A function declared directly in a body is a `var` too.)
             let clash = self.table.decls.get(&frame.key).is_some_and(|ds| {
-                ds.iter().any(|(n, k)| n == name && *k != CATCH && !(*k == BLOCK_FUNCTION && frame.body))
+                ds.iter().any(|(n, k)| {
+                    n == name && *k != CATCH && !((*k == BLOCK_FUNCTION || *k == BLOCK_OTHER_FUNCTION) && frame.body)
+                })
             });
             if clash {
                 return self.err(format!("`{name}` has already been declared"));
@@ -3712,14 +3719,17 @@ impl<'a> Parser<'_, 'a, '_> {
     /// between the block and the function has its name).
     fn block_function(&mut self, f: usize) {
         let name = self.functions[f].name.clone().unwrap();
-        let binding = self.declare(&name, BLOCK_FUNCTION, 0);
+        let plain = !self.functions[f].generator && !self.functions[f].is_async;
+        let binding = self.declare(&name, if plain { BLOCK_FUNCTION } else { BLOCK_OTHER_FUNCTION }, 0);
         if self.collect {
             return;
         }
         // (Not a parameter's name, a pattern's too: Annex B.3.2.1 step
-        // a.ii's parameterNames.)
+        // a.ii's parameterNames. Nor a generator's or an async
+        // function's: B.3.2 is of FunctionDeclarations.)
         let params = self.param_names.iter().rev().find(|(g, _)| *g == self.current);
-        let mut annex_b = !self.functions[self.current].strict && !params.is_some_and(|(_, ns)| ns.contains(&name));
+        let mut annex_b =
+            plain && !self.functions[self.current].strict && !params.is_some_and(|(_, ns)| ns.contains(&name));
         for frame in self.frames.iter().rev().skip(1) {
             if frame.vars {
                 break;

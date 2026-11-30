@@ -16432,9 +16432,12 @@ impl Lowering<'_> {
     /// whose shapes all find it in a prototype: a prototype's slots hold
     /// the same values while the prototype epoch the code is compiled
     /// under holds (see `Vm::store_field`), so the shapes a callee is found
-    /// under are the ones the receiver may have. Only with nothing between
-    /// that may add properties to the receiver (a call), which would leave
-    /// it a descendant of that shape, not that shape.
+    /// under are the ones the receiver may have. Only with nothing but moves
+    /// and constants between (`may_exit_between`): a store to the receiver
+    /// (`o.m(o.x = v)`, a new property or a field or element type
+    /// generalized), a delete, an inlined call's body, or a conversion or
+    /// getter that runs code would leave it another shape, which the
+    /// inlined callee's loads, unchecked, would read as this one.
     /// Also the indices of the load and of the `Star` of its result.
     fn receiver_shapes(&self, frame: usize, i: &Insn, fos: &[*mut Object]) -> (Vec<Vec<u64>>, Option<(usize, usize)>) {
         let none = (vec![Vec::new(); fos.len()], None);
@@ -16471,8 +16474,8 @@ impl Lowering<'_> {
         if i.reg2 != g.reg && !copied {
             return none;
         }
-        // Nothing between rewrites the receiver or calls.
-        if insns[k + 1..].iter().any(|j| j.is_call() || j.guard != 0 || j.bail || writes(j, g.reg)) {
+        // Nothing between may change the receiver's shape, nor rewrites it.
+        if insns[k + 1..].iter().any(|j| may_exit_between(j) || writes(j, g.reg)) {
             return none;
         }
         let cases = poly_cases(&self.out.polys, n, at);

@@ -5922,7 +5922,10 @@ pub(crate) unsafe fn call_from_jit(
         let mut fv = *regs.add(f);
         let (mut this, mut args, mut argc) = match op {
             Op::Call | Op::CallApplyArguments => (*regs.add(w), regs.add(w + 1), argc),
-            _ => (object_value(vm.global), regs.add(w), argc),
+            // (`undefined`, as `CallUndefined` passes it: a sloppy bytecode
+            // callee's frame gets the global object below; a strict one, a
+            // native or a proxy's `apply` trap sees `undefined`.)
+            _ => (Value::UNDEFINED, regs.add(w), argc),
         };
         // `g.apply(x, arguments)` passing the frame's arguments: `g` called
         // with them, or `apply` (not the builtin's, or `g` native) called
@@ -6004,6 +6007,9 @@ pub(crate) unsafe fn call_from_jit(
             if callee.live().kind == 3 { Value::HOLE } else { vm.construct_this(Obj::from_ptr(fo)) }
         } else if callee.live().strict {
             this
+        } else if this == Value::UNDEFINED {
+            // (A call without a receiver's, inline.)
+            object_value(vm.global)
         } else {
             sloppy_this(vm, this)
         };

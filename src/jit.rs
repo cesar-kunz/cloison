@@ -15816,13 +15816,20 @@ impl Lowering<'_> {
             if fo.is_null() {
                 break;
             }
+            // (Inlinable first: a callee the cache saw that isn't a bytecode
+            // function, a native or an object the call threw on, has no
+            // code to compare. Another closure of `first`'s code is
+            // inlinable as `first` is.)
+            if !self.inlinable(frame, fo) {
+                return Vec::new();
+            }
             // (Another closure of the code inlined for any of them.)
             if (unsafe { Obj::from_ptr(fo) }.code() == unsafe { Obj::from_ptr(first) }.code())
                 && inline_by_code(first, i)
             {
                 continue;
             }
-            if !self.inlinable(frame, fo) || self.nullable_this(i, fo) || self.out.frames.len() + fos.len() >= 255 {
+            if self.nullable_this(i, fo) || self.out.frames.len() + fos.len() >= 255 {
                 return Vec::new();
             }
             fos.push(fo);

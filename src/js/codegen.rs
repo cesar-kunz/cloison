@@ -2285,6 +2285,15 @@ fn returns(s: &Stmt) -> bool {
     last && !jumps(s)
 }
 
+/// A destructuring target evaluated before its value (see
+/// `Gen::target_ref`): `o.name`'s object, `o[k]`'s object and key, or a
+/// super property's three registers (see `Gen::super_ref`).
+enum TargetRef {
+    Named(u8, Name),
+    Keyed(u8, u8),
+    Super(u8),
+}
+
 /// Where a name refers to.
 enum Var {
     Reg(u8),
@@ -3708,6 +3717,14 @@ impl<'a> Gen<'a> {
                 decide(self)?;
                 self.value(v)?;
                 self.keyed_write(ro, rk, read);
+            }
+            // (The key evaluated and converted once.)
+            ExprKind::SuperMember(..) => {
+                let h = self.super_ref(t, pos)?;
+                self.super_ref_get(h);
+                decide(self)?;
+                self.value(v)?;
+                self.super_store(h, pos)?;
             }
             _ => {
                 self.value(t)?;
@@ -6654,6 +6671,13 @@ impl<'a> Gen<'a> {
                     self.emit(Op::SetKeyed, &[Arg::Reg(ro), Arg::Reg(rk), ic]);
                     self.temp = mark;
                 }
+                ExprKind::SuperMember(..) => {
+                    let mark = self.temp;
+                    let h = self.super_ref(t, pos)?;
+                    self.ldar(r);
+                    self.super_store(h, pos)?;
+                    self.temp = mark;
+                }
                 _ => return unsupported(pos, "this destructuring target"),
             },
             Pattern::Array(es, rest) => {
@@ -6852,35 +6876,85 @@ impl<'a> Gen<'a> {
     /// An assignment target's object, and key if computed (`o.x`, `o[k]`),
     /// evaluated into temporaries, and the property's name: for
     /// [`Self::store_target`] after.
-    fn target_ref(&mut self, t: &Expr, pos: Pos) -> R<(u8, Option<u8>, Option<Name>)> {
+    fn target_ref(&mut self, t: &Expr, pos: Pos) -> R<TargetRef> {
         match &t.kind {
             ExprKind::Member(o, name) => {
                 let ro = self.alloc(pos)?;
                 self.into(o, ro)?;
-                Ok((ro, None, Some(name.clone())))
+                Ok(TargetRef::Named(ro, name.clone()))
             }
             ExprKind::Index(o, k) => {
                 let ro = self.alloc(pos)?;
                 self.into(o, ro)?;
                 let rk = self.alloc(pos)?;
                 self.into(k, rk)?;
-                Ok((ro, Some(rk), None))
+                Ok(TargetRef::Keyed(ro, rk))
             }
+            ExprKind::SuperMember(..) => self.super_ref(t, pos).map(TargetRef::Super),
             _ => unsupported(pos, "this destructuring target"),
         }
     }
 
+    /// `super[k]`'s reference: its base, key and `this` (`this` resolved
+    /// before the key is evaluated, the base, the home's prototype, after:
+    /// MakeSuperPropertyReference), in three registers from the one
+    /// returned: `super_get_at`'s arguments. The key isn't converted:
+    /// GetValue does that once, before reading (`super_ref_key`), else
+    /// PutValue (`super_store`).
+    fn super_ref(&mut self, t: &Expr, pos: Pos) -> R<u8> {
+        let ExprKind::SuperMember(home, k, this) = &t.kind else { unreachable!("a super property") };
+        let h = self.alloc(pos)?;
+        self.load_home(home, pos)?;
+        self.star(h);
+        let kr = self.alloc(pos)?;
+        let tr = self.alloc(pos)?;
+        self.into(this, tr)?;
+        self.into(k, kr)?;
+        self.intrinsic("super_ref_base", h, 1);
+        self.star(h);
+        Ok(h)
+    }
+
+    /// GetValue of the super reference [`Self::super_ref`] made in `h`:
+    /// its key converted and kept there, then read (`acc` the value).
+    fn super_ref_get(&mut self, h: u8) {
+        self.intrinsic("super_ref_key", h, 2);
+        self.star(h + 1);
+        self.intrinsic("super_get_at", h, 3);
+    }
+
+    /// `acc` stored into the super property [`Self::super_ref`] evaluated
+    /// in `h` (`acc` the result): PutValue, which converts the key if
+    /// GetValue didn't.
+    fn super_store(&mut self, h: u8, pos: Pos) -> R<()> {
+        let mark = self.temp;
+        // `[home, key, value, this]`
+        let order = self.alloc(pos)?;
+        let o2 = self.alloc(pos)?;
+        let o3 = self.alloc(pos)?;
+        let o4 = self.alloc(pos)?;
+        self.star(o3);
+        self.mov(h, order);
+        self.mov(h + 1, o2);
+        self.mov(h + 2, o4);
+        // (Sloppy code's failure silent.)
+        let name = if self.f.strict { "super_set_at" } else { "super_set_at_sloppy" };
+        self.intrinsic(name, order, 4);
+        self.temp = mark;
+        Ok(())
+    }
+
     /// `v` stored into a target [`Self::target_ref`] evaluated.
-    fn store_target(&mut self, (ro, rk, name): (u8, Option<u8>, Option<Name>), v: u8) -> R<()> {
+    fn store_target(&mut self, t: TargetRef, v: u8) -> R<()> {
         self.ldar(v);
-        match (rk, name) {
-            (Some(rk), _) => {
+        match t {
+            TargetRef::Keyed(ro, rk) => {
                 let ic = self.auto_ic("[]keyed");
                 self.emit(Op::SetKeyed, &[Arg::Reg(ro), Arg::Reg(rk), ic]);
                 Ok(())
             }
-            (None, Some(n)) => self.member(Op::SetNamed, ro, &n),
-            _ => unreachable!(),
+            TargetRef::Named(ro, n) => self.member(Op::SetNamed, ro, &n),
+            TargetRef::Super(h) => self.super_store(h, self.f.pos),
         }
     }
 
@@ -7789,6 +7863,13 @@ impl<'a> Gen<'a> {
                 self.ldar(v);
                 let ic = self.auto_ic("[]keyed");
                 self.emit(Op::SetKeyed, &[Arg::Reg(ro), Arg::Reg(rk), ic]);
+            }
+            (_, ExprKind::SuperMember(..)) => {
+                let mark = self.temp;
+                let h = self.super_ref(target, pos)?;
+                self.ldar(v);
+                self.super_store(h, pos)?;
+                self.temp = mark;
             }
             (_, ExprKind::Call(..)) => self.invalid_target(target)?,
             _ => return unsupported(pos, "this `for … of` target"),

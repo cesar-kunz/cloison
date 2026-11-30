@@ -40,6 +40,11 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("super_get", super_get),
     ("super_set", super_set),
     ("super_set_sloppy", super_set_sloppy),
+    ("super_ref_base", super_ref_base),
+    ("super_ref_key", super_ref_key),
+    ("super_get_at", super_get_at),
+    ("super_set_at", super_set_at),
+    ("super_set_at_sloppy", super_set_at_sloppy),
     ("super_call", super_call),
     ("derived_return", derived_return),
     ("strict_eval", strict_eval),
@@ -693,6 +698,67 @@ fn super_set(vm: &mut Vm, a: &[Value]) -> Result<Value> {
         return Err(Error::type_error("Cannot assign to a read-only property"));
     }
     Ok(v)
+}
+
+/// A super property reference's base, `[home]`: the home's prototype
+/// when the reference is made (MakeSuperPropertyReference), for an
+/// assignment that reads or writes it after code that may change it
+/// (`Gen::super_ref`).
+fn super_ref_base(_: &mut Vm, a: &[Value]) -> Result<Value> {
+    super_base(a[0])
+}
+
+/// GetValue's conversion of a super property reference's key, `[base,
+/// key]`, after the ToObject of its base, which throws for null: the
+/// reference keeps the property key for its PutValue (ECMA-262
+/// 6.2.5.5 step 3), which converts it no more.
+fn super_ref_key(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+    if a[0].is_null() {
+        return Err(Error::type_error("Cannot read properties of null (reading a super property)"));
+    }
+    let key = to_property_key(vm, a[1])?;
+    Ok(vm.key_value(key))
+}
+
+/// `super[key]` of a reference made before, `[base, key, this]` (the
+/// key converted by GetValue: given as a property key, it converts
+/// to itself, unseen).
+fn super_get_at(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+    // (GetValue's ToObject of the base, then the key's conversion.)
+    if a[0].is_null() {
+        return Err(Error::type_error("Cannot read properties of null (reading a super property)"));
+    }
+    let key = to_property_key(vm, a[1])?;
+    let base = a[0];
+    if crate::props::is_object(base) {
+        return crate::proxy::generic_get(vm, base, key, a[2]);
+    }
+    get_from(vm, base, key, a[2])
+}
+
+/// `super[key] = v` of a reference made before, `[base, key, v, this]`:
+/// whether it stored.
+fn super_put_at(vm: &mut Vm, a: &[Value]) -> Result<bool> {
+    // (PutValue's ToObject of the base, then the key's conversion.)
+    if a[0].is_null() {
+        return Err(Error::type_error("Cannot set properties of null (setting a super property)"));
+    }
+    let key = to_property_key(vm, a[1])?;
+    super_store(vm, a[0], key, a[2], a[3])
+}
+
+/// [`super_put_at`] in strict code: a TypeError where it can't store.
+fn super_set_at(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+    if !super_put_at(vm, a)? {
+        return Err(Error::type_error("Cannot assign to a read-only property"));
+    }
+    Ok(a[2])
+}
+
+/// [`super_put_at`] in sloppy code: failing silently.
+fn super_set_at_sloppy(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+    super_put_at(vm, a)?;
+    Ok(a[2])
 }
 
 /// `super[key] = v` in sloppy code: failing silently.

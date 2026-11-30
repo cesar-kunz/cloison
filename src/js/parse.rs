@@ -1377,8 +1377,10 @@ impl<'a> Parser<'_, 'a, '_> {
             Some(ForInit::Var(decls))
         } else {
             let e = self.expression(true)?;
-            if (matches!(e.kind, ExprKind::Ident(_) | ExprKind::Member(..) | ExprKind::Index(..))
-                || self.call_target(&e))
+            if (matches!(
+                e.kind,
+                ExprKind::Ident(_) | ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..)
+            ) || self.call_target(&e))
                 && self.is_of()
             {
                 return self.for_of_rest(0, e.kind, Vec::new());
@@ -1388,7 +1390,9 @@ impl<'a> Parser<'_, 'a, '_> {
                 let p = self.to_pattern(e)?;
                 return self.for_of_pattern(0, p, Vec::new());
             }
-            if (matches!(e.kind, ExprKind::Member(..) | ExprKind::Index(..)) || self.call_target(&e)) && self.eat("in")
+            if (matches!(e.kind, ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..))
+                || self.call_target(&e))
+                && self.eat("in")
             {
                 return self.for_in_target(ForInTarget::Expr(e), Vec::new());
             }
@@ -1671,7 +1675,7 @@ impl<'a> Parser<'_, 'a, '_> {
         let bad = || Err(Error::new(e.pos as usize, "invalid destructuring target".into()));
         Ok(match &e.kind {
             ExprKind::Ident(n) => Pattern::Name(n.clone()),
-            ExprKind::Member(..) | ExprKind::Index(..) => Pattern::Target(e),
+            ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..) => Pattern::Target(e),
             ExprKind::Array(es) => {
                 let mut elems = Vec::new();
                 let mut rest = None;
@@ -1691,7 +1695,13 @@ impl<'a> Parser<'_, 'a, '_> {
                 for (i, (k, v)) in ps.iter().enumerate() {
                     if let ExprKind::Spread(t) = &v.kind {
                         if i + 1 < ps.len()
-                            || !matches!(t.kind, ExprKind::Ident(_) | ExprKind::Member(..) | ExprKind::Index(..))
+                            || !matches!(
+                                t.kind,
+                                ExprKind::Ident(_)
+                                    | ExprKind::Member(..)
+                                    | ExprKind::Index(..)
+                                    | ExprKind::SuperMember(..)
+                            )
                         {
                             return bad();
                         }
@@ -2503,7 +2513,10 @@ impl<'a> Parser<'_, 'a, '_> {
                 "||=" => 1,
                 _ => 2,
             };
-            if !matches!(target.kind, ExprKind::Ident(_) | ExprKind::Member(..) | ExprKind::Index(..)) {
+            if !matches!(
+                target.kind,
+                ExprKind::Ident(_) | ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..)
+            ) {
                 return self.err("invalid assignment target");
             }
             if let ExprKind::Ident(n) = &target.kind

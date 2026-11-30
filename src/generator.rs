@@ -385,35 +385,44 @@ fn async_gen_enqueue_raw(vm: &mut Vm, g: Value, v: Value, mode: i32) -> Result<V
     Ok(p)
 }
 
-/// Run async generator `g`'s oldest request, if any.
+/// Run async generator `g`'s requests, oldest first, until one awaits or
+/// none is left (AsyncGeneratorDrainQueue's loop). A loop, not a call a
+/// request: a generator that is done settles each request at once, and a
+/// queue of thousands nested as deep, past the native stack.
 fn async_gen_run(vm: &mut Vm, g: Value) -> Result<()> {
-    let st = state_of(g).unwrap();
-    let q = get(vm, st, AG_QUEUE);
-    if vm.length_of(q)? == 0.0 {
-        set(vm, st, AG_BUSY, Value::FALSE);
-        return Ok(());
+    // (`g` rooted: a promise job's handler, only in Rust's copy.)
+    let held = Scope::new(vm);
+    let _held = held.roots([g]);
+    loop {
+        let st = state_of(g).unwrap();
+        let q = get(vm, st, AG_QUEUE);
+        if vm.length_of(q)? == 0.0 {
+            set(vm, st, AG_BUSY, Value::FALSE);
+            return Ok(());
+        }
+        set(vm, st, AG_BUSY, Value::TRUE);
+        let mode = qget(vm, q, 0).as_i32_unchecked();
+        let v = qget(vm, q, 1);
+        if !async_gen_step_rooted(vm, g, mode, v)? {
+            return Ok(());
+        }
     }
-    set(vm, st, AG_BUSY, Value::TRUE);
-    let mode = qget(vm, q, 0).as_i32_unchecked();
-    let v = qget(vm, q, 1);
-    async_gen_step(vm, g, mode, v)
 }
 
 /// Resume async generator `g` (`mode`, `v`) until it awaits (the
 /// reactions resuming it again: see [`async_step`]) or settles its oldest
-/// request, by a `yield`, its end or its exception; the next request runs
+/// request, by a `yield`, its end or its exception; the next requests run
 /// then.
 fn async_gen_step(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<()> {
     // (`g` rooted: a promise job's handler, only in Rust's copy.)
-    {
-        let held = Scope::new(vm);
-        let _held = held.roots([g]);
-        async_gen_step_rooted(vm, g, mode, v)
-    }
+    let held = Scope::new(vm);
+    let _held = held.roots([g]);
+    if async_gen_step_rooted(vm, g, mode, v)? { async_gen_run(vm, g) } else { Ok(()) }
 }
 
-/// [`async_gen_step`], `g` rooted.
-fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<()> {
+/// [`async_gen_step`] of one request, `g` rooted: whether it settled it
+/// (the next to run then), or awaits.
+fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<bool> {
     let st = state_of(g).unwrap();
     let state = get(vm, st, STATE).as_i32_unchecked();
     let settled = if get(vm, st, AG_YIELD) == AWAITING_RETURN {
@@ -429,7 +438,7 @@ fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<(
         }
         set(vm, st, AG_YIELD, AWAITING_RETURN);
         match crate::promise::await_coroutine(vm, v, g) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(false),
             Err(e) => {
                 set(vm, st, AG_YIELD, Value::FALSE);
                 Err(thrown(vm, e))
@@ -444,7 +453,7 @@ fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<(
                     break Ok((out, false));
                 }
                 Ok((awaited, false)) => match crate::promise::await_coroutine(vm, awaited, g) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(false),
                     // (PromiseResolve threw: the `await` throws it, now.)
                     Err(e) => (mode, v) = (THROW, thrown(vm, e)),
                 },
@@ -470,7 +479,7 @@ fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<(
             vm.call_b(reject, Value::UNDEFINED, &[reason])?.take();
         }
     }
-    async_gen_run(vm, g)
+    Ok(true)
 }
 
 fn async_generator_next(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {

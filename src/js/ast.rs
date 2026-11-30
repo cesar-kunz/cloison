@@ -318,6 +318,9 @@ pub struct Function<'a> {
     /// Such a function's Annex B `var` binding (sloppy mode): assigned the
     /// function where its declaration is evaluated.
     pub annex_b: bool,
+    /// That `var`'s name if not the function's: a body's renamed apart
+    /// from its parameters' scope (see `parse::Parser::push_body_vars`).
+    pub annex_var: Option<Name>,
     /// Skimmed, not parsed (see `parse::parse_with`): no body, and the
     /// names it and the functions in it may refer to from outside it (at
     /// least those they do), which stand for its references.

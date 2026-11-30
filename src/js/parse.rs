@@ -207,6 +207,7 @@ fn parse_pass<'a>(
         tdz_params: Vec::new(),
         binding: None,
         annex_b: false,
+        annex_var: None,
         class_kind: 0,
         has_eval: false,
         generator: false,
@@ -1828,6 +1829,7 @@ impl<'a> Parser<'_, 'a, '_> {
             tdz_params: Vec::new(),
             binding: None,
             annex_b: false,
+            annex_var: None,
             class_kind: 0,
             has_eval: false,
             generator: false,
@@ -1945,7 +1947,10 @@ impl<'a> Parser<'_, 'a, '_> {
         self.functions[index].end = end;
         let mut body = body?;
         self.functions[index].param_stmts = prologue.len();
-        if let Some(copies) = copies {
+        if let Some(mut copies) = copies {
+            // (The `arguments` object only if something reads it.)
+            let uses = self.functions[index].uses_arguments;
+            copies.retain(|(p, _)| uses || &**p != "arguments");
             let copies = self.copy_params(copies, body_pos);
             body.splice(0..0, copies);
         }
@@ -2155,6 +2160,7 @@ impl<'a> Parser<'_, 'a, '_> {
             tdz_params: Vec::new(),
             binding: None,
             annex_b: false,
+            annex_var: None,
             class_kind: 0,
             has_eval: false,
             generator: false,
@@ -2190,6 +2196,7 @@ impl<'a> Parser<'_, 'a, '_> {
             self.current = outer;
             return self.err("duplicate parameter names");
         }
+        self.param_names.push((index, bound.clone()));
         // (Its body's `var`s renamed apart from its defaults' closures, as a
         // function's: see `function_rest`.)
         let mut copies = None;
@@ -3357,26 +3364,40 @@ impl<'a> Parser<'_, 'a, '_> {
         // which declare their patterns' names: its `var`s, and the
         // functions at its top level, not in a block, whose names aren't
         // the body's when a parameter's: Annex B.3.2.1.)
-        let (mut vars, mut functions) = (Vec::new(), Vec::new());
+        let (mut vars, mut functions, mut any) = (Vec::new(), Vec::new(), Vec::new());
         for s in &f.body[f.param_stmts.min(f.body.len())..] {
             declared_in(s, fs, &mut vars, false);
+            declared_in(s, fs, &mut any, true);
             if let StmtKind::Function(i) = &s.kind {
                 functions.extend(fs[*i].name.clone());
             }
         }
+        // (A function's `arguments` is a binding of its parameters' scope,
+        // as they are: FunctionDeclarationInstantiation's
+        // parameterBindings, step 22.f. An arrow's is its parent's.)
+        let arguments = !self.functions[index].arrow;
         let mut names = Vec::new();
         let mut copies = Vec::new();
         for n in var_names(fs, k) {
-            if &*n == "arguments" || Some(&n) == own.as_ref() || names.iter().any(|(o, _)| *o == n) {
+            if names.iter().any(|(o, _)| *o == n) {
+                continue;
+            }
+            // (`arguments` and the function's own name, outside its
+            // parameters' scope: the body's only where it declares them,
+            // a block's function too, Annex B.3.2.1.)
+            if (&*n == "arguments" || Some(&n) == own.as_ref()) && !any.contains(&n) {
                 continue;
             }
             // A parameter's name the body declares again is a binding of
             // the body's, its value the parameter's where the body starts
-            // (a function of the body's its own).
+            // (a function of the body's its own), steps 28.e-f.
+            // (Not a parameter's name a block's function has alone: not
+            // the body's, Annex B.3.2.1 step a.ii.)
             let param = params.contains(&n);
             if param && !vars.contains(&n) && !functions.contains(&n) {
                 continue;
             }
+            let param = param || arguments && &*n == "arguments";
             let r: Name = format!("{n}%{}", self.renames).into();
             self.renames += 1;
             self.body_vars.insert(r.clone(), n.clone());
@@ -3420,7 +3441,21 @@ impl<'a> Parser<'_, 'a, '_> {
                 let fs = &prev.functions;
                 let k = fs[1..].partition_point(|f| f.params_pos < pos) + 1;
                 match fs.get(k) {
-                    Some(f) if f.params_pos == pos => var_names(fs, k).into_iter().map(|n| (n.clone(), n)).collect(),
+                    Some(f) if f.params_pos == pos => {
+                        let mut names = var_names(fs, k);
+                        // (With parameter expressions, its parameters' scope
+                        // alone: the body's `var`s, renamed apart in a scope
+                        // of their own (see `push_body_vars`), don't shadow
+                        // outer block-scoped bindings for the parameters.)
+                        if f.param_stmts > 0 {
+                            let mut scope: Vec<Name> = f.params.to_vec();
+                            let prologue = &f.body[..f.param_stmts.min(f.body.len())];
+                            prologue.iter().for_each(|s| declared_in(s, fs, &mut scope, true));
+                            let own = f.name.as_ref().filter(|_| f.binds_name);
+                            names.retain(|n| scope.contains(n) || &**n == "arguments" || Some(n) == own);
+                        }
+                        names.into_iter().map(|n| (n.clone(), n)).collect()
+                    }
                     _ => Vec::new(),
                 }
             }
@@ -3613,8 +3648,10 @@ impl<'a> Parser<'_, 'a, '_> {
         if self.collect {
             return;
         }
-        // (Not a parameter's name.)
-        let mut annex_b = !self.functions[self.current].strict && !self.functions[self.current].params.contains(&name);
+        // (Not a parameter's name, a pattern's too: Annex B.3.2.1 step
+        // a.ii's parameterNames.)
+        let params = self.param_names.iter().rev().find(|(g, _)| *g == self.current);
+        let mut annex_b = !self.functions[self.current].strict && !params.is_some_and(|(_, ns)| ns.contains(&name));
         for frame in self.frames.iter().rev().skip(1) {
             if frame.vars {
                 break;
@@ -3626,10 +3663,18 @@ impl<'a> Parser<'_, 'a, '_> {
                 break;
             }
         }
+        // (Its `var` the body's, renamed apart from the parameters' scope
+        // where the function has parameter expressions: see
+        // `push_body_vars`, the only `var`s frame renaming: not looked
+        // for in the others, which may hold many names.)
+        let body_vars = self.frames.iter().rev().find(|f| f.vars).filter(|f| f.key == usize::MAX - 1);
+        let var = body_vars.filter(|_| annex_b).and_then(|f| f.names.iter().find(|(o, _)| *o == name));
+        let annex_var = var.map(|(_, r)| r.clone()).filter(|r| *r != name);
         if binding != name {
             let func = &mut self.functions[f];
             func.binding = Some(binding);
             func.annex_b = annex_b;
+            func.annex_var = annex_var.filter(|_| annex_b);
         }
     }
 
@@ -4079,6 +4124,7 @@ impl<'a> Parser<'_, 'a, '_> {
             tdz_params: Vec::new(),
             binding: None,
             annex_b: false,
+            annex_var: None,
             class_kind: 0,
             has_eval: false,
             generator: false,
@@ -4132,6 +4178,7 @@ impl<'a> Parser<'_, 'a, '_> {
             tdz_params: Vec::new(),
             binding: None,
             annex_b: false,
+            annex_var: None,
             class_kind: 0,
             has_eval: false,
             // (A generator once parsed: `yield` is no expression in it.
@@ -4750,6 +4797,7 @@ impl<'a> Parser<'_, 'a, '_> {
             tdz_params: Vec::new(),
             binding: None,
             annex_b: false,
+            annex_var: None,
             class_kind,
             has_eval: false,
             generator: false,

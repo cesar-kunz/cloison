@@ -277,7 +277,6 @@ language/expressions/async-arrow-function/await-as-param-nested-arrow-parameter-
 language/expressions/async-arrow-function/await-as-param-rest-nested-arrow-parameter-position.js
 language/expressions/async-arrow-function/early-errors-arrow-arguments-in-formal-parameters.js
 language/expressions/async-arrow-function/early-errors-arrow-eval-in-formal-parameters.js
-language/expressions/async-arrow-function/early-errors-arrow-formals-body-duplicate.js
 language/expressions/async-generator/early-errors-expression-await-as-function-binding-identifier.js
 language/expressions/async-generator/early-errors-expression-formals-contains-await-expr.js
 language/expressions/async-generator/early-errors-expression-formals-contains-yield-expr.js
@@ -376,9 +375,7 @@ language/expressions/conditional/tco-cond.js
 language/expressions/conditional/tco-pos.js
 language/expressions/delete/identifier-strict-recursive.js
 language/expressions/delete/identifier-strict.js
-language/expressions/function/arguments-with-arguments-fn.js
 language/expressions/function/eval-var-scope-syntax-err.js
-language/expressions/generators/arguments-with-arguments-fn.js
 language/expressions/generators/eval-var-scope-syntax-err.js
 language/expressions/generators/param-dflt-yield.js
 language/expressions/generators/yield-as-function-expression-binding-identifier.js
@@ -712,9 +709,7 @@ language/statements/for/tco-const-body.js
 language/statements/for/tco-let-body.js
 language/statements/for/tco-lhs-body.js
 language/statements/for/tco-var-body.js
-language/statements/function/arguments-with-arguments-fn.js
 language/statements/function/eval-var-scope-syntax-err.js
-language/statements/generators/arguments-with-arguments-fn.js
 language/statements/generators/eval-var-scope-syntax-err.js
 language/statements/generators/param-dflt-yield.js
 language/statements/generators/yield-as-function-expression-binding-identifier.js

@@ -1421,7 +1421,7 @@ fn declared_in<'a>(s: &'a Stmt, p: &'a Program, annex_b: bool, out: &mut Vec<&'a
                 add(b, out);
             }
             if f.binding.is_none() || annex_b && f.annex_b {
-                add(f.name.as_deref().unwrap(), out)
+                add(f.annex_var.as_deref().or(f.name.as_deref()).unwrap(), out)
             }
         }
         StmtKind::ForIn { var, fresh, name, .. } if *var || *fresh => add(name, out),
@@ -3396,14 +3396,23 @@ impl<'a> Gen<'a> {
             // its own variable is found as the body's: see `in_param_list`.)
             // (A function's inside a direct `eval`'s function, outside the
             // scope object too: the `eval`'s code declares none of its.)
+            // (A parameter the body declares again, from the function's
+            // own code, too: the body's `var` has its name in the scope
+            // object, and an `eval` can't declare it, being a parameter's:
+            // see `Program::shadowed_params`.)
             let (mut child, mut k) = (self.index, Some(self.index));
             let eval = eval_scope(self.p, self.index);
             while let Some(j) = k.filter(|&j| j != 0) {
                 if self.decls[j].contains(&name) {
                     let f = &self.p.functions[j];
                     let inner = eval.is_some_and(|e| e != j && eval_scope(self.p, j) == Some(e));
-                    return f.withs.len()
-                        + usize::from(inner || (f.has_eval && child != j && in_param_list(self.p, child, j)));
+                    let param = f.has_eval
+                        && if child == j {
+                            self.p.shadowed_params.contains(&(j, name.into()))
+                        } else {
+                            in_param_list(self.p, child, j)
+                        };
+                    return f.withs.len() + usize::from(inner || param);
                 }
                 (child, k) = (j, self.p.functions[j].parent);
             }
@@ -7400,7 +7409,7 @@ impl<'a> Gen<'a> {
                         self.temp = mark;
                         self.global(Op::StaGlobal, name);
                     } else {
-                        self.init_var(f.name.as_deref().unwrap(), s.pos)?;
+                        self.init_var(f.annex_var.as_deref().or(f.name.as_deref()).unwrap(), s.pos)?;
                     }
                     self.bind(end);
                 }

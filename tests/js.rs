@@ -741,7 +741,7 @@ fn text_entry_points_keep_their_signatures() {
     assert!(cloison::js::compile_indirect_eval(text).unwrap_err().starts_with("1:16:"));
     assert!(cloison::js::compile_strict_eval("'\u{FDD0}'; x x").unwrap_err().starts_with("1:8:"));
     assert!(
-        cloison::js::compile_direct_eval(text, false, false, false, false, "", true, &[])
+        cloison::js::compile_direct_eval(text, false, false, false, false, false, "", true, &[])
             .unwrap_err()
             .starts_with("1:16:")
     );
@@ -788,7 +788,8 @@ fn public_parsers_give_offsets_in_the_text() {
         check(&parse::parse_source(&text, &arena, true).unwrap(), true);
         let arena = Arenas::default();
         check(
-            &parse::parse_source_as(&text, &arena, false, Some((false, "", false, true, false, false, false))).unwrap(),
+            &parse::parse_source_as(&text, &arena, false, Some((false, "", false, true, false, false, false, false)))
+                .unwrap(),
             true,
         );
         let arena = Arenas::default();

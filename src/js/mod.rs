@@ -173,7 +173,8 @@ pub fn compile_strict_eval_source(src: &Source) -> Result<Module, String> {
 /// Compile `src` as direct `eval`'s code (`strict`: the caller is;
 /// `new_target`: it has a `new.target`, see `parse::parse_source_as`;
 /// `home`: a home object, a method's, see `ast::EVAL_HOME`; `live_this`:
-/// its `this` the caller's binding, see `ast::EVAL_LIVE_THIS`), in the
+/// its `this` the caller's binding, see `ast::EVAL_LIVE_THIS`; `field`: in
+/// a class field's initializer, `ast::EVAL_FIELD`), in the
 /// scopes `chain` (see `parse::parse_pass`): its names looked up in their
 /// objects (see `intrinsics::direct_eval`). Or, with `bound`
 /// (`ast::Program::eval_upvalues`), also in the caller's bindings, its
@@ -184,6 +185,7 @@ pub fn compile_direct_eval_source(
     new_target: bool,
     home: bool,
     live_this: bool,
+    field: bool,
     chain: &str,
     global: bool,
     bound: &[(ast::Name, u8, ast::Name, usize)],
@@ -195,7 +197,7 @@ pub fn compile_direct_eval_source(
             src,
             &arena,
             skim,
-            Some((strict, chain, !bound.is_empty(), global, new_target, home, live_this)),
+            Some((strict, chain, !bound.is_empty(), global, new_target, home, live_this, field)),
         )
         .and_then(|mut p| {
             p.eval_upvalues = bound.to_vec();
@@ -239,11 +241,22 @@ pub fn compile_direct_eval(
     new_target: bool,
     home: bool,
     live_this: bool,
+    field: bool,
     chain: &str,
     global: bool,
     bound: &[(ast::Name, u8, ast::Name, usize)],
 ) -> Result<Module, String> {
-    compile_direct_eval_source(&Source::from_text(text), strict, new_target, home, live_this, chain, global, bound)
+    compile_direct_eval_source(
+        &Source::from_text(text),
+        strict,
+        new_target,
+        home,
+        live_this,
+        field,
+        chain,
+        global,
+        bound,
+    )
 }
 
 /// Compile the function `f` stands for: its text, parsed again inside a

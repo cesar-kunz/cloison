@@ -6,8 +6,8 @@
 use crate::brand::{Args, Fresh, Scope};
 use crate::interp::to_string_units;
 use crate::js::ast::{
-    EVAL_ARGS, EVAL_BLOCK_SCOPED, EVAL_BOXED, EVAL_CATCH, EVAL_CONST, EVAL_HOME, EVAL_IMPORT, EVAL_LIVE_THIS,
-    EVAL_NAME, EVAL_NEW_TARGET, EVAL_STRICT, EVAL_THIS,
+    EVAL_ARGS, EVAL_BLOCK_SCOPED, EVAL_BOXED, EVAL_CATCH, EVAL_CONST, EVAL_FIELD, EVAL_HOME, EVAL_IMPORT,
+    EVAL_LIVE_THIS, EVAL_NAME, EVAL_NEW_TARGET, EVAL_STRICT, EVAL_THIS,
 };
 use crate::object::{Class, Obj, as_object, object_value};
 use crate::props::Desc;
@@ -1058,6 +1058,7 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
     let flags = a[4].as_number().unwrap_or(0.0) as u8;
     let (strict, new_target, home) = (flags & EVAL_STRICT != 0, flags & EVAL_NEW_TARGET != 0, flags & EVAL_HOME != 0);
     let live_this = flags & EVAL_LIVE_THIS != 0;
+    let field = flags & EVAL_FIELD != 0;
     let src = match eval_source(vm, a, flags)? {
         ControlFlow::Break(r) => return Ok(r),
         ControlFlow::Continue(src) => src,
@@ -1072,7 +1073,7 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
     // block-scoped bindings, not as a `with`'s: see `parse_pass`.)
     let decl = a[6];
     let global = decl == object_value(vm.global);
-    let place = crate::vm::EvalPlace::Direct { strict, new_target, chain, global, home, live_this };
+    let place = crate::vm::EvalPlace::Direct { strict, new_target, chain, global, home, live_this, field };
     let hash = Vm::eval_hash(u, place);
     // (`kept`: its caches stay when it has run.)
     let (code, own_strict, declared, annex_b, kept) = match vm.cached_eval(u, place, hash) {
@@ -1086,6 +1087,7 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
                 new_target,
                 home,
                 live_this,
+                field,
                 &chain.text(),
                 global,
                 &[],
@@ -1211,6 +1213,7 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     let flags = a[4].as_number().unwrap_or(0.0) as u8;
     let (strict, new_target, home) = (flags & EVAL_STRICT != 0, flags & EVAL_NEW_TARGET != 0, flags & EVAL_HOME != 0);
     let live_this = flags & EVAL_LIVE_THIS != 0;
+    let field = flags & EVAL_FIELD != 0;
     let src = match eval_source(vm, a, flags)? {
         ControlFlow::Break(r) => return Ok(r),
         ControlFlow::Continue(src) => src,
@@ -1245,6 +1248,7 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
                 new_target,
                 home,
                 live_this,
+                field,
                 &chain.text(),
                 false,
                 &bound,

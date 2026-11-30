@@ -63,7 +63,7 @@ pub fn parse_source_as<'a>(
     text: &str,
     arena: &'a Arenas<'a>,
     skim: bool,
-    eval: Option<(bool, &str, bool, bool, bool, bool, bool)>,
+    eval: Option<(bool, &str, bool, bool, bool, bool, bool, bool)>,
 ) -> Result<Program<'a>, Error> {
     parse_source_code_as(&Source::from_text(text), arena, skim, eval)
 }
@@ -91,7 +91,7 @@ pub fn parse_source_code_as<'a>(
     src: &Source,
     arena: &'a Arenas<'a>,
     skim: bool,
-    eval: Option<(bool, &str, bool, bool, bool, bool, bool)>,
+    eval: Option<(bool, &str, bool, bool, bool, bool, bool, bool)>,
 ) -> Result<Program<'a>, Error> {
     let mut toks = super::lex::lex_source(src, false)?;
     let lexical = has_lexical(&toks);
@@ -133,7 +133,7 @@ fn parse_pass<'a>(
     keep: bool,
     table: Option<Table>,
     prev: Option<&Program<'a>>,
-    eval: Option<(bool, &str, bool, bool, bool, bool, bool)>,
+    eval: Option<(bool, &str, bool, bool, bool, bool, bool, bool)>,
     module: Option<i32>,
 ) -> Result<(Program<'a>, Table), Error> {
     let first = table.is_none();
@@ -157,10 +157,14 @@ fn parse_pass<'a>(
         pattern_names: Vec::new(),
         privates: Vec::new(),
         super_fns: Vec::new(),
+        initializers: Vec::new(),
+        covers: Default::default(),
+        binary_top: 0,
         eval_supers: Vec::new(),
         redeclared: None,
-        in_eval: eval.is_some_and(|(.., new_target, _, _)| new_target),
-        live_this: eval.is_some_and(|(.., live)| live),
+        in_eval: eval.is_some_and(|(.., new_target, _, _, _)| new_target),
+        live_this: eval.is_some_and(|(.., live, _)| live),
+        field_eval: eval.is_some_and(|(.., field)| field),
         using_scopes: Vec::new(),
         param_refs: Vec::new(),
         static_blocks: Vec::new(),
@@ -226,7 +230,7 @@ fn parse_pass<'a>(
     });
     p.functions[0].strict =
         p.directive_prologue() || eval.is_some_and(|(strict, ..)| strict) || module.is_some() || STRICT.get();
-    if let Some((_, chain, bound, global, _, home, _)) = eval {
+    if let Some((_, chain, bound, global, _, home, ..)) = eval {
         // (In a method, or an arrow in one: its `super` the method's
         // home object, the binding `EVAL_HOME_BINDING` it sees.)
         if home {
@@ -279,6 +283,9 @@ fn parse_pass<'a>(
     if let Some((pos, msg)) = p.redeclared.take() {
         return Err(Error::new(pos as usize, msg));
     }
+    if let Some(&(_, pos, msg)) = p.covers.get_mut().iter().min_by_key(|c| c.1) {
+        return Err(Error::new(pos as usize, msg.into()));
+    }
     p.functions[0].body = body;
     Ok((
         Program {
@@ -291,10 +298,12 @@ fn parse_pass<'a>(
             eval_locals: false,
             script: eval.is_none() && module.is_none(),
             eval_upvalues: Vec::new(),
-            eval_global: eval.is_some_and(|(.., global, _, _, _)| global),
-            eval_new_target: eval.is_some_and(|(.., new_target, _, _)| new_target),
-            eval_live_this: eval.is_some_and(|(.., live)| live),
+            eval_global: eval.is_some_and(|(.., global, _, _, _, _)| global),
+            eval_new_target: eval.is_some_and(|(.., new_target, _, _, _)| new_target),
+            eval_live_this: eval.is_some_and(|(.., live, _)| live),
+            eval_field: eval.is_some_and(|(.., field)| field),
             own_names: Vec::new(),
+            initializers: std::mem::take(&mut p.initializers),
             names_used: std::cell::OnceCell::new(),
             imports: std::mem::take(&mut p.imports),
             module: module.map(|_| std::mem::take(&mut p.info)),
@@ -401,6 +410,14 @@ struct Parser<'t, 'a, 'p> {
     /// The functions with a `super(…)` call, with the variable holding
     /// their class (see `Function::fields`).
     super_fns: Vec<(Name, usize)>,
+    /// The object literals that are errors unless destructuring patterns
+    /// (`{a = 1}`, ECMA-262 13.2.5.1's CoverInitializedName; `__proto__:`
+    /// twice, 13.2.5.1): each one's position, and its error's. Those that
+    /// `to_pattern` doesn't make patterns are reported at the end.
+    covers: std::cell::RefCell<Vec<(Pos, Pos, &'static str)>>,
+    /// What made the expression the last `binary` returned, not in
+    /// parentheses: `&&` or `||` (1), `??` (2), else 0.
+    binary_top: u8,
     /// The classes (their constructors' variables) whose derived
     /// constructor has a direct `eval`, which may call `super()`: their
     /// fields' function, made even if empty, the `eval`'s code calls.
@@ -415,6 +432,14 @@ struct Parser<'t, 'a, 'p> {
     /// derived class's constructor's, see `ast::EVAL_LIVE_THIS`): its
     /// top level's `this` is the caller's binding (`%this`), not a value.
     live_this: bool,
+    /// Direct `eval`'s code in a class field's initializer (or an arrow
+    /// in one, or such code): no `arguments` in it (PerformEval step
+    /// 11.h, `inClassFieldInitializer`).
+    field_eval: bool,
+    /// The functions of class fields' initializers: no `arguments` in
+    /// them (ECMA-262 15.7.1, ContainsArguments), as in static blocks,
+    /// nor in a direct `eval`'s code in them (see `Program::initializers`).
+    initializers: Vec<usize>,
     /// The statement lists being parsed that may have `using` declarations
     /// (a block's, a function body's: not a `case`'s, nor the script's,
     /// which have none here), and what their disposal needs.
@@ -508,6 +533,7 @@ impl<'a> Parser<'_, 'a, '_> {
     /// expression's text moves out: no token is read again, but for its
     /// kind in an error message.
     fn bump(&mut self) -> Tok {
+        self.check_legacy();
         let t = match &mut self.toks[self.i].tok {
             Tok::Str(s) if !self.keep => Tok::Str(std::mem::take(s)),
             Tok::RegExp(r) if !self.keep => Tok::RegExp(std::mem::take(r)),
@@ -519,17 +545,40 @@ impl<'a> Parser<'_, 'a, '_> {
         t
     }
 
+    /// A legacy octal literal or escape in strict code (the current token):
+    /// an error, reported at the end (ECMA-262 12.9.3.1, 12.9.4.1).
+    #[inline(always)]
+    fn check_legacy(&mut self) {
+        if self.toks[self.i].legacy {
+            self.legacy_token();
+        }
+    }
+
+    /// [`Parser::check_legacy`]'s rare case: a legacy token.
+    #[cold]
+    #[inline(never)]
+    fn legacy_token(&mut self) {
+        if self.strict() && self.redeclared.is_none() {
+            let pos = self.toks[self.i].pos;
+            self.redeclared = Some((pos, "a legacy octal literal or escape in strict code".into()));
+        }
+    }
+
     /// The next token, without the current one's copy that `bump` returns.
+    #[inline(always)]
     fn advance(&mut self) {
+        self.check_legacy();
         if self.i + 1 < self.toks.len() {
             self.i += 1;
         }
     }
 
+    #[inline(always)]
     fn is(&self, p: &str) -> bool {
         matches!(self.peek(), Tok::Punct(q) | Tok::Keyword(q) if *q == p)
     }
 
+    #[inline(always)]
     fn eat(&mut self, p: &str) -> bool {
         let yes = self.is(p);
         if yes {
@@ -1754,6 +1803,10 @@ impl<'a> Parser<'_, 'a, '_> {
                 Pattern::Array(elems, rest)
             }
             ExprKind::Object(ps, _) => {
+                // (A pattern: not an object literal's error.)
+                if !self.covers.borrow().is_empty() {
+                    self.covers.borrow_mut().retain(|c| c.0 != e.pos);
+                }
                 let mut props = Vec::new();
                 let mut rest = None;
                 for (i, (k, v)) in ps.iter().enumerate() {
@@ -2381,6 +2434,11 @@ impl<'a> Parser<'_, 'a, '_> {
         let mut var_level = None;
         loop {
             let t = &self.toks[self.i];
+            // (A legacy octal literal: an error if the code is strict,
+            // which parsing it in full tells.)
+            if t.legacy {
+                return None;
+            }
             if t.newline_before && var_level == Some(level) {
                 var_level = None;
             }
@@ -2663,21 +2721,37 @@ impl<'a> Parser<'_, 'a, '_> {
     /// Binary operators binding tighter than `min`.
     fn binary(&mut self, min: u8, no_in: bool) -> R<Expr<'a>> {
         let mut l = self.unary()?;
+        // (What made `l` here, not in parentheses: `&&` or `||` (1), `??`
+        // (2), another operator or none (0); as `binary_top` tells of a
+        // call's.)
+        let mut top = 0;
+        let logic = |op: &Bin| match op {
+            Bin::And | Bin::Or => 1,
+            Bin::Nullish => 2,
+            Bin::Op(_) => 0,
+        };
         loop {
-            let Some((prec, op)) = binary_op(self.peek()) else {
+            let next = binary_op(self.peek()).filter(|(prec, op)| {
+                self.arrow_end != self.i && *prec > min && !(no_in && matches!(op, Bin::Op(BinOp::In)))
+            });
+            let Some((prec, op)) = next else {
+                self.binary_top = top;
                 return Ok(l);
             };
-            if self.arrow_end == self.i {
-                return Ok(l);
-            }
-            if prec <= min || (no_in && matches!(op, Bin::Op(BinOp::In))) {
-                return Ok(l);
-            }
             let pos = self.pos();
             self.advance();
             // `**` is right-associative.
             let rmin = if matches!(op, Bin::Op(BinOp::Exp)) { prec - 1 } else { prec };
             let r = self.binary(rmin, no_in)?;
+            // (`??` mixed with `&&` or `||` without parentheses: ECMA-262
+            // 13.13, a CoalesceExpression's operands are
+            // BitwiseORExpressions.)
+            let this = logic(&op);
+            let rtop = std::mem::take(&mut self.binary_top);
+            if this != 0 && (top | rtop) & (3 - this) != 0 {
+                return Err(Error::new(pos as usize, "`??` mixed with `&&` or `||` without parentheses".into()));
+            }
+            top = if this != 0 { this } else { 0 };
             // `#x in o`: whether `o` has the private name.
             if let (Bin::Op(BinOp::In), ExprKind::Ident(n)) = (&op, &l.kind)
                 && n.starts_with('#')
@@ -3168,6 +3242,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 let mut props: Vec<(PropKey<'a>, Expr<'a>)> = Vec::new();
                 let uses = self.home_uses;
                 let mut home: Option<Name> = None;
+                let mut proto = false;
                 while !self.eat("}") {
                     let ppos = self.pos();
                     // `...e`: its own enumerable properties copied.
@@ -3241,6 +3316,11 @@ impl<'a> Parser<'_, 'a, '_> {
                             let mut v = Expr { kind, pos: ppos };
                             // `{a = 1}`: only as a pattern (see `to_pattern`).
                             if self.eat("=") {
+                                self.covers.borrow_mut().push((
+                                    pos,
+                                    ppos,
+                                    "a shorthand property's `=` outside a pattern",
+                                ));
                                 let d = self.assignment(false)?;
                                 self.infer_name(&d, &n);
                                 v = Expr {
@@ -3258,6 +3338,16 @@ impl<'a> Parser<'_, 'a, '_> {
                                 props.push((proto_own(key, ppos), Expr { kind: ExprKind::Function(f), pos: ppos }));
                             } else {
                                 self.expect(":")?;
+                                if matches!(&key, PropKey::Name(k) if &**k == "__proto__") {
+                                    if proto {
+                                        self.covers.borrow_mut().push((
+                                            pos,
+                                            ppos,
+                                            "`__proto__` twice in an object literal",
+                                        ));
+                                    }
+                                    proto = true;
+                                }
                                 let v = self.assignment(false)?;
                                 // (`__proto__: v` sets the prototype: no name.)
                                 if let PropKey::Name(k) = &key
@@ -3377,6 +3467,13 @@ impl<'a> Parser<'_, 'a, '_> {
             let k = self.non_arrow();
             if !self.functions[k].module {
                 self.functions[k].uses_arguments = true;
+            }
+            // (None in a class field's initializer or a static block, and
+            // in a direct `eval`'s code in one.)
+            let initializer = self.initializers.contains(&k) || self.static_blocks.contains(&k);
+            if (initializer || k == 0 && self.field_eval) && self.redeclared.is_none() {
+                let pos = self.toks[self.i.saturating_sub(1)].pos;
+                self.redeclared = Some((pos, "`arguments` in a class field's initializer or a static block".into()));
             }
         }
         self.note_catch_ref(&name);
@@ -4021,6 +4118,7 @@ impl<'a> Parser<'_, 'a, '_> {
                         if !is_static {
                             fields_fn = Some(f);
                         }
+                        self.initializers.push(f);
                         f
                     }
                 };

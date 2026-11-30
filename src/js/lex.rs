@@ -282,6 +282,10 @@ pub struct Token {
     /// A `(` whose `)` is followed by `=>` on its line: an arrow
     /// function's parameters.
     pub arrow: bool,
+    /// A number or string literal of Annex B's, not in strict code: a
+    /// legacy octal (or non-octal decimal, `08`) integer, a string with
+    /// a legacy octal escape (or `\8`, `\9`).
+    pub legacy: bool,
 }
 
 /// The reserved words.
@@ -389,6 +393,7 @@ pub fn lex_source(src: &Source, module: bool) -> Result<Vec<Token>, Error> {
     let mut braces: Vec<u8> = Vec::new();
     let mut closed_expression = false;
     let mut escaped = false;
+    let mut legacy = false;
     let mut lexical = false;
     // The tokens of the `(`s open, and of the last one closed.
     let mut parens: Vec<usize> = Vec::new();
@@ -463,13 +468,15 @@ pub fn lex_source(src: &Source, module: bool) -> Result<Vec<Token>, Error> {
                 Tok::BigInt(digits.into())
             } else {
                 let (v, n) = number(&src[i..]).ok_or_else(|| err("bad number"))?;
+                legacy = c == b'0' && b.get(i + 1).is_some_and(u8::is_ascii_digit);
                 i += n;
                 Tok::Num(v)
             }
         } else if c == b'"' || c == b'\'' {
-            let (s, n) = string(&src[i..], units).ok_or_else(|| err("unterminated string"))?;
             // (Escapes in it: then not a directive, `"use strict"`.)
-            escaped = src[i..i + n].contains('\\');
+            let (s, n, esc) = string(&src[i..], units).ok_or_else(|| err("unterminated string"))?;
+            escaped = esc != 0;
+            legacy = esc == ESCAPE_LEGACY;
             i += n;
             if too_long(&s) {
                 return Err(err("Invalid string length"));
@@ -608,6 +615,7 @@ pub fn lex_source(src: &Source, module: bool) -> Result<Vec<Token>, Error> {
             newline_before: std::mem::take(&mut newline),
             escaped: std::mem::take(&mut escaped),
             arrow: false,
+            legacy: std::mem::take(&mut legacy),
         });
     }
     toks.push(Token {
@@ -617,9 +625,17 @@ pub fn lex_source(src: &Source, module: bool) -> Result<Vec<Token>, Error> {
         // (On the end: whether `let`, `const` or `class` appear.)
         escaped: lexical,
         arrow: false,
+        legacy: false,
     });
     Ok(toks)
 }
+
+/// What [`escape`] found, and what [`string`]'s escapes are, as bits:
+/// an escape (valid), and a legacy octal one (`\1`, `\00`, `\08`…) or a
+/// non-octal decimal one (`\8`, `\9`), not in strict code (ECMA-262
+/// 12.9.4.1). None (0): no escape, or [`escape`]'s invalid one.
+const ESCAPE_OK: u8 = 1;
+const ESCAPE_LEGACY: u8 = 2 | ESCAPE_OK;
 
 /// Whether a `/` after the tokens `toks` divides, else starts a regular
 /// expression: after what ends an expression (a property name too: `o.if
@@ -919,8 +935,8 @@ fn separated(s: &str) -> bool {
 }
 
 /// A string literal at the start of `s` (source code, a string's code
-/// units if `units`: see [`Source`]): its value and length.
-fn string(s: &str, units_source: bool) -> Option<(String, usize)> {
+/// units if `units`: see [`Source`]): its value, length, and escapes.
+fn string(s: &str, units_source: bool) -> Option<(String, usize, u8)> {
     let b = s.as_bytes();
     let quote = b[0];
     // Mostly no escapes: the text as is (unless a file's has a character
@@ -931,7 +947,7 @@ fn string(s: &str, units_source: bool) -> Option<(String, usize)> {
     {
         let t = &s[1..1 + k];
         if units_source || !(t.bytes().any(|c| c >= 0xEF) && t.chars().any(|c| escaped(c as u32))) {
-            return Some((t.to_string(), k + 2));
+            return Some((t.to_string(), k + 2, 0));
         }
     }
     // With escapes: the runs between them copied at once, straight into
@@ -941,6 +957,8 @@ fn string(s: &str, units_source: bool) -> Option<(String, usize)> {
     let mut out = String::new();
     let (mut units, mut high) = (Vec::with_capacity(2), None::<u16>);
     let mut i = 1;
+    // (`ESCAPE_OK` and `ESCAPE_LEGACY` bits.)
+    let mut escapes = 0;
     loop {
         let k = b[i..].iter().position(|&c| c == quote || c == b'\\' || c == b'\n' || c == b'\r')?;
         if k > 0 {
@@ -968,14 +986,15 @@ fn string(s: &str, units_source: bool) -> Option<(String, usize)> {
                 if let Some(h) = high.take() {
                     out.push(lone(h));
                 }
-                return Some((out, i + 1));
+                return Some((out, i + 1, escapes));
             }
             b'\\' => {
                 units.clear();
-                let (ok, n) = escape(s, i, &mut units, units_source);
-                if !ok {
+                let (found, n) = escape(s, i, &mut units, units_source);
+                if found == 0 {
                     return None;
                 }
+                escapes |= found;
                 i += n;
                 units.iter().for_each(|&u| push_unit(&mut out, &mut high, u));
             }
@@ -1011,13 +1030,13 @@ fn push_unit(out: &mut String, high: &mut Option<u16>, u: u16) {
 }
 
 /// The escape sequence at `s[i..]` (at its `\`): its code units onto
-/// `out`, whether it's valid, and its length (an invalid one's up to
-/// where it goes wrong, at least 2). `units`: `s` is a string's code
-/// units (see [`Source`]).
-fn escape(s: &str, i: usize, out: &mut Vec<u16>, units: bool) -> (bool, usize) {
+/// `out`, what it is (`ESCAPE_OK`, `ESCAPE_LEGACY`, or 0: invalid), and
+/// its length (an invalid one's up to where it goes wrong, at least 2).
+/// `units`: `s` is a string's code units (see [`Source`]).
+fn escape(s: &str, i: usize, out: &mut Vec<u16>, units: bool) -> (u8, usize) {
     let b = s.as_bytes();
     let Some(&e) = b.get(i + 1) else {
-        return (false, 1);
+        return (0, 1);
     };
     let unit = |out: &mut Vec<u16>, u: u16| out.push(u);
     match e {
@@ -1037,7 +1056,9 @@ fn escape(s: &str, i: usize, out: &mut Vec<u16>, units: bool) -> (bool, usize) {
                 n += 1;
             }
             unit(out, v as u16);
-            return (true, n);
+            // (Not `\0` alone: a legacy octal escape.)
+            let legacy = e != b'0' || b.get(i + 2).is_some_and(u8::is_ascii_digit);
+            return (if legacy { ESCAPE_LEGACY } else { ESCAPE_OK }, n);
         }
         b'x' => {
             let v = s
@@ -1046,15 +1067,15 @@ fn escape(s: &str, i: usize, out: &mut Vec<u16>, units: bool) -> (bool, usize) {
             match v {
                 Some(v) => {
                     unit(out, v as u16);
-                    return (true, 4);
+                    return (ESCAPE_OK, 4);
                 }
-                None => return (false, 2),
+                None => return (0, 2),
             }
         }
         b'u' => {
             if b.get(i + 2) == Some(&b'{') {
                 let Some(end) = s[i + 3..].find('}') else {
-                    return (false, 2);
+                    return (0, 2);
                 };
                 let h = &s[i + 3..i + 3 + end];
                 match u32::from_str_radix(h, 16) {
@@ -1066,9 +1087,9 @@ fn escape(s: &str, i: usize, out: &mut Vec<u16>, units: bool) -> (bool, usize) {
                         } else {
                             unit(out, v as u16);
                         }
-                        return (true, end + 4);
+                        return (ESCAPE_OK, end + 4);
                     }
-                    _ => return (false, 2),
+                    _ => return (0, 2),
                 }
             }
             let v = s
@@ -1078,27 +1099,34 @@ fn escape(s: &str, i: usize, out: &mut Vec<u16>, units: bool) -> (bool, usize) {
             match v {
                 Some(v) => {
                     unit(out, v as u16);
-                    return (true, 6);
+                    return (ESCAPE_OK, 6);
                 }
-                None => return (false, 2),
+                None => return (0, 2),
             }
         }
         // A line continuation.
         b'\r' => {
-            return (true, if b.get(i + 2) == Some(&b'\n') { 3 } else { 2 });
+            return (ESCAPE_OK, if b.get(i + 2) == Some(&b'\n') { 3 } else { 2 });
         }
         b'\n' => {}
+        // A non-octal decimal escape (not in strict code).
+        b'8' | b'9' => {
+            unit(out, e as u16);
+            return (ESCAPE_LEGACY, 2);
+        }
+        // (Mostly `\"`, `\'`, `\\`: the character itself.)
+        0..0x80 => unit(out, e as u16),
         _ => {
             let ch = s[i + 1..].chars().next().unwrap();
             if ch == '\u{2028}' || ch == '\u{2029}' {
-                return (true, 1 + ch.len_utf8());
+                return (ESCAPE_OK, 1 + ch.len_utf8());
             }
             // (A source character: a lone surrogate's unit, or an
             // `ESCAPE`d one's.)
-            return (true, 1 + source_char(&s[i + 1..], out, units));
+            return (ESCAPE_OK, 1 + source_char(&s[i + 1..], out, units));
         }
     }
-    (true, 2)
+    (ESCAPE_OK, 2)
 }
 
 /// A template literal's piece at the start of `s` (past its `` ` `` or
@@ -1122,11 +1150,10 @@ fn template(s: &str, units_source: bool) -> Option<(TemplatePart, usize)> {
             }
             b'\\' => {
                 let mut units = Vec::new();
-                let (ok, n) = escape(s, i, &mut units, units_source);
-                // (`\0` followed by a digit, or an octal escape: invalid.)
-                let octal = b.get(i + 1).is_some_and(|d| d.is_ascii_digit())
-                    && !(b[i + 1] == b'0' && !b.get(i + 2).is_some_and(|d| d.is_ascii_digit()));
-                if !ok || octal {
+                let (found, n) = escape(s, i, &mut units, units_source);
+                // (`\0` followed by a digit, an octal escape, `\8`, `\9`:
+                // invalid.)
+                if found != ESCAPE_OK {
                     cooked = None;
                 } else if let Some(c) = &mut cooked {
                     c.extend_from_slice(&units);

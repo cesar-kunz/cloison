@@ -61,10 +61,16 @@ pub struct Program<'a> {
     /// among the bindings it sees (see `ast::EVAL_LIVE_THIS`), which an
     /// `eval` in it passes on.
     pub eval_live_this: bool,
+    /// Direct `eval`'s code in a class field's initializer (see
+    /// `ast::EVAL_FIELD`).
+    pub eval_field: bool,
     /// A lazily compiled function's: the upvalues that are an enclosing
     /// named function expression's own name (`asm::LazyFn::own_names`),
     /// parameters of the wrapper `js::compile_lazy` makes, but immutable.
     pub own_names: Vec<Name>,
+    /// The functions of class fields' initializers (a direct `eval` in
+    /// one, or in an arrow in one, is `ast::EVAL_FIELD`).
+    pub initializers: Vec<usize>,
     /// By function, whether it or a function nested in it refers to its
     /// name: `codegen::own_name`'s, worked out once for them all.
     pub names_used: std::cell::OnceCell<Vec<bool>>,
@@ -373,6 +379,9 @@ pub const EVAL_HOME: u8 = 16;
 /// the `eval`'s code reads the binding, `%this`, among those it sees,
 /// not the value it had at the call: its arrows see it bound later.)
 pub const EVAL_LIVE_THIS: u8 = 32;
+/// (And the caller is a class field's initializer, or an arrow in one, or
+/// such code: no `arguments` in its code, PerformEval step 11.h.)
+pub const EVAL_FIELD: u8 = 64;
 /// The binding a direct `eval` in a method sees the method's home object
 /// by (see `Parser::super_expr`).
 pub const EVAL_HOME_BINDING: &str = "%home";

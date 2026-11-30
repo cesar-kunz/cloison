@@ -6390,7 +6390,8 @@ impl<'a> Gen<'a> {
                     EVAL_LIVE_THIS
                 } else {
                     0
-                };
+                }
+                | if self.p.initializers.contains(&k) || (k == 0 && self.p.eval_field) { EVAL_FIELD } else { 0 };
             self.emit(Op::LdaSmi, &[Arg::Imm(flags as i32)]);
             self.star(strict);
             let params = self.alloc(pos)?;

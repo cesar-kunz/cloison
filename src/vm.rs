@@ -660,8 +660,9 @@ pub(crate) enum EvalPlace {
     /// around it, whether it is a script's (its scope object the global
     /// object), whether the caller has a home object (a method's, for
     /// `super.x`), and whether its code reads the caller's `this` binding
-    /// (`ast::EVAL_LIVE_THIS`).
-    Direct { strict: bool, new_target: bool, chain: EvalChain, global: bool, home: bool, live_this: bool },
+    /// (`ast::EVAL_LIVE_THIS`), and whether it is in a class field's
+    /// initializer (`ast::EVAL_FIELD`).
+    Direct { strict: bool, new_target: bool, chain: EvalChain, global: bool, home: bool, live_this: bool, field: bool },
     /// A direct one's compiled for its site's bindings (see
     /// `intrinsics::direct_eval_bound`): as `Direct`, the site (a number
     /// of its own: its bindings' names, kinds and upvalues are the code's,

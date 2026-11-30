@@ -620,7 +620,9 @@ fn time_part(t: f64) -> String {
 /// `TimeZoneString(tv)`: `+0200 (CEST)` for the zone at UTC time `tv`.
 fn zone_part(tv: f64) -> String {
     let (off, name) = local_tza(tv);
-    let minutes = (off / MS_PER_MINUTE).abs().round();
+    // (TimeZoneString: the hours and minutes of abs(offset), its seconds
+    // dropped, as an offset of local mean time has some.)
+    let minutes = (off / MS_PER_MINUTE).abs().floor();
     let s = format!("{}{:02}{:02}", if off < 0.0 { "-" } else { "+" }, (minutes / 60.0).floor(), minutes % 60.0);
     if name.is_empty() { s } else { format!("{s} ({name})") }
 }

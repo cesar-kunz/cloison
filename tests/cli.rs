@@ -194,6 +194,25 @@ fn local_times_in_zone_transitions() {
     }
 }
 
+/// TimeZoneString (ES2025 21.4.4.41.3) shows the hours and minutes of
+/// abs(offset), its seconds dropped: St John's local mean time,
+/// -3:30:52, is GMT-0330, not rounded to -0331. (The zone's name
+/// in parentheses is implementation-defined.)
+#[test]
+fn date_strings_truncate_a_sub_minute_offset() {
+    let zone = "America/St_Johns";
+    if !std::path::Path::new("/usr/share/zoneinfo").join(zone).exists() {
+        return;
+    }
+    let src = "var s = new Date(-3e12).toString(); print(s.slice(0, s.indexOf(' (')), new Date(-3e12).toTimeString().slice(0, 17))";
+    let out = cloison("tz-sub-minute", src).env("TZ", zone).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Mon Dec 07 1874 15:09:08 GMT-0330 15:09:08 GMT-0330\nundefined\n"
+    );
+}
+
 /// A grow of buffer `i` by one agent, seen through its length by a second
 /// (`byteLength`), which then stores `i + 1` to a flag a third (the main
 /// agent) loads: the grow happens before what follows the load there,

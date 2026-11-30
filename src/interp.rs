@@ -4314,6 +4314,14 @@ unsafe fn to_primitive_object(vm: &mut Vm, v: Value, hint: u8) -> Value {
                 // (Another realm's: run there.)
                 // (`m`, maybe a getter's only, rooted while it runs.)
                 Class::Native if !vm.realms.is_empty() => vm.rooted(&[m], |vm| vm.call_other(m, v, &[])),
+                // (Called directly, not through `Vm::call_own`: its stack
+                // check here. A native converting its `this` again, an
+                // object whose `toString` is `String.prototype.at`, or an
+                // error whose `message` is itself, recurses through here
+                // alone.)
+                Class::Native if native_stack_exhausted(vm) => {
+                    Err(Error::range_error("Maximum call stack size exceeded"))
+                }
                 Class::Native => vm.rooted(&[m], |vm| {
                     vm.callee = as_object(m);
                     let native = (*Obj::of(m).code()).native.unwrap();

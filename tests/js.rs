@@ -301,6 +301,41 @@ q.then(() => { globalThis.out = log.join(", "); });
     );
 }
 
+/// An async generator's `next()` called from a `then` getter its own
+/// result's resolution reads (AsyncGeneratorCompleteStep, the generator
+/// still executing) is queued; the yield then goes on at once with the
+/// next request queued (AsyncGeneratorYield step 11), after the
+/// resolved request's reaction was queued. Expected value from
+/// SpiderMonkey and JavaScriptCore; V8 runs the reactions later.
+#[test]
+fn async_generator_next_from_a_then_getter_is_queued() {
+    let src = r#"
+var log = [];
+var g;
+async function* gen() {
+  for (let i = 0; i < 10; i++) { log.push("y" + i); yield i; }
+}
+g = gen();
+var hits = 0;
+Object.defineProperty(Object.prototype, "then", { get() {
+  if (this && "done" in this && hits < 2) {
+    hits++;
+    log.push("then-of:" + this.value);
+    g.next("from-then" + hits).then(r => log.push("re" + hits + ":" + r.value));
+  }
+  return undefined;
+}, configurable: true });
+g.next("a").then(r => log.push("A:" + r.value));
+g.next("b").then(r => log.push("B:" + r.value));
+log.push("sync-end");
+Promise.resolve().then(() => 0).then(() => 0).then(() => 0).then(() => 0).then(() => {
+  delete Object.prototype.then;
+  g.next().then(r => { log.push("last:" + r.value); globalThis.out = log.join(" "); });
+});
+"#;
+    assert_eq!(out_after_jobs(src), "y0 sync-end then-of:0 y1 A:0 then-of:1 y2 B:1 y3 re2:2 re2:3 y4 last:4");
+}
+
 /// An async generator's `return(v)` awaits `v`: done or not started,
 /// the result's value is what it settles to (a rejection rejects); at a
 /// `yield`, a rejection is thrown there, and through `yield*` it's a

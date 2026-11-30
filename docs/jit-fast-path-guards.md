@@ -211,7 +211,10 @@ Each with its test in `tests/scripts/`:
   too). "Keep an attributed element's array off fast stores";
   `a_far_array_made_dense_keeps_its_accessor_element.js`.
 
-Left fragile, not wrong: `drop_callee_load`'s `exit_const` for
-`X.push.call(a, v)` checks that the `call` method's register is dead, not
-the dropped one's; it holds because the drop requires only moves after
-the `Star`, which the `.call` load never follows.
+- Fragile, not wrong: for `X.push.call(a, v)`, `drop_callee_load` (and
+  `drop_setup`, `inline_poly`'s fused load) checked that the `call`
+  method's register was dead after the call, not the dropped callee's.
+  It held only because the drop requires only moves after the `Star`,
+  which the `.call` load never follows. They check the callee's own
+  register now. "Check the dropped callee's register";
+  `a_dropped_callee_load_through_call_is_restored.js`.

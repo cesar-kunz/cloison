@@ -14807,6 +14807,10 @@ impl Lowering<'_> {
                 _ => Vec::new(),
             };
             let origin = (code_key, i.pc);
+            // The callee's register as the bytecode numbers it, for
+            // `dead_after`: the one a dropped load of the callee leaves
+            // unwritten, `f`'s below for `f.call(…)`, not `call`'s.
+            let mut callee_reg = orig.reg;
             // `f.call(that, …args)` (see `vm::VIA_CALL`): a guard that the
             // callee is `Function.prototype.call`, then a call of `f`, the
             // window one register on.
@@ -14821,6 +14825,7 @@ impl Lowering<'_> {
                     }
                     i.reg = i.reg2;
                     i.reg2 += 1;
+                    callee_reg = orig.reg2;
                     // `X.call(this, …)` passes the caller's `this`, never
                     // `undefined` or `null` in sloppy mode (a strict
                     // caller's may be).
@@ -14879,7 +14884,7 @@ impl Lowering<'_> {
                         let mut guard = synth(Op::Nop, i.reg, frame, i.pc);
                         guard.guard = fo as u64;
                         self.push(guard, Prop::None);
-                    } else if self.dead_after(f.code, k, orig.reg) && self.drop_callee_load(frame, i.reg) {
+                    } else if self.dead_after(f.code, k, callee_reg) && self.drop_callee_load(frame, i.reg) {
                         i.exit_const = crate::object::object_value(fo).to_bits();
                     }
                     if native != 2 && !stored {
@@ -15021,14 +15026,14 @@ impl Lowering<'_> {
                 }
                 Op::Call | Op::CallUndefined if self.inline_targets(frame, &i, depth).len() > 1 => {
                     let fos = self.inline_targets(frame, &i, depth);
-                    let dead = self.dead_after(f.code, k, orig.reg);
+                    let dead = self.dead_after(f.code, k, callee_reg);
                     self.inline_poly(frame, &i, &fos, depth, dead);
                 }
                 Op::Call | Op::CallUndefined if self.inline_target(frame, &i, depth).is_some() => {
                     let callee = self.inline_target(frame, &i, depth).unwrap();
                     let fwd = self.fwd.clone();
                     let guard = self.inline(frame, &i, callee, depth);
-                    self.drop_setup(frame, k, orig.reg, &i, guard, callee, &fwd);
+                    self.drop_setup(frame, k, callee_reg, &i, guard, callee, &fwd);
                 }
                 Op::Construct if self.inline_ctor(frame, &i, depth).is_some() => {
                     let callee = self.inline_ctor(frame, &i, depth).unwrap();

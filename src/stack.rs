@@ -72,6 +72,14 @@ pub(crate) fn end() -> usize {
     }
 }
 
+/// Whether less than `bytes` more than [`RESERVE`] of this thread's stack
+/// is left: for a recursion whose depth is known before it starts.
+#[inline]
+pub(crate) fn low_by(bytes: usize) -> bool {
+    let here = 0u8;
+    (&raw const here as usize).saturating_sub(bytes) < end().saturating_add(RESERVE)
+}
+
 /// Whether less than [`RESERVE`] of this thread's stack is left.
 #[inline]
 pub(crate) fn low() -> bool {

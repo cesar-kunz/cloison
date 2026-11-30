@@ -4008,6 +4008,10 @@ impl<'a> Parser<'_, 'a, '_> {
 
     /// After `class` and its name (if any): the class. Its code is strict.
     fn class(&mut self, name: Option<Name>, pos: Pos) -> R<Class<'a>> {
+        // (A heritage is a left-hand-side expression, which a class may
+        // be: `class extends class extends …` nests through no other
+        // check.)
+        self.deep()?;
         let outer_strict = std::mem::replace(&mut self.functions[self.current].strict, true);
         let key = self.i;
         self.push_scope(key, false, false);

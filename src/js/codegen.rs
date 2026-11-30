@@ -109,6 +109,7 @@ fn generate_from<'p>(
     lazy: Option<(usize, &Rc<str>, &dyn Fn(Pos) -> Pos, &'p [Rc<str>])>,
     src: &super::lex::Source,
 ) -> Result<(Module, Vec<&'p str>), Error> {
+    check_depth(p, src.as_str().len())?;
     // (By function, how its loops' variables are spilled: see
     // `generate_with`. Each function's first refusal.)
     let mut spilled: HashMap<usize, Spill> = HashMap::default();
@@ -145,6 +146,194 @@ fn generate_from<'p>(
         }
         if let Some(i) = failed {
             return Err(refused.remove(&i).expect("its first refusal"));
+        }
+    }
+}
+
+/// Native stack the walks over a function's body take a level of its
+/// nesting, at most (`expr_names`, `assigns`, `for_each_expr`…: 64
+/// bytes measured in a release build, a debug build's frames larger).
+const WALK_COST: usize = if cfg!(debug_assertions) { 1024 } else { 128 };
+
+/// An error if `p`'s statements and expressions nest deeper than the
+/// native stack left here lets the walks over them recurse (see
+/// [`WALK_COST`]), `text` the length of its source.
+///
+/// The parser checks the stack as it recurses, so what it parses by
+/// recursing nests no deeper than the stack allowed it; but it parses a
+/// chain in a loop (`a + b + …`, `a.b.c…`, `f()()…`, `a, b, …`), which
+/// then nests as deep as it is long: the walks before a function's code
+/// (which check nothing) overflowed on a chain of a million. The code's
+/// own generation checks as it goes (see [`deep`]); its frames, larger,
+/// reach its limit first: no program it compiled is refused here.
+fn check_depth(p: &Program, text: usize) -> R<()> {
+    // (A level of nesting takes a source character or more, give or take
+    // the parser's own nodes: a program too short to nest that deep
+    // isn't walked.)
+    if !crate::stack::low_by(text.saturating_mul(2 * WALK_COST)) {
+        return Ok(());
+    }
+    let (mut deepest, mut at) = (0, 0);
+    let mut work: Vec<(Node, usize)> = Vec::new();
+    let mut kids = Vec::new();
+    for f in &p.functions {
+        work.extend(f.body.iter().map(|s| (Node::S(s), 1)));
+        while let Some((n, d)) = work.pop() {
+            if d > deepest {
+                deepest = d;
+                at = match n {
+                    Node::E(e) => e.pos,
+                    Node::S(s) => s.pos,
+                    Node::P(_) => at,
+                };
+            }
+            n.children(&mut kids);
+            work.extend(kids.drain(..).map(|k| (k, d + 1)));
+        }
+    }
+    if crate::stack::low_by(deepest.saturating_mul(WALK_COST)) {
+        return Err(Error::new(at as usize, "too deeply nested".into()));
+    }
+    Ok(())
+}
+
+/// A node of a function's body, for [`check_depth`].
+#[derive(Clone, Copy)]
+enum Node<'b, 'a> {
+    E(&'b Expr<'a>),
+    S(&'b Stmt<'a>),
+    P(&'b Pattern<'a>),
+}
+
+impl<'b, 'a> Node<'b, 'a> {
+    /// Its children (not nested functions': theirs are bodies of their
+    /// own), into `out`.
+    fn children(self, out: &mut Vec<Node<'b, 'a>>) {
+        use ExprKind as X;
+        use StmtKind as S;
+        let decls = |ds: &'b [(Name, Option<Expr<'a>>)], out: &mut Vec<Node<'b, 'a>>| {
+            out.extend(ds.iter().filter_map(|(_, e)| e.as_ref()).map(Node::E))
+        };
+        let stmts = |ss: &'b [Stmt<'a>], out: &mut Vec<Node<'b, 'a>>| out.extend(ss.iter().map(Node::S));
+        let exprs = |es: &'b [Expr<'a>], out: &mut Vec<Node<'b, 'a>>| out.extend(es.iter().map(Node::E));
+        match self {
+            Node::E(e) => match &e.kind {
+                X::Num(_)
+                | X::Str(_)
+                | X::Bool(_)
+                | X::Null
+                | X::Ident(_)
+                | X::This
+                | X::Hole
+                | X::TemplateObject(_)
+                | X::Function(_)
+                | X::RegExp(_)
+                | X::Accessor(..)
+                | X::Bound => {}
+                X::Array(es) | X::Template(_, es) | X::Intrinsic(_, es) | X::SuperCall(_, es) => exprs(es, out),
+                X::Object(ps, _) => {
+                    for (k, v) in ps {
+                        if let PropKey::Computed(k) = k {
+                            out.push(Node::E(k));
+                        }
+                        out.push(Node::E(v));
+                    }
+                }
+                X::Class(c) => {
+                    out.extend(c.heritage.iter().map(Node::E));
+                    for m in &c.members {
+                        if let PropKey::Computed(k) = &m.key {
+                            out.push(Node::E(k));
+                        }
+                    }
+                }
+                X::Yield(x, _) => out.extend(x.iter().map(|x| Node::E(x))),
+                X::Spread(x)
+                | X::Await(x)
+                | X::Member(x, _)
+                | X::Unary(_, x)
+                | X::Update(x, ..)
+                | X::Chain(x)
+                | X::Optional(x) => out.push(Node::E(x)),
+                X::SuperMember(_, a, b)
+                | X::Index(a, b)
+                | X::Binary(_, a, b)
+                | X::Logical(_, a, b)
+                | X::Nullish(a, b)
+                | X::Assign(_, a, b)
+                | X::LogicalAssign(_, a, b)
+                | X::Comma(a, b) => out.extend([Node::E(a), Node::E(b)]),
+                X::Cond(a, b, c) => out.extend([Node::E(a), Node::E(b), Node::E(c)]),
+                X::Destructure(pt, v, _) => out.extend([Node::P(pt), Node::E(v)]),
+                X::Call(f, args) | X::New(f, args) => {
+                    out.push(Node::E(f));
+                    exprs(args, out);
+                }
+            },
+            Node::S(s) => match &s.kind {
+                S::Function(_) | S::Break(_) | S::Continue(_) | S::Empty => {}
+                S::Var(ds) | S::Lexical(_, ds) => decls(ds, out),
+                S::Expr(e) | S::Throw(e) => out.push(Node::E(e)),
+                S::Return(e) => out.extend(e.iter().map(Node::E)),
+                S::If(c, t, f) => {
+                    out.extend([Node::E(c), Node::S(t)]);
+                    out.extend(f.iter().map(|f| Node::S(f)));
+                }
+                S::For { init, test, update, body } => {
+                    match init {
+                        Some(ForInit::Var(ds) | ForInit::Lexical(_, ds)) => decls(ds, out),
+                        Some(ForInit::Expr(e)) => out.push(Node::E(e)),
+                        None => {}
+                    }
+                    out.extend(test.iter().chain(update).map(|e| Node::E(e)));
+                    out.push(Node::S(body));
+                }
+                S::ForIn { object, body, .. } => out.extend([Node::E(object), Node::S(body)]),
+                S::ForOf { target, pattern, iterable, body, .. } => {
+                    out.extend([Node::E(target), Node::E(iterable), Node::S(body)]);
+                    out.extend(pattern.iter().map(|p| Node::P(p)));
+                }
+                S::While(e, b) | S::DoWhile(b, e) | S::With(e, _, b) => out.extend([Node::E(e), Node::S(b)]),
+                S::Try(b, c, f) => {
+                    stmts(b, out);
+                    if let Some((_, c)) = c {
+                        stmts(c, out);
+                    }
+                    if let Some(f) = f {
+                        stmts(f, out);
+                    }
+                }
+                S::Block(b) => stmts(b, out),
+                S::Switch(e, cases) => {
+                    out.push(Node::E(e));
+                    for (t, b) in cases {
+                        out.extend(t.iter().map(Node::E));
+                        stmts(b, out);
+                    }
+                }
+                S::Labeled(_, b) => out.push(Node::S(b)),
+            },
+            Node::P(pt) => match pt {
+                Pattern::Name(_) => {}
+                Pattern::Target(e) => out.push(Node::E(e)),
+                Pattern::Array(es, rest) => {
+                    for (p, d) in es.iter().flatten() {
+                        out.push(Node::P(p));
+                        out.extend(d.iter().map(|d| Node::E(d)));
+                    }
+                    out.extend(rest.iter().map(|r| Node::P(r)));
+                }
+                Pattern::Object(ps, rest) => {
+                    for (k, p, d) in ps {
+                        if let PatKey::Computed(k) = k {
+                            out.push(Node::E(k));
+                        }
+                        out.push(Node::P(p));
+                        out.extend(d.iter().map(|d| Node::E(d)));
+                    }
+                    out.extend(rest.iter().map(|r| Node::P(r)));
+                }
+            },
         }
     }
 }

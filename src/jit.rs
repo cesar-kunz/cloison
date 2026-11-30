@@ -11957,6 +11957,15 @@ enum Version {
 unsafe fn direct_version(site: *const CallSite, this: Ty, args: &[Ty]) -> Version {
     let site = unsafe { &*site };
     let (callee, vm) = (site.callee, site.vm);
+    // Compiling the callee compiles its own direct callees: a chain of
+    // distinct hot functions, each calling the next, nests a compile a
+    // function. Near the thread's stack end (as the front end checks:
+    // not the run's budget for compiled calls, which deep but ordinary
+    // recursion reaches), the callee waits, as one being compiled does,
+    // rather than overflow the stack.
+    if crate::stack::low() {
+        return Version::Busy;
+    }
     let Ok(mut slot) = callee.live().jit.try_borrow_mut() else {
         return Version::Busy;
     };

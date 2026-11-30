@@ -164,6 +164,19 @@ fn make_immutable(vm: &mut Vm, b: Obj) {
     }
 }
 
+/// IsTypedArrayFixedLength: whether typed array `o` neither tracks its
+/// buffer's length nor views a resizable buffer that isn't shared (a
+/// growable shared one only grows).
+pub(crate) fn fixed_length(o: Obj) -> bool {
+    let b = buffer_of(o);
+    !tracks(o) && !(is_resizable(b) && !crate::shared::is_shared(b))
+}
+
+/// Whether typed array `o`'s length follows its buffer's.
+fn tracks(o: Obj) -> bool {
+    unsafe { *Object::aux(o.ptr()) == TRACKING }
+}
+
 /// A view's buffer.
 pub(crate) fn buffer_of(o: Obj) -> Obj {
     unsafe { Obj::from_ptr(o.code() as *mut Object) }
@@ -1843,7 +1856,7 @@ fn typed_subarray(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let k = kind_of(o);
     let begin = offset_of(o) + s * k.size();
     let end = arg(&a, 1);
-    let n = if unsafe { *Object::aux(o.ptr()) } == TRACKING && end.is_undefined() {
+    let n = if tracks(o) && end.is_undefined() {
         None
     } else {
         let e = if end.is_undefined() { len } else { relative(integer(vm, end)?, len) };

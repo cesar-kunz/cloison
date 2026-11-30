@@ -1872,7 +1872,10 @@ fn object_is_extensible(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 
 fn object_seal(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let o = arg(&a, 0);
-    if is_object(o) && crate::proxy::is_proxy(vm, Obj::of(o)) {
+    // (A typed array's elements can't be made non-configurable, and one
+    // whose length may change not non-extensible: SetIntegrityLevel's
+    // steps, which fail there.)
+    if is_object(o) && (crate::proxy::is_proxy(vm, Obj::of(o)) || Obj::of(o).class() == Class::TypedArray) {
         integrity(vm, Obj::of(o), false)?;
         return Ok(o);
     }
@@ -1884,16 +1887,13 @@ fn object_seal(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 
 fn object_freeze(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let o = arg(&a, 0);
-    if is_object(o) && crate::proxy::is_proxy(vm, Obj::of(o)) {
+    // (A typed array: as `object_seal`.)
+    if is_object(o) && (crate::proxy::is_proxy(vm, Obj::of(o)) || Obj::of(o).class() == Class::TypedArray) {
         integrity(vm, Obj::of(o), true)?;
         return Ok(o);
     }
     if is_object(o) {
-        let obj = Obj::of(o);
-        if (obj.class() == Class::TypedArray) && crate::typed::ta_length(obj).unwrap_or(0) > 0 {
-            return Err(Error::type_error("Cannot freeze array buffer views with elements"));
-        }
-        vm.seal(obj, true);
+        vm.seal(Obj::of(o), true);
     }
     Ok(o)
 }

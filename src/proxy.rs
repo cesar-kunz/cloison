@@ -1017,6 +1017,11 @@ pub(crate) fn is_extensible(vm: &mut Vm, o: Obj) -> Result<bool> {
 /// `o.[[PreventExtensions]]()`: whether it now isn't extensible.
 pub(crate) fn prevent_extensions(vm: &mut Vm, o: Obj) -> Result<bool> {
     if !is_proxy(vm, o) {
+        // (TypedArray [[PreventExtensions]]: a typed array whose length
+        // may change can't be fixed.)
+        if o.class() == Class::TypedArray && !crate::typed::fixed_length(o) {
+            return Ok(false);
+        }
         vm.prevent_extensions(o);
         return Ok(true);
     }

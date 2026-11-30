@@ -273,7 +273,8 @@ fn shown_char(s: &str, units: bool) -> String {
 #[derive(Clone, Debug)]
 pub struct Token {
     pub tok: Tok,
-    /// Byte offset of its first character.
+    /// Byte offset of its first character (its end: [`token_end`],
+    /// not kept: a token per 2 bytes of a minified bundle).
     pub pos: u32,
     /// Whether a line break precedes it (for automatic semicolons).
     pub newline_before: bool,
@@ -287,6 +288,11 @@ pub struct Token {
     /// a legacy octal escape (or `\8`, `\9`).
     pub legacy: bool,
 }
+
+// (A bundle's tokens all live at once: a field more, 8 bytes more each,
+// is +9% of a compile's peak memory.)
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Token>() == 32);
 
 /// The reserved words.
 const KEYWORDS: &[&str] = &[
@@ -628,6 +634,54 @@ pub fn lex_source(src: &Source, module: bool) -> Result<Vec<Token>, Error> {
         legacy: false,
     });
     Ok(toks)
+}
+
+/// The byte offset past the last character of token `toks[j]` (not the
+/// last) of source code `src`: tokens keep only where they start. (Not
+/// lexed again by the lexer's helpers, which `lex_source` inlines.)
+pub fn token_end(src: &Source, toks: &[Token], j: usize) -> u32 {
+    let t = &toks[j];
+    // Its text, then what separates it from the next token: white space
+    // and comments, which begin with a space, a line break, `/` or `<`
+    // (`<!--`; `-->` only on a line of its own).
+    let s = &src.as_str()[t.pos as usize..toks[j + 1].pos as usize];
+    let b = s.as_bytes();
+    // Up to the first `quote` (or `${` too) not escaped, at least from
+    // byte 1, past it.
+    let quoted = |quote: u8, template: bool| {
+        let mut k = 1;
+        while k < b.len() && b[k] != quote && !(template && b[k] == b'$' && b.get(k + 1) == Some(&b'{')) {
+            k += if b[k] == b'\\' { 2 } else { 1 };
+        }
+        k + if b.get(k) == Some(&b'$') { 2 } else { 1 }
+    };
+    let n = match &t.tok {
+        Tok::Punct(p) => p.len(),
+        Tok::Str(_) => quoted(b[0], false),
+        Tok::Template(_) => quoted(b'`', true),
+        Tok::RegExp(_) => {
+            let (mut k, mut class) = (1, false);
+            while k < b.len() && (b[k] != b'/' || class) {
+                match b[k] {
+                    b'\\' => k += 1,
+                    b'[' => class = true,
+                    b']' => class = false,
+                    _ => {}
+                }
+                k += 1;
+            }
+            // (Flags but ASCII letters are an early error.)
+            k + 1 + b[(k + 1).min(b.len())..].iter().take_while(|c| c.is_ascii_alphanumeric()).count()
+        }
+        // A number, a word: none of those characters in it.
+        _ => s
+            .char_indices()
+            .find(|&(_, c)| {
+                matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' | '/' | '<' | '\u{feff}') || c.is_whitespace()
+            })
+            .map_or(s.len(), |(k, _)| k),
+    };
+    t.pos + n as u32
 }
 
 /// What [`escape`] found, and what [`string`]'s escapes are, as bits:
@@ -1262,5 +1316,46 @@ mod tests {
         assert!(lex("3in").is_err());
         assert!(lex("a # b").is_err());
         assert!(lex("/* x").is_err());
+    }
+
+    /// [`token_end`]: each token's text lexes as the token alone, and
+    /// what follows it to the next token as nothing (white space and
+    /// comments only), here and in the test scripts.
+    #[test]
+    fn finds_where_tokens_end() {
+        let check = |text: &str| {
+            let Ok(all) = lex(text) else { return 0 };
+            let src = Source::from_text(text);
+            for j in 0..all.len() - 1 {
+                let t = &all[j];
+                let end = token_end(&src, &all, j) as usize;
+                let (pos, next) = (t.pos as usize, all[j + 1].pos as usize);
+                assert!(pos < end && end <= next, "{text}: token {j} {:?} at {pos}: end {end}", t.tok);
+                let gap = lex(&text[end..next]).map(|g| g.len()).ok();
+                assert_eq!(gap, Some(1), "{text}: after token {j} {:?}: {:?}", t.tok, &text[end..next]);
+                // (A template's piece from a `}` lexes as one only after
+                // its `${`, a division only after an operand.)
+                if !matches!(&t.tok, Tok::Template(p) if !p.head) && !matches!(t.tok, Tok::Punct("/" | "/=")) {
+                    let alone = lex(&text[pos..end]).map(|g| g.into_iter().map(|g| g.tok).collect::<Vec<_>>()).ok();
+                    assert_eq!(alone, Some(vec![t.tok.clone(), Tok::Eof]), "{text}: token {j}");
+                }
+            }
+            all.len()
+        };
+        let n = check(concat!(
+            "a\\u0062/*c*/+ \\u{61}b\u{a0}c\u{feff}x\u{2028}\u{e9}t\u{e9}//c\n1e-7<!--c\n.5e+3/ 08.5 0x1F 1_000n ",
+            "010 1..x \"s\\\"\\\n\"/**/'q'//\n`a${1}\\`b${`c`}d$`<!--\n/[/\\]]+\\//gi/2/1 #p\\u0071 ",
+            "this?.5:1 => a>>>=b\n--> c\n x",
+        ));
+        assert!(n > 40, "{n} tokens");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/scripts");
+        let mut tokens = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().is_some_and(|x| x == "js" || x == "mjs") {
+                tokens += check(&std::fs::read_to_string(&path).unwrap());
+            }
+        }
+        assert!(tokens > 100_000, "{tokens} tokens");
     }
 }

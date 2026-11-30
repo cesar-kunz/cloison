@@ -32,22 +32,28 @@ struct UsingNames {
     thrown: Name,
 }
 
-pub fn parse<'a>(toks: &mut [Token], arena: &'a Arenas<'a>) -> Result<Program<'a>, Error> {
-    parse_with(toks, arena, false)
+/// Tokens `toks` of source code `src` (see [`super::lex::lex_source`]).
+pub fn parse<'a>(src: &Source, toks: &mut [Token], arena: &'a Arenas<'a>) -> Result<Program<'a>, Error> {
+    parse_with(src, toks, arena, false)
 }
 
 /// [`parse`], but with `skim`, the body of each function expression or
 /// declaration not likely called at once is only skimmed (see
 /// [`Function::free`]): it compiles lazily, parsed again then.
-pub fn parse_with<'a>(toks: &mut [Token], arena: &'a Arenas<'a>, skim: bool) -> Result<Program<'a>, Error> {
+pub fn parse_with<'a>(
+    src: &Source,
+    toks: &mut [Token],
+    arena: &'a Arenas<'a>,
+    skim: bool,
+) -> Result<Program<'a>, Error> {
     // A first pass finds each scope's block-scoped declarations; if there
     // are any, a second renames them apart (see `Parser::reference`).
     let lexical = has_lexical(toks);
-    let (first, table) = parse_pass(toks, arena, skim && !lexical, true, None, None, None, None)?;
+    let (first, table) = parse_pass(src, toks, arena, skim && !lexical, true, None, None, None, None)?;
     if table.trivial() {
         return Ok(first);
     }
-    parse_pass(toks, arena, skim, false, Some(table), Some(&first), None, None).map(|(p, _)| p)
+    parse_pass(src, toks, arena, skim, false, Some(table), Some(&first), None, None).map(|(p, _)| p)
 }
 
 /// [`parse_with`] of a script's text `text`, lexed again for a second pass
@@ -95,12 +101,12 @@ pub fn parse_source_code_as<'a>(
 ) -> Result<Program<'a>, Error> {
     let mut toks = super::lex::lex_source(src, false)?;
     let lexical = has_lexical(&toks);
-    let (first, table) = parse_pass(&mut toks, arena, skim && !lexical, false, None, None, eval, None)?;
+    let (first, table) = parse_pass(src, &mut toks, arena, skim && !lexical, false, None, None, eval, None)?;
     if table.trivial() {
         return Ok(first);
     }
     let mut toks = super::lex::lex_source(src, false)?;
-    parse_pass(&mut toks, arena, skim, false, Some(table), Some(&first), eval, None).map(|(p, _)| p)
+    parse_pass(src, &mut toks, arena, skim, false, Some(table), Some(&first), eval, None).map(|(p, _)| p)
 }
 
 /// Module source code `src`: a script of one function expression, the module's (see
@@ -109,12 +115,12 @@ pub fn parse_source_code_as<'a>(
 /// `import()`s and `import.meta` name.
 pub fn parse_module_source<'a>(src: &Source, arena: &'a Arenas<'a>, id: i32) -> Result<Program<'a>, Error> {
     let mut toks = super::lex::lex_source(src, true)?;
-    let (first, table) = parse_pass(&mut toks, arena, false, false, None, None, None, Some(id))?;
+    let (first, table) = parse_pass(src, &mut toks, arena, false, false, None, None, None, Some(id))?;
     if table.trivial() {
         return Ok(first);
     }
     let mut toks = super::lex::lex_source(src, true)?;
-    parse_pass(&mut toks, arena, false, false, Some(table), Some(&first), None, Some(id)).map(|(p, _)| p)
+    parse_pass(src, &mut toks, arena, false, false, Some(table), Some(&first), None, Some(id)).map(|(p, _)| p)
 }
 
 /// Whether `toks` has `let`, `const` or `class` (then a first pass parses
@@ -127,6 +133,7 @@ fn has_lexical(toks: &[Token]) -> bool {
 /// One pass of [`parse_with`]: the first collects its [`Table`], the
 /// second (`table` given) renames by it.
 fn parse_pass<'a>(
+    src: &Source,
     toks: &mut [Token],
     arena: &'a Arenas<'a>,
     skim: bool,
@@ -138,6 +145,7 @@ fn parse_pass<'a>(
 ) -> Result<(Program<'a>, Table), Error> {
     let first = table.is_none();
     let mut p = Parser {
+        src,
         toks,
         arena,
         i: 0,
@@ -369,6 +377,8 @@ struct Frame {
 }
 
 struct Parser<'t, 'a, 'p> {
+    /// The source code the tokens are of.
+    src: &'t Source<'t>,
     toks: &'t mut [Token],
     /// The first pass's program, in the second (see [`Parser::push_vars`]).
     prev: Option<&'p Program<'a>>,
@@ -527,6 +537,15 @@ impl<'a> Parser<'_, 'a, '_> {
 
     fn pos(&self) -> Pos {
         self.toks[self.i].pos
+    }
+
+    /// Where the last token read ends.
+    fn last_end(&self) -> Pos {
+        match self.toks[self.i - 1].tok {
+            // (A body's `}`, mostly.)
+            Tok::Punct(p) => self.toks[self.i - 1].pos + p.len() as Pos,
+            _ => super::lex::token_end(self.src, self.toks, self.i - 1),
+        }
     }
 
     /// The current token, and on to the next. A string's or a regular
@@ -2056,7 +2075,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 for n in &free {
                     self.note_catch_ref(n);
                 }
-                let end = self.toks[self.i - 1].pos + 1;
+                let end = self.last_end();
                 let f = &mut self.functions[index];
                 f.end = end;
                 f.free = Some(free);
@@ -2070,7 +2089,7 @@ impl<'a> Parser<'_, 'a, '_> {
         let copies = body_vars.inspect(|_| {
             self.frames.pop();
         });
-        let end = self.toks[self.i - 1].pos + 1;
+        let end = self.last_end();
         self.functions[index].end = end;
         let mut body = body?;
         self.functions[index].param_stmts = prologue.len();
@@ -2353,7 +2372,7 @@ impl<'a> Parser<'_, 'a, '_> {
             self.assignment(false).map(|e| vec![Stmt { kind: StmtKind::Return(Some(e)), pos: p }])
         };
         self.current = outer;
-        let end = self.toks[self.i - 1].pos + 1;
+        let end = self.last_end();
         let f = &mut self.functions[index];
         f.end = end;
         f.params = params;
@@ -4178,7 +4197,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 };
                 if is_static {
                     self.functions[f].body = vec![stmt];
-                    self.functions[f].end = self.toks[self.i - 1].pos + 1;
+                    self.functions[f].end = self.last_end();
                     statics.push(f);
                 } else {
                     field_stmts.push(stmt);
@@ -4940,7 +4959,7 @@ impl<'a> Parser<'_, 'a, '_> {
         self.current = outer;
         self.frames.pop();
         self.functions[f].body = body?;
-        self.functions[f].end = self.toks[self.i - 1].pos + 1;
+        self.functions[f].end = self.last_end();
         Ok(f)
     }
 
@@ -5330,11 +5349,11 @@ mod tests {
 
     /// (Its nodes in an arena that lives on: these are tests.)
     fn program(src: &str) -> Program<'static> {
-        parse(&mut lex(src).unwrap(), Box::leak(Box::default())).unwrap()
+        parse(&Source::from_text(src), &mut lex(src).unwrap(), Box::leak(Box::default())).unwrap()
     }
 
     fn error(src: &str) -> String {
-        parse(&mut lex(src).unwrap(), &Arenas::default()).unwrap_err().msg
+        parse(&Source::from_text(src), &mut lex(src).unwrap(), &Arenas::default()).unwrap_err().msg
     }
 
     /// The script's only expression statement, printed with explicit

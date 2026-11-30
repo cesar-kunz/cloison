@@ -64,7 +64,7 @@ pub fn parse(text: &str) -> Result<(), Error> {
 
 /// [`parse`] of source code `src` (its error at an offset of `src`).
 pub fn check_source(src: &Source) -> Result<(), Error> {
-    parse::parse(&mut lex::lex_source(src, false)?, &ast::Arenas::default()).map(|_| ())
+    parse::parse(src, &mut lex::lex_source(src, false)?, &ast::Arenas::default()).map(|_| ())
 }
 
 /// Whether `src` is a script of one function expression alone, as what

@@ -610,7 +610,9 @@ fn from(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (it, next) = flattenable(vm, arg(&a, 0), true)?.root(&sc);
     let c = object_value((vm.iterator_roots[CONSTRUCTOR]).ptr());
-    if vm.instance_of(it.v(), c)? {
+    // (Step 2's OrdinaryHasInstance, not `instanceof`: an
+    // `Iterator[@@hasInstance]` isn't asked.)
+    if vm.ordinary_has_instance(it.v(), c)? {
         return Ok(it.v());
     }
     new_helper(vm, WRAP, it.v(), next.v(), Value::UNDEFINED, Value::UNDEFINED).map(Fresh::take)

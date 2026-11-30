@@ -1822,7 +1822,23 @@ fn array_from_string_raw(vm: &mut Vm, items: Value, out: Value, mapfn: Value, th
         // take: given at once to the map function, or to create.
         let s = if pair { vm.mu().new_string(&u[i..i + 2]).v() } else { vm.single_char(c) };
         i += if pair { 2 } else { 1 };
-        let v = if mapfn.is_undefined() { s } else { vm.call_b(mapfn, that, &[s, Value::number(n)])?.take() };
+        let v = if mapfn.is_undefined() {
+            s
+        } else {
+            match vm.call_b(mapfn, that, &[s, Value::number(n)]) {
+                Ok(v) => v.take(),
+                // (IfAbruptCloseIterator, step 5.e.vi: the iterator closed,
+                // made for it past this code point, its `return` looked up
+                // now, which the map function may have added; what that
+                // throws gives way to the map function's throw.)
+                Err(e) => {
+                    let sc = Scope::new(vm);
+                    let _thrown = sc.root(e.1.unwrap_or(Value::UNDEFINED));
+                    let _ = crate::symbol::open_state_close(vm, &[items, Value::from_i32(i as i32)]);
+                    return Err(e);
+                }
+            }
+        };
         create(vm, out, n, v)?;
         n += 1.0;
     }

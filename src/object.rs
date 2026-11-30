@@ -955,6 +955,27 @@ impl ShapeSlab {
     fn layout() -> std::alloc::Layout {
         std::alloc::Layout::array::<ShapeSlot>(SLAB_SHAPES).unwrap()
     }
+
+    /// Make `m`, memory of [`ShapeSlab::layout`] as the allocator gave it
+    /// (null if it failed), the chunk the next shapes are made in.
+    /// Zeroed: [`is_shape_address`] reads the `used` of slots not handed
+    /// out yet, and the allocator may give back memory it had filled
+    /// (#56).
+    fn add_chunk(&mut self, m: *mut u8) {
+        if m.is_null() {
+            std::alloc::handle_alloc_error(ShapeSlab::layout());
+        }
+        // SAFETY: `m` is a block of the layout's size, this slab's from now.
+        #[expect(clippy::disallowed_methods, reason = "fresh `malloc` memory, not the heap")]
+        unsafe {
+            std::ptr::write_bytes(m, 0, ShapeSlab::layout().size())
+        };
+        let c = m.cast::<ShapeSlot>();
+        self.chunks.push(c);
+        let i = self.sorted.partition_point(|&a| a < c as usize);
+        self.sorted.insert(i, c as usize);
+        self.next = SLAB_SHAPES;
+    }
 }
 
 impl Drop for ShapeSlab {
@@ -989,16 +1010,7 @@ impl ShapeBox {
                 return p;
             }
             if slab.next == 0 {
-                // (Zeroed: `is_shape_address` reads the `used` of slots not
-                // handed out yet.)
-                let c = unsafe { std::alloc::alloc_zeroed(ShapeSlab::layout()) }.cast::<ShapeSlot>();
-                if c.is_null() {
-                    std::alloc::handle_alloc_error(ShapeSlab::layout());
-                }
-                slab.chunks.push(c);
-                let i = slab.sorted.partition_point(|&a| a < c as usize);
-                slab.sorted.insert(i, c as usize);
-                slab.next = SLAB_SHAPES;
+                slab.add_chunk(unsafe { std::alloc::alloc(ShapeSlab::layout()) });
             }
             slab.next -= 1;
             unsafe { slab.chunks.last().unwrap().add(slab.next) }
@@ -1694,22 +1706,22 @@ mod tests {
                 pinned: Cell::new(false),
                 dictionary: false,
             };
-            // (Memory the thread's first chunk takes, `used` and all set.)
+            // The thread's first chunk in memory filled, `used` and all set,
+            // as the allocator may give: given to the slab directly, not
+            // freed for `malloc` to give back (which it may not: another
+            // thread may take the block first).
             let m = unsafe {
                 let m = std::alloc::alloc(ShapeSlab::layout());
                 #[expect(clippy::disallowed_methods, reason = "fresh `malloc` memory, not the heap")]
                 std::ptr::write_bytes(m, 1, ShapeSlab::layout().size());
-                std::alloc::dealloc(std::hint::black_box(m), ShapeSlab::layout());
-                m as usize
+                m
             };
+            SHAPE_SLAB.with_borrow_mut(|slab| slab.add_chunk(m));
             let s = ShapeBox::new(s);
             let a = &*s as *const Shape as usize;
-            let chunk = SHAPE_SLAB.with_borrow(|slab| slab.chunks[0] as usize);
-            // Glibc gives the block just freed back (on another allocator
-            // the chunk may be fresh memory, and the test proves less).
-            if cfg!(all(target_os = "linux", target_env = "gnu")) {
-                assert_eq!(chunk, m, "the chunk is not in the memory filled");
-            }
+            let chunk = SHAPE_SLAB.with_borrow(|slab| (slab.chunks.len(), slab.chunks[0] as usize));
+            assert_eq!(chunk, (1, m as usize), "the shape is not in the memory filled");
+            let chunk = chunk.1;
             let size = size_of::<ShapeSlot>();
             let shapes = (0..SLAB_SHAPES).map(|i| chunk + i * size).filter(|&p| is_shape_address(p));
             assert_eq!(shapes.count(), 1);

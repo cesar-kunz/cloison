@@ -15,7 +15,7 @@
 49 src/heap.rs
 128 src/interp.rs
 2 src/intl/mod.rs
-13 src/intrinsics.rs
+12 src/intrinsics.rs
 2 src/iterator.rs
 1 src/jit/rx.rs
 393 src/jit.rs

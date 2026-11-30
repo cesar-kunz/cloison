@@ -1118,7 +1118,7 @@ pub const DONT_DELETE: u8 = 4;
 /// runtime calls them (see `Vm::get`, `Vm::set`).
 pub const ACCESSOR: u8 = 8;
 
-crate::layout::same_layout!(Shape, crate::layout::ShapeHead: elems_code, family, push);
+crate::layout::same_layout!(Shape, crate::layout::ShapeHead: elems_code, family, push, class, proto);
 
 /// The slots of a lineage of shapes, as V8 shares a descriptor array along
 /// a transition chain: each shape has a prefix of it ([`Slots`]), and a

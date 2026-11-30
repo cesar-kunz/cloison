@@ -779,6 +779,10 @@ pub struct ShapeHead {
     pub family: u64,
     /// Element transitions pushes make, or null.
     pub push: *const PushCache,
+    pub class: Class,
+    /// The prototype: an object, or null (`Op::SuperConstructor` reads a
+    /// class's).
+    pub proto: u64,
 }
 
 /// The shape of the object at `p`.

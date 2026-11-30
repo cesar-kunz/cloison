@@ -1286,6 +1286,14 @@ handlers! {
         next!(any, Op::LdaNewTarget.size(), v)
     }
 
+    fn op_super_constructor(pc, acc, regs, tag) {
+        if !crate::props::is_object(acc) {
+            (*frame_vm(regs)).error = Some(Error::type_error("'super' keyword unexpected here"));
+            tail!(op_unwind, Value::EMPTY)
+        }
+        next!(any, Op::SuperConstructor.size(), Obj::of(acc).shape().live().proto)
+    }
+
     fn op_initial_yield(pc, acc, regs, tag) {
         let f: *mut Object = header(regs, FUNC);
         match with_top_acc(regs, acc, |vm, _| crate::generator::create(vm, Obj::from_ptr(f)).map(Fresh::take)) {
@@ -4581,6 +4589,7 @@ static TABLE: Table = {
     t[Op::CheckHole as usize] = op_check_hole;
     t[Op::CloseUpvalue as usize] = op_close_upvalue;
     t[Op::LdaNewTarget as usize] = op_lda_new_target;
+    t[Op::SuperConstructor as usize] = op_super_constructor;
     t[Op::InitialYield as usize] = op_initial_yield;
     t[Op::AsyncStart as usize] = op_async_start;
     t[Op::CreateMappedArguments as usize] = op_create_mapped_arguments;

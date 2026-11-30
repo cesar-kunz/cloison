@@ -3034,6 +3034,8 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 // (The binding's name, for the interpreter's error: an
                 // exit leaves the throw to it.)
                 Op::CheckHole => {}
+                // (Not a class: the interpreter throws.)
+                Op::SuperConstructor => {}
                 op if op.plain() != op => unreachable!("decoded as plain jumps"),
                 // The inline-cache slot goes in `imm`.
                 Op::GetNamed | Op::SetNamed if vm => (reg, imm) = (code[pc + 1], index_at(code, pc + 2) as i32),
@@ -5537,6 +5539,11 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         // it to the interpreter. A number or an object is no hole.
         Op::CheckHole if st.acc != Any => ("nop", ""),
         Op::CheckHole => ("check_hole", ""),
+        // `super(…)`'s parent constructor: the class's prototype.
+        Op::SuperConstructor => {
+            out.acc = Any;
+            ("super_constructor", "")
+        }
         // A power-of-two modulus needs no division (`mod_smi_pow2`, whose
         // immediate is the mask; see `stencil_for`).
         Op::ModSmi => {
@@ -13559,6 +13566,7 @@ fn keeps_fields(op: Op) -> bool {
             | Op::StaUpvalue
             | Op::CloseUpvalue
             | Op::CheckHole
+            | Op::SuperConstructor
             | Op::GetNamed
             | Op::GetKeyed
             | Op::Add

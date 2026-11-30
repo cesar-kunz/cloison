@@ -2597,6 +2597,19 @@ stencil!("check_hole"; |s| {
     next!(s)
 });
 
+// `super(…)`'s parent constructor, before its arguments: the prototype
+// of the class in `acc` (a bytecode function: else the interpreter, where
+// the exit resumes, throws or reads it).
+// target x86_64 super_constructor: 7 `lea rax, [r14+2]; test r12, rax; jnz exit; cmp byte [r12+8], 2; jne exit; mov rax, [r12]; mov r12, [rax+0x20]`
+// target aarch64 super_constructor: 8 cell (3), `ldrb w8, [x20, #8]; cmp w8, #2; b.ne exit`, `ldr x8, [x20]; ldr x20, [x8, #0x20]`
+stencil!("super_constructor"; |s| {
+    if !is_cell_g(s.tag, s.acc) || (*header(s.acc.to_bits() as *const u8)).class != Class::Function as u8 {
+        exit!(s)
+    }
+    s.acc = Value::from_bits((*shape_of(s.acc.to_bits() as *const u8)).proto);
+    next!(s)
+});
+
 /// The boolean `c` as a value: `false` is 6, `true` 7.
 #[inline(always)]
 fn boolean(c: bool) -> Value {

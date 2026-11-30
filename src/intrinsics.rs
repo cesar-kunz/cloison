@@ -845,14 +845,11 @@ pub(crate) fn ordinary_set(vm: &mut Vm, start: Value, key: Key, v: Value, receiv
     }
 }
 
-/// `super(…args)`: `[F, new.target, args, this]`, `F` the class whose
-/// prototype is the constructor called.
+/// `super(…args)`: `[parent, new.target, args, this]`, `parent` the
+/// constructor called, read before the arguments ran (`Op::SuperConstructor`)
+/// and checked a constructor after them (ECMA-262 13.3.7.1, step 5).
 fn super_call(vm: &mut Vm, a: &[Value]) -> Result<Value> {
-    let (f, nt, this) = (a[0], a[1], a[3]);
-    if !crate::props::is_object(f) {
-        return Err(Error::type_error("'super' keyword unexpected here"));
-    }
-    let parent = unsafe { (*Obj::of(f).shape()).proto };
+    let (parent, nt, this) = (a[0], a[1], a[3]);
     if !is_constructor(parent) {
         return Err(Error::type_error(format!(
             "Super constructor {} of anonymous class is not a constructor",

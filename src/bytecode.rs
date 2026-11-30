@@ -507,6 +507,13 @@ define_ops! {
     LdarReturn(Reg),
     /// `LdaUndefined; Return`.
     LdaUndefinedReturn(),
+
+    // ---- Classes ----
+    /// `acc` = the prototype of `acc`, a class: GetSuperConstructor, read
+    /// before `super(…)`'s arguments run (ECMA-262 13.3.7.1, steps 2-3);
+    /// a TypeError if `acc` is no object. (A class is an ordinary object:
+    /// no trap runs.)
+    SuperConstructor(),
 }
 
 /// Superinstructions of two instructions that `quicken` makes wherever

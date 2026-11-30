@@ -1032,3 +1032,23 @@ more than it costs instructions.
 - **The stencils' `is_cell`**: it accepts 0 (the hole) where
   `Value::is_cell` does not. A hole reaching a generic `==` would read
   address 8.
+
+---
+
+## SuperConstructor (2026-11-30)
+
+`super(…)`'s parent constructor, read before its arguments run (ECMA-262
+13.3.7.1, GetSuperConstructor): `acc` = the prototype of the class in
+`acc`. A class is a bytecode function, an ordinary object: its shape
+holds its prototype (`ShapeHead::proto`, at byte 0x20). Anything else
+exits; the interpreter throws, or reads another object's.
+
+    x86-64:  lea rax, [r14+2] ; test r12, rax ; jnz exit
+             cmp byte [r12+8], 2 ; jne exit
+             mov rax, [r12] ; mov r12, [rax+0x20]                        (7)
+    arm64:   cell test (3) ; ldrb w8, [x20, #8] ; cmp w8, #2 ; b.ne exit
+             ldr x8, [x20] ; ldr x20, [x8, #0x20]                        (8)
+
+The JIT emits that on x86-64. (A class's constructor, which runs the
+`super_call` intrinsic, isn't compiled: an arrow holding `super(…)`,
+compiled through its loop, reaches the stencil.)

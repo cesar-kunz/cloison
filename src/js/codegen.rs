@@ -5660,6 +5660,9 @@ impl<'a> Gen<'a> {
                 // (In a direct `eval`'s code, those the caller's: see
                 // `Parser::super_expr`.)
                 self.load_super_var(ctor, EVAL_CTOR_BINDING, e.pos)?;
+                // The parent constructor, read before the arguments run
+                // (13.3.7.1: GetSuperConstructor, then the arguments).
+                self.emit(Op::SuperConstructor, &[]);
                 self.star(c);
                 let nt = self.alloc(e.pos)?;
                 self.load_super_var("%newtarget", "%newtarget", e.pos)?;

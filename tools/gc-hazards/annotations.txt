@@ -32,6 +32,28 @@ no-gc iterator::set
 # slot of it no JS can change), as rooted as it is.
 holds iterator::get 1
 
+# --- Which argument names a slot ---
+# `slot <function> <argument> <space>`: that integer argument is the slot
+# (or element) the function reads out of its holder or stores into, in
+# that space of slots. A store takes out what was read out of the same
+# holder unless both functions are annotated in one space with constant
+# slots that differ: other integers prove nothing.
+# An iterator helper's state: `get` and `set` read and write its element
+# `i`, nothing else.
+slot iterator::get 2 iterator-state
+slot iterator::set 2 iterator-state
+
+# --- Words set once ---
+# `fixed <function> <argument>`: its result is a word of that argument's
+# cell set when the cell is made and never stored over: no store into the
+# cell takes it out. A generator's state array, published in its `code`
+# when `generator::create_raw` makes it (the stores into it are into the
+# array, not over `code`); a typed array's (or DataView's) buffer, its
+# `code` from `typed::make_view` on (a buffer made immutable, detached or
+# resized changes itself, not its views' `code`).
+fixed generator::state_of 0
+fixed typed::buffer_of 0
+
 # --- New ordinary objects ---
 # `plain <function>`: its result is a new ordinary object (or array).
 plain vm::Vm::new_object_with

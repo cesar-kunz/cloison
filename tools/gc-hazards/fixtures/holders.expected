@@ -1,0 +1,18 @@
+# The hazards the analysis finds in holders.rs (function, hazard):
+# scripts/gc-hazards.sh checks them.
+by_pointer	live across `x: value::Value` → `fn pointer `fn(object::Obj, u32, u32, value::Value)``
+by_unknown_pointer	live across `x: value::Value` → `fn pointer `fn(object::Obj, bool)``
+closure_direct	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+closure_move	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+copied_holder	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+in_closure	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+inside::{closure#0}	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+many_calls	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+many_reads	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+overwritten	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+rooted_first	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+same	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+unnamed	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+unproven	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+via_vm	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`
+wrapped	live across `x: value::Value` → `gc::<impl vm::Vm>::collect`

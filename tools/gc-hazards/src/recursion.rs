@@ -310,7 +310,7 @@ fn callee<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, func: &Operand<'tcx>) -> O
 /// it: its regions erased, and safe, of Rust's ABI, as a safe function's
 /// pointer cast to an `unsafe fn` (or made of another ABI) calls the
 /// same functions.
-fn ptr_key<'tcx>(tcx: TyCtxt<'tcx>, t: Ty<'tcx>) -> Ty<'tcx> {
+pub fn ptr_key<'tcx>(tcx: TyCtxt<'tcx>, t: Ty<'tcx>) -> Ty<'tcx> {
     let t = tcx.erase_and_anonymize_regions(t);
     if !t.is_fn_ptr() {
         return t;
@@ -335,6 +335,63 @@ fn item<'tcx>(tcx: TyCtxt<'tcx>, typing_env: ty::TypingEnv<'tcx>, t: Ty<'tcx>) -
     }
 }
 
+/// The bodies to look at: `defs`' (with their index), and, for the
+/// pointers they make, consts' and statics' bodies and functions'
+/// promoted constants (a table of natives is one, `[NativeFn; 7]`, and
+/// most are a promoted slice, `define_natives(o, &[("for", symbol_for as
+/// NativeFn, 1), …])`).
+fn bodies<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    defs: &[DefId],
+    index: &FxHashMap<DefId, usize>,
+) -> Vec<(Option<usize>, &'tcx Body<'tcx>)> {
+    let mut bodies: Vec<(Option<usize>, &Body<'tcx>)> =
+        defs.iter().map(|&d| (index.get(&d).copied(), tcx.optimized_mir(d))).collect();
+    for &d in tcx.mir_keys(()).iter() {
+        let d = d.to_def_id();
+        if matches!(tcx.def_kind(d), DefKind::Const | DefKind::AssocConst | DefKind::Static { .. })
+            && tcx.is_mir_available(d)
+        {
+            bodies.push((None, tcx.mir_for_ctfe(d)));
+        }
+    }
+    for &d in defs {
+        bodies.extend(tcx.promoted_mir(d).iter().map(|p| (None, p)));
+    }
+    bodies
+}
+
+/// What each function pointer type (as [`ptr_key`] makes it) is made of
+/// in the crate: the functions of `defs` and closures cast to it.
+pub fn pointees<'tcx>(tcx: TyCtxt<'tcx>, defs: &[DefId]) -> FxHashMap<Ty<'tcx>, Vec<DefId>> {
+    let index: FxHashMap<DefId, usize> = defs.iter().enumerate().map(|(i, &d)| (d, i)).collect();
+    let mut out: FxHashMap<Ty<'tcx>, Vec<DefId>> = FxHashMap::default();
+    for (_, body) in bodies(tcx, defs, &index) {
+        let typing_env = body.typing_env(tcx);
+        for data in body.basic_blocks.iter() {
+            for s in &data.statements {
+                if let StatementKind::Assign(b) = &s.kind
+                    && let Rvalue::Cast(_, o, to) = &b.1
+                    && to.is_fn_ptr()
+                {
+                    let ot = o.ty(body, tcx);
+                    let made = match ot.kind() {
+                        ty::Closure(c, _) => Some(*c),
+                        _ => item(tcx, typing_env, ot),
+                    };
+                    if let Some(m) = made.filter(|m| index.contains_key(m)) {
+                        let v = out.entry(ptr_key(tcx, *to)).or_default();
+                        if !v.contains(&m) {
+                            v.push(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The unchecked cycles of `defs`' call graph, a line each: its
 /// functions, sorted, separated by ` | `, and the fingerprint of its
 /// unchecked edges in brackets (the key a review names), then a tab, one
@@ -352,24 +409,7 @@ pub fn cycles<'tcx>(tcx: TyCtxt<'tcx>, defs: &[DefId], path: &dyn Fn(DefId) -> S
     // frame: a cycle of them only doesn't grow the stack (the
     // interpreter's handlers dispatch so).
     let mut tails: Vec<Vec<To<'tcx>>> = (0..defs.len()).map(|_| Vec::new()).collect();
-    let mut bodies: Vec<(Option<usize>, &Body<'tcx>)> =
-        defs.iter().map(|&d| (index.get(&d).copied(), tcx.optimized_mir(d))).collect();
-    // (Consts' and statics' bodies too, and functions' promoted
-    // constants, for the pointers they make: a table of natives is one,
-    // `[NativeFn; 7]`, and most are a promoted slice,
-    // `define_natives(o, &[("for", symbol_for as NativeFn, 1), …])`.)
-    for &d in tcx.mir_keys(()).iter() {
-        let d = d.to_def_id();
-        if matches!(tcx.def_kind(d), DefKind::Const | DefKind::AssocConst | DefKind::Static { .. })
-            && tcx.is_mir_available(d)
-        {
-            bodies.push((None, tcx.mir_for_ctfe(d)));
-        }
-    }
-    for &d in defs {
-        bodies.extend(tcx.promoted_mir(d).iter().map(|p| (None, p)));
-    }
-    for (at, body) in bodies {
+    for (at, body) in bodies(tcx, defs, &index) {
         let typing_env = body.typing_env(tcx);
         // The blocks reached from the entry with no check on the way (a
         // block ending in a check's call is reached, not what follows; a

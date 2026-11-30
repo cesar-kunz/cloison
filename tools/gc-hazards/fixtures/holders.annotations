@@ -1,0 +1,4 @@
+# The annotations of holders.rs (the format: tools/gc-hazards/annotations.txt).
+slot get 1 cell
+slot set 1 cell
+fixed fixed_word 0

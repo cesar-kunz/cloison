@@ -19,7 +19,10 @@
 //!   are (which then makes the callers' arguments the question). What
 //!   holds no cell is rooted when read out of a tuple or struct (a
 //!   `(Handle, f64)`'s number); a `Result`'s `Ok` part is apart from its
-//!   error's (the thrown value `?` returns).
+//!   error's (the thrown value `?` returns). A value read out of a
+//!   holder's slot (`elem(o, i)`) is as rooted as its holder until a
+//!   store into it (`put(o, i, v)`, a callee's, a closure's it runs, a
+//!   function pointer's): fresh from there.
 //! - *Liveness*, backward, with what references point to: a local is
 //!   live after a call if it, or a reference to it, is used later.
 //! - A *hazard*: a fresh local live after a call that may collect; or a
@@ -32,8 +35,9 @@
 //! `GC_HAZARDS_DUMP=f,g` prints the analysis of functions `f`, `g` (paths
 //! as rustc prints them, or what follows their impl's `>::`). It is a
 //! heuristic, not a proof: what a value read from a heap object needs is
-//! that object (not checked to stay its holder), and calls it can't
-//! resolve are taken not to collect unless through a pointer.
+//! that object (checked to stay its holder only against the code's own
+//! stores into it that it can see and match to the read), and calls it
+//! can't resolve are taken not to collect unless through a pointer.
 #![feature(rustc_private)]
 
 extern crate rustc_abi;
@@ -53,6 +57,7 @@ use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypingEnv};
 use rustc_span::Span;
 use std::cell::RefCell;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 mod recursion;
 
@@ -82,6 +87,15 @@ struct St {
     ok_un: bool,
     ok_fresh: u64,
     ok_params: u64,
+    /// Loaded out of these parameters' cells (bits): read from a slot or
+    /// element of theirs, not one of them itself (`elem(o, i)`, not
+    /// `Obj::of(o)`). A subset of `params`, for the summaries.
+    ld: u64,
+    /// Read out of a holder's slot by these calls (bits: the body's
+    /// holder reads, numbered apart from the call sites: see
+    /// `BodyAn::reads`): "held by" that holder until a store into that
+    /// slot, which makes it fresh.
+    rd: u64,
 }
 
 const ROOTED: St = St {
@@ -98,6 +112,8 @@ const ROOTED: St = St {
     ok_un: false,
     ok_fresh: 0,
     ok_params: 0,
+    ld: 0,
+    rd: 0,
 };
 const FRESH: St = St { un: true, ..ROOTED };
 
@@ -119,6 +135,8 @@ impl St {
             gparams: self.gparams | o.gparams,
             plain: self.plain & o.plain,
             internal: self.internal & o.internal,
+            ld: self.ld | o.ld,
+            rd: self.rd | o.rd,
             ..ROOTED
         };
         if self.split || o.split {
@@ -177,6 +195,10 @@ struct Summary {
     ret: St,
     /// What it stores through each parameter (a `&mut`), in their terms.
     out: Vec<St>,
+    /// Parameters (bits) into whose cells it may write a word (through
+    /// `layout::store_word` and the like, which `out` doesn't see: an
+    /// atomic store of the value's bits).
+    wr: u64,
     args: usize,
 }
 
@@ -211,6 +233,13 @@ struct Annotations {
     internal_gc: FxHashMap<String, usize>,
     /// Functions whose result, from a receiver JS doesn't see, it holds.
     internal_holds: FxHashMap<String, usize>,
+    /// Functions one of whose arguments (its index) names the slot of a
+    /// holder they read or write, and in which space.
+    slot: FxHashMap<String, (usize, String)>,
+    /// Functions whose result is a word of an argument's (its index) cell
+    /// set when the cell is made and never stored over: no store into
+    /// that cell takes it out.
+    fixed: FxHashMap<String, usize>,
 }
 
 impl Annotations {
@@ -259,6 +288,16 @@ impl Annotations {
                     let (f, i) = indexed();
                     a.internal_holds.insert(f, i);
                 }
+                "fixed" => {
+                    let (f, i) = indexed();
+                    a.fixed.insert(f, i);
+                }
+                "slot" => {
+                    let (f, space) = rest.rsplit_once(' ').unwrap_or_else(|| panic!("annotations: `{line}` wants a space"));
+                    let (f, i) = f.trim().rsplit_once(' ').unwrap_or_else(|| panic!("annotations: `{line}` wants an index"));
+                    let i = i.parse::<usize>().unwrap_or_else(|_| panic!("annotations: `{line}`'s index"));
+                    a.slot.insert(f.trim().to_string(), (i, space.to_string()));
+                }
                 _ => panic!("annotations: can't read `{line}`"),
             }
         }
@@ -280,6 +319,8 @@ struct Ctx<'tcx> {
     gc_ty: RefCell<FxHashMap<Ty<'tcx>, bool>>,
     holder_ty: RefCell<FxHashMap<Ty<'tcx>, bool>>,
     paths: RefCell<FxHashMap<DefId, String>>,
+    /// What each function pointer type is made of (`recursion::pointees`).
+    pointees: FxHashMap<Ty<'tcx>, Vec<DefId>>,
 }
 
 /// Types whose values hold cells.
@@ -291,6 +332,9 @@ const GC_SEEDS: &[&str] =
     &["gc::<impl vm::Vm>::collect", "gc::<impl vm::Vm>::collect_from", "gc::<impl vm::Vm>::collect_full_now"];
 /// Functions whose result is a new cell, rooted nowhere.
 const FRESH_SEEDS: &[&str] = &["heap::Heap::alloc"];
+/// Functions that write a word into a cell, through this argument (a
+/// pointer into it).
+const WRITE_SEEDS: &[(&str, usize)] = &[("layout::store_word", 0), ("heap::store", 1), ("layout::copy_words", 1)];
 
 impl<'tcx> Ctx<'tcx> {
     fn path(&self, d: DefId) -> String {
@@ -410,6 +454,71 @@ struct BodyAn<'a, 'tcx> {
     env_rooted: std::cell::Cell<u64>,
     /// The closure is `FnOnce`.
     once: bool,
+    /// Calls that read a value out of a holder's slot, by their number
+    /// (`St::rd`'s bits, given as the dataflow meets them, 64 at most):
+    /// what a store into that slot ends "held by" for, and the call's
+    /// block. Past 64, a read is not held but fresh (conservative).
+    reads: FxHashMap<usize, (Slot, BasicBlock)>,
+    /// The holder reads' numbers, by block.
+    read_at: FxHashMap<BasicBlock, usize>,
+    /// Locals a single call assigns: the call's block.
+    call_defs: FxHashMap<Local, BasicBlock>,
+    /// `base`'s answers.
+    bases: RefCell<FxHashMap<Local, Local>>,
+    /// The slot keys of the calls ending these blocks.
+    keys: RefCell<FxHashMap<BasicBlock, Rc<SlotKey>>>,
+    /// Locals assigned more than once (a parameter: at all): a holder in
+    /// one of them is not the same as itself at another time.
+    reassigned: FxHashSet<Local>,
+    /// Parameters (bits) that are a cell each (a `Value`, an `Obj`), not
+    /// what holds many (a slice, `Args`, a struct).
+    cell_params: u64,
+}
+
+/// A holder's slot, as a call names it: the holder (the local its argument
+/// comes from, and its state there) and what the call says of the slot.
+#[derive(Clone, Debug)]
+struct Slot {
+    /// `None`: a local assigned more than once (`o = proto` in a walk up
+    /// the prototype chain), which doesn't say which holder.
+    base: Option<Local>,
+    /// The place the holder was copied out of, if not a local whole
+    /// (`(*_1).0`: `vm.root`).
+    path: Option<String>,
+    /// Its state's origins (parameters, call sites, holder reads); `None`
+    /// if they don't tell one holder: rooted, or as rooted as a parameter
+    /// that holds many (`a: Args`, whose values are all as rooted as it).
+    origin: Option<(u64, u64, u64)>,
+    key: Rc<SlotKey>,
+}
+
+/// What a call says of the slot it reads or writes: for a function a
+/// `slot` annotation names, the space of its slots and the constant its
+/// slot argument is (`None`: not a constant).
+#[derive(Debug)]
+struct SlotKey {
+    at: Option<(String, Option<u128>)>,
+}
+
+impl Slot {
+    /// Whether a store into `self` may overwrite what read number `n` of
+    /// `r` read. The same holder: the same local (not one assigned more
+    /// than once), the same place it was copied out of (`vm.field`,
+    /// twice), or the same origin (one that tells a holder; not one read
+    /// by that same read, a holder walked to in a loop, `o = proto_of(o)`,
+    /// the slot read is in the one before). Any slot, unless both calls'
+    /// functions are annotated `slot` in one space, and their slot
+    /// arguments are constants that differ. Other integers prove nothing:
+    /// a function may ignore them or compute one slot from different ones
+    /// (`read(o, 0, 10)`, `write(o, 1, 11, v)`, both slot 0); and a call
+    /// with none may still read or write a fixed slot (`clear(o, flag)`
+    /// storing into slot 0), or every one.
+    fn overwrites(&self, r: &Slot, n: usize) -> bool {
+        let same = self.base.is_some() && self.base == r.base
+            || self.path.is_some() && self.path == r.path
+            || self.origin.is_some_and(|o| Some(o) == r.origin && o.2 & (1 << n) == 0);
+        same && !matches!((&self.key.at, &r.key.at), (Some((s, Some(a))), Some((t, Some(b)))) if s == t && a != b)
+    }
 }
 
 struct Resolved<'tcx> {
@@ -418,6 +527,9 @@ struct Resolved<'tcx> {
     /// A call through a pointer or `dyn`.
     indirect: bool,
     virtual_trait: Option<String>,
+    /// A call through a function pointer of this type, its arguments
+    /// as the pointee's.
+    ptr: Option<Ty<'tcx>>,
     _args: Option<ty::GenericArgsRef<'tcx>>,
 }
 
@@ -436,15 +548,7 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
             defs: FxHashMap::default(),
             guards: FxHashMap::default(),
             rooted_caps: FxHashMap::default(),
-            sites: body
-                .basic_blocks
-                .iter_enumerated()
-                .filter(|(_, b)| matches!(b.terminator().kind, TerminatorKind::Call { .. }))
-                .map(|(bb, _)| bb)
-                .take(64)
-                .enumerate()
-                .map(|(i, bb)| (bb, i))
-                .collect(),
+            sites: Self::number_sites(cx, body),
             env_read: 0,
             env_live_after_gc: false,
             env_rooted: Default::default(),
@@ -453,9 +557,36 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
                     ty::Closure(_, a) => a.as_closure().kind() == ty::ClosureKind::FnOnce,
                     _ => false,
                 },
+            reads: FxHashMap::default(),
+            read_at: FxHashMap::default(),
+            call_defs: FxHashMap::default(),
+            bases: Default::default(),
+            keys: Default::default(),
+            reassigned: Default::default(),
+            cell_params: 0,
         };
         an.prepass();
         an
+    }
+
+    /// The call sites numbered for `St::fresh` (bits of a `u64`): those
+    /// whose result may hold a cell first, the others after, 64 at most.
+    /// MIR counts every call (a deref, an index, `?`'s `branch`), so a
+    /// large function has more than 64, fewer returning a cell. A
+    /// cell returned by a call left unnumbered is fresh with no origin
+    /// (`FRESH`): conservative. (Holder reads are numbered apart, `reads`.)
+    fn number_sites(cx: &Ctx<'tcx>, body: &Body<'tcx>) -> FxHashMap<BasicBlock, usize> {
+        let mut calls: Vec<(bool, BasicBlock)> = body
+            .basic_blocks
+            .iter_enumerated()
+            .filter_map(|(bb, b)| match &b.terminator().kind {
+                TerminatorKind::Call { destination, .. } => Some((!cx.may_hold(destination.ty(body, cx.tcx).ty), bb)),
+                _ => None,
+            })
+            .collect();
+        // (Stable: in block order within each kind.)
+        calls.sort_by_key(|&(other, _)| other);
+        calls.into_iter().take(64).enumerate().map(|(i, (_, bb))| (bb, i)).collect()
     }
 
     /// `GC_HAZARDS_DUMP`: a comma list of functions whose analysis to print.
@@ -472,21 +603,41 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
 
     fn prepass(&mut self) {
         let mut assigned: FxHashMap<Local, usize> = FxHashMap::default();
+        // (Whole assignments, of a statement or a call.)
+        let mut whole: FxHashMap<Local, usize> = FxHashMap::default();
         for bb in self.body.basic_blocks.iter() {
             for s in &bb.statements {
                 if let StatementKind::Assign(b) = &s.kind {
                     let (p, rv) = &**b;
                     if p.projection.is_empty() {
                         *assigned.entry(p.local).or_default() += 1;
+                        *whole.entry(p.local).or_default() += 1;
                         self.defs.insert(p.local, rv);
                     }
                 }
             }
+        }
+        for (b, bb) in self.body.basic_blocks.iter_enumerated() {
             if let TerminatorKind::Call { destination, .. } = &bb.terminator().kind {
                 *assigned.entry(destination.local).or_default() += 2;
+                if destination.projection.is_empty() {
+                    *whole.entry(destination.local).or_default() += 1;
+                    self.call_defs.insert(destination.local, b);
+                }
             }
         }
+        let args = self.body.arg_count;
+        for i in 0..args.min(64) {
+            let t = self.ty(Local::from_usize(i + 1));
+            if matches!(t.kind(), ty::Adt(a, _) if self.cx.adt_is(a.did(), CELL_TYPES) || self.cx.adt_is(a.did(), &["brand::Gc"]))
+            {
+                self.cell_params |= 1 << i;
+            }
+        }
+        self.reassigned =
+            whole.iter().filter(|&(l, &n)| n > 1 || (1..=args).contains(&l.as_usize())).map(|(&l, _)| l).collect();
         self.defs.retain(|l, _| assigned.get(l) == Some(&1));
+        self.call_defs.retain(|l, _| assigned.get(l) == Some(&2));
 
         // What references point to, to a fixed point.
         let mut changed = true;
@@ -677,6 +828,7 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
                             path: self.cx.path(id),
                             indirect: false,
                             virtual_trait: None,
+                            ptr: None,
                             _args: Some(i.args),
                         }),
                         InstanceKind::Virtual(id, _) => {
@@ -686,6 +838,7 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
                                 path: self.cx.path(id),
                                 indirect: true,
                                 virtual_trait: tr,
+                                ptr: None,
                                 _args: None,
                             })
                         }
@@ -703,6 +856,7 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
                                 path: clo.map(|c| self.cx.path(c)).unwrap_or_else(|| self.cx.path(*d)),
                                 indirect: ptr,
                                 virtual_trait: None,
+                                ptr: None,
                                 _args: None,
                             })
                         }
@@ -712,6 +866,7 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
                         path: self.cx.path(*d),
                         indirect: false,
                         virtual_trait: None,
+                        ptr: None,
                         _args: None,
                     }),
                 }
@@ -721,6 +876,7 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
                 path: format!("fn pointer `{fty}`"),
                 indirect: true,
                 virtual_trait: None,
+                ptr: Some(fty),
                 _args: None,
             }),
             _ => None,
@@ -840,6 +996,11 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
         if p.projection.first() == Some(&ProjectionElem::Deref) {
             for &q in &self.refs[l] {
                 s = s.join(st[q.as_usize()]);
+            }
+            // (Through a raw pointer into no local: out of a cell, as the
+            // heap's reads are.)
+            if self.refs[l].is_empty() && self.ty(l).is_raw_ptr() {
+                s.ld |= s.params;
             }
         }
         if !s.init {
@@ -973,6 +1134,13 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
 
     /// What has `s`'s origins rooted from here on (while `guards` live).
     fn root_under(&self, st: &mut State, s: St, guards: u64) {
+        // (What was read out of a holder is rooted on its own now: a store
+        // into that holder no longer takes it.)
+        if s.init && s.rd != 0 {
+            for v in st.iter_mut() {
+                v.rd &= !s.rd;
+            }
+        }
         if !s.init || s.fresh == 0 && s.params == 0 {
             return;
         }
@@ -992,6 +1160,232 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
             }
             v.ok_fresh &= !s.fresh;
             v.ok_params &= !s.params;
+        }
+    }
+
+    /// Whether an argument is a cell itself (a holder whose slots a call
+    /// may read or write), not a pointer or reference to one.
+    fn is_cell_arg(&self, o: &Operand<'tcx>) -> bool {
+        match o.ty(self.body, self.cx.tcx).kind() {
+            ty::Adt(a, _) => self.cx.adt_is(a.did(), CELL_TYPES) || self.cx.adt_is(a.did(), &["brand::Gc"]),
+            _ => false,
+        }
+    }
+
+    /// The local a holder's value comes from: through copies, references,
+    /// a handle's value and the calls that return their argument as it is
+    /// (`Obj::of(v)`, `object_value(o)`).
+    fn base(&self, l: Local) -> Local {
+        if let Some(&b) = self.bases.borrow().get(&l) {
+            return b;
+        }
+        let b = self.base_uncached(l);
+        self.bases.borrow_mut().insert(l, b);
+        b
+    }
+
+    fn base_uncached(&self, l: Local) -> Local {
+        let mut l = l;
+        for _ in 0..8 {
+            match self.defs.get(&l) {
+                Some(Rvalue::Use(o, ..)) | Some(Rvalue::Cast(_, o, _)) => match op_local(o) {
+                    Some(n) => {
+                        l = n;
+                        continue;
+                    }
+                    None => break,
+                },
+                Some(Rvalue::Ref(_, _, p))
+                | Some(Rvalue::Reborrow(_, _, p))
+                | Some(Rvalue::RawPtr(_, p))
+                | Some(Rvalue::CopyForDeref(p))
+                    if p.projection.is_empty() =>
+                {
+                    l = p.local;
+                    continue;
+                }
+                Some(_) => break,
+                None => {}
+            }
+            let Some(&bb) = self.call_defs.get(&l) else { break };
+            let TerminatorKind::Call { func, args, .. } = &self.body.basic_blocks[bb].terminator().kind else { break };
+            let Some(r) = self.resolve(func) else { break };
+            let i = if matches!(
+                r.path.as_str(),
+                "brand::Handle::<'_>::v" | "brand::Handle::<'_>::peek" | "brand::Handle::<'_>::obj"
+            ) {
+                Some(0)
+            } else {
+                r.def.and_then(|d| self.cx.sums.get(&d)).and_then(|s| {
+                    let t = s.ret;
+                    (t.init && !t.un && t.fresh == 0 && t.ld == 0 && t.params.count_ones() == 1)
+                        .then(|| t.params.trailing_zeros() as usize)
+                })
+            };
+            match i.and_then(|i| args.get(i)).and_then(|a| op_local(&a.node)) {
+                Some(n) => l = n,
+                None => break,
+            }
+        }
+        l
+    }
+
+    /// A constant integer operand's value (or a local's that only copies one).
+    fn const_int(&self, o: &Operand<'tcx>) -> Option<u128> {
+        let mut o = o;
+        for _ in 0..4 {
+            match o {
+                Operand::Constant(c) => return c.const_.try_eval_bits(self.cx.tcx, self.typing_env),
+                _ => match self.defs.get(&op_local(o)?) {
+                    Some(Rvalue::Use(n, ..)) => o = n,
+                    _ => return None,
+                },
+            }
+        }
+        None
+    }
+
+    /// The slot of holder `a` the call ending `bb` names.
+    fn slot(&self, st: &State, bb: BasicBlock, a: &Operand<'tcx>) -> Option<Slot> {
+        let l = op_local(a)?;
+        let h = self.peek(st, Place::from(l).as_ref());
+        let key = self
+            .keys
+            .borrow_mut()
+            .entry(bb)
+            .or_insert_with(|| {
+                let TerminatorKind::Call { func, args, .. } = &self.body.basic_blocks[bb].terminator().kind else {
+                    return Rc::new(SlotKey { at: None });
+                };
+                let at = self.resolve(func).filter(|r| r.def.is_some()).and_then(|r| {
+                    let (i, space) = self.cx.ann.slot.get(&r.path)?;
+                    Some((space.clone(), args.get(*i).and_then(|b| self.const_int(&b.node))))
+                });
+                Rc::new(SlotKey { at })
+            })
+            .clone();
+        let base = self.base(l);
+        Some(Slot {
+            base: (!self.reassigned.contains(&base)).then_some(base),
+            path: self.base_path(base),
+            origin: ((h.params | h.fresh) != 0 && h.params & !self.cell_params == 0)
+                .then_some((h.params, h.fresh, h.rd)),
+            key,
+        })
+    }
+
+    /// The closure an operand is (or a reference to), as made in this
+    /// body: its function and its captures.
+    fn closure_of(
+        &self,
+        o: &Operand<'tcx>,
+    ) -> Option<(DefId, &'a rustc_index::IndexVec<rustc_abi::FieldIdx, Operand<'tcx>>)> {
+        let mut l = op_local(o)?;
+        for _ in 0..8 {
+            match self.defs.get(&l)? {
+                Rvalue::Aggregate(k, ops) => {
+                    return match **k {
+                        AggregateKind::Closure(c, _) => Some((c, ops)),
+                        _ => None,
+                    };
+                }
+                Rvalue::Use(o, ..) | Rvalue::Cast(_, o, _) => l = op_local(o)?,
+                Rvalue::Ref(_, _, p) | Rvalue::Reborrow(_, _, p) | Rvalue::RawPtr(_, p) | Rvalue::CopyForDeref(p)
+                    if p.projection.is_empty() =>
+                {
+                    l = p.local
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The place holder `l` (a base) was copied out of, if not a local
+    /// whole, from a local not assigned more than once: `vm.root` read
+    /// twice into two locals is one holder, and so is a closure's capture
+    /// read twice (`*(_1.0)`, through two copies of the reference). Each
+    /// projection a field or a deref: not an index, which may differ.
+    fn base_path(&self, l: Local) -> Option<String> {
+        self.path_of(l, 8)
+    }
+
+    fn path_of(&self, l: Local, depth: usize) -> Option<String> {
+        let p = match self.defs.get(&l)? {
+            Rvalue::Use(o, ..) | Rvalue::Cast(_, o, _) => o.place()?,
+            Rvalue::CopyForDeref(p) => *p,
+            _ => return None,
+        };
+        let fields = p.projection.iter().all(|e| matches!(e, ProjectionElem::Field(..) | ProjectionElem::Deref));
+        if p.projection.is_empty() || !fields {
+            return None;
+        }
+        let b = self.base(p.local);
+        let from = match (depth > 0).then(|| self.path_of(b, depth - 1)).flatten() {
+            Some(q) => q,
+            None if self.reassigned.contains(&b) => return None,
+            None => format!("{b:?}"),
+        };
+        Some(format!("{from}{:?}", p.projection))
+    }
+
+    /// The parameters (bits) into whose cells a function of summary `cs`
+    /// writes or stores.
+    fn writes_of(&self, cs: &Summary) -> u64 {
+        cs.out.iter().take(64).enumerate().filter(|(_, o)| o.init).fold(cs.wr, |m, (i, _)| m | 1 << i)
+    }
+
+    /// The arguments (bits) into whose cells a call may write: a store's
+    /// pointer, or what the callee writes or stores into.
+    fn writes(&self, r: &Resolved<'tcx>, cs: Option<&Summary>) -> u64 {
+        let mut wr = cs.map_or(0, |cs| self.writes_of(cs));
+        if r.def.is_some() {
+            for &(_, i) in WRITE_SEEDS.iter().filter(|(f, _)| *f == r.path) {
+                wr |= 1 << i;
+            }
+        }
+        // Through a function pointer: what any function made a pointer of
+        // its type writes into; every argument, if the crate makes none.
+        // Through a `dyn` (or a pointer's `Fn::call`): every argument.
+        if let Some(t) = r.ptr {
+            match self.cx.pointees.get(&recursion::ptr_key(self.cx.tcx, t)) {
+                Some(ms) => {
+                    for cs in ms.iter().filter_map(|m| self.cx.sums.get(m)) {
+                        wr |= self.writes_of(cs);
+                    }
+                }
+                None => wr = !0,
+            }
+        } else if r.indirect {
+            wr = !0;
+        }
+        wr
+    }
+
+    /// What reads `hit` (bits) read is taken out of its holder: fresh,
+    /// from its read's site (with no origin if it has no number).
+    fn take_out(&self, st: &mut State, hit: u64) {
+        for v in st.iter_mut() {
+            let b = v.rd & hit;
+            if v.init && b != 0 {
+                v.rd &= !b;
+                // (The sites of the reads it is of.)
+                let (mut f, mut u) = (0u64, false);
+                for (&r, (_, bb)) in &self.reads {
+                    if b & (1 << r) != 0 {
+                        match self.sites.get(bb) {
+                            Some(&i) => f |= 1 << i,
+                            None => u = true,
+                        }
+                    }
+                }
+                v.fresh |= f;
+                v.un |= u;
+                if v.split {
+                    v.ok_fresh |= f;
+                    v.ok_un |= u;
+                }
+            }
         }
     }
 
@@ -1042,20 +1436,31 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
         }
         // (Bottom first: what a parameter passes through keeps its kind.)
         let mut r = if s.unrooted() { St::fresh_at(site) } else { St::default() };
+        let mut ld = 0;
         for b in 0..64 {
             if s.params & (1 << b) != 0 {
                 // A closure's captures and its call's tuple: the closure.
                 let i = if b >= callee_args { 0 } else { b.min(args.len().saturating_sub(1)) };
                 if let Some(a) = args.get(i) {
-                    r = r.join(self.op_st(st, &a.node));
+                    let a = self.op_st(st, &a.node);
+                    if s.ld & (1 << b) != 0 && a.init {
+                        ld |= a.params;
+                    }
+                    r = r.join(a);
                 }
             }
+        }
+        if r.init {
+            r.ld |= ld;
         }
         if r.init { r } else { ROOTED }
     }
 
     fn run(&mut self, entry: State, report: Option<&mut Vec<Hazard>>) -> (Summary, Vec<Hazard>) {
         let body = self.body;
+        if self.dumping() {
+            eprintln!("== {}", self.cx.path(self.def));
+        }
         let n = body.basic_blocks.len();
         let mut ins: Vec<Option<State>> = vec![None; n];
         ins[0] = Some(entry);
@@ -1194,6 +1599,69 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
                 if let Some(r) = &r {
                     let gc = self.call_may_gc(st, r, args);
                     let callee_sum = r.def.and_then(|d| self.cx.sums.get(&d)).cloned();
+                    let closure = r.def.is_some_and(|d| self.cx.tcx.is_closure_like(d));
+                    // What it writes into: its arguments' cells (the caller's
+                    // parameters', then). A store into a holder's slot
+                    // (`put(o, i, v)`, `vm.store_field(o, slot, v)`): what was
+                    // read out of that slot is no longer held by it (before
+                    // the call, which may collect after it stores).
+                    // (Which parameters a cell is: the ones it is as rooted
+                    // as, and those a scope roots it as meanwhile, rooting
+                    // what was read out of it: `sc.roots([elem(state, i)])`
+                    // roots `state` as well, which is still the cell then.)
+                    let wr = if closure { 0 } else { self.writes(r, callee_sum.as_ref()) };
+                    for (i, a) in args.iter().enumerate().take(64) {
+                        if wr & (1 << i) != 0 {
+                            let s = self.peek_op(st, &a.node);
+                            if s.init {
+                                sum.wr |= s.params | s.gparams;
+                            }
+                        }
+                    }
+                    // And the closures it is given, or calls (`f()`,
+                    // `with(|| put(o, i, v))`, `handle_scope(vm, |sc| ..)`):
+                    // what they write into, their captures' cells.
+                    let mut caps: Vec<&Operand<'tcx>> = Vec::new();
+                    for a in args.iter() {
+                        if let Some((cdef, ops)) = self.closure_of(&a.node)
+                            && let Some(cs) = self.cx.sums.get(&cdef)
+                        {
+                            for (k, o) in ops.iter().enumerate() {
+                                if cs.args + k < 64 && cs.wr & (1 << (cs.args + k)) != 0 {
+                                    let s = self.peek_op(st, o);
+                                    if s.init {
+                                        sum.wr |= s.params | s.gparams;
+                                    }
+                                    caps.push(o);
+                                }
+                            }
+                        }
+                    }
+                    if wr != 0 || !caps.is_empty() {
+                        let mut hit = 0u64;
+                        let stored = args
+                            .iter()
+                            .enumerate()
+                            .take(64)
+                            .filter(|(i, a)| wr & (1 << i) != 0 && self.is_cell_arg(&a.node))
+                            .map(|(_, a)| &a.node)
+                            .chain(caps);
+                        for a in stored {
+                            if let Some(at) = self.slot(st, bb, a) {
+                                for (&rs, (read, _)) in &self.reads {
+                                    if Some(&rs) != self.read_at.get(&bb) && at.overwrites(read, rs) {
+                                        hit |= 1 << rs;
+                                    }
+                                }
+                            }
+                        }
+                        if hit != 0 {
+                            if hz.is_some() && self.dumping() {
+                                eprintln!("{bb:?} a store into a holder's slot takes out the reads {hit:b}");
+                            }
+                            self.take_out(st, hit);
+                        }
+                    }
                     if let Some(via) = gc {
                         if !sum.may_gc {
                             sum.may_gc = true;
@@ -1403,6 +1871,43 @@ impl<'a, 'tcx> BodyAn<'a, 'tcx> {
                             && self.peek_op(st, &a.node).internal
                         {
                             ret = St { internal: false, plain: false, ..self.op_st(st, &a.node) };
+                        }
+                    }
+                    // A read out of a holder's slot (`elem(o, i)`, `o.field(slot)`,
+                    // a `holds` annotation's): held by it until a store there.
+                    // (Past 64 reads, not held: fresh.)
+                    if !closure && ret.init && self.cx.is_gc(self.ty(destination.local)) {
+                        let mut from = callee_sum.as_ref().map_or(0, |cs| cs.ret.ld);
+                        if let Some(&i) = self.cx.ann.holds.get(&r.path)
+                            && r.def.is_some()
+                            && i < 64
+                        {
+                            from |= 1 << i;
+                        }
+                        // (A word set once: held by its cell for good.)
+                        if let Some(&i) = self.cx.ann.fixed.get(&r.path)
+                            && r.def.is_some()
+                            && i < 64
+                        {
+                            from &= !(1 << i);
+                        }
+                        if let Some(i) =
+                            (0..args.len().min(64)).find(|&i| from & (1 << i) != 0 && self.is_cell_arg(&args[i].node))
+                            && let Some(slot) = self.slot(st, bb, &args[i].node)
+                        {
+                            let n = self.read_at.len();
+                            match *self.read_at.entry(bb).or_insert(n) {
+                                r if r < 64 => {
+                                    self.reads.insert(r, (slot, bb));
+                                    ret.rd |= 1 << r;
+                                }
+                                _ => {
+                                    ret.un = true;
+                                    if ret.split {
+                                        ret.ok_un = true;
+                                    }
+                                }
+                            }
                         }
                     }
                     // A `Scope`'s roots (`sc.root(v)`, `sc.roots([a, b])`,
@@ -1726,6 +2231,7 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>) {
         gc_ty: Default::default(),
         holder_ty: Default::default(),
         paths: Default::default(),
+        pointees: Default::default(),
     };
     let mut defs: Vec<DefId> = Vec::new();
     for &d in tcx.mir_keys(()).iter() {
@@ -1739,6 +2245,7 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>) {
         }
         defs.push(did);
     }
+    cx.pointees = recursion::pointees(tcx, &defs);
     // Annotations that name no function (renamed, gone): fail, or they
     // would assert nothing, silently.
     {
@@ -1753,7 +2260,9 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>) {
             .chain(&a.internal)
             .chain(&a.no_cell)
             .chain(a.internal_gc.keys())
-            .chain(a.internal_holds.keys());
+            .chain(a.internal_holds.keys())
+            .chain(a.slot.keys())
+            .chain(a.fixed.keys());
         let mut stale: Vec<&String> = names
             .filter(|n| match n.strip_suffix('*') {
                 Some(pre) => !all.iter().any(|p| p.starts_with(pre)),
@@ -1819,6 +2328,9 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>) {
                 s.may_gc = false;
                 s.via = None;
             }
+            // (Reads are the body's call sites: nothing to its callers.)
+            s.ret.rd = 0;
+            s.out.iter_mut().for_each(|o| o.rd = 0);
             let old = cx.sums.get(&d);
             let new = match old {
                 Some(o) => Summary {
@@ -1827,6 +2339,7 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>) {
                     needs_root: o.needs_root | s.needs_root,
                     ret: o.ret.join(s.ret),
                     out: o.out.iter().zip(&s.out).map(|(a, b)| a.join(*b)).collect(),
+                    wr: o.wr | s.wr,
                     args: s.args,
                 },
                 None => s,
@@ -1872,8 +2385,9 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>) {
                     at = cx.sums.get(&v).and_then(|s| s.via);
                 }
                 eprintln!(
-                    "  {p}: needs_root {:b}, ret {:?}, may_gc{chain}",
+                    "  {p}: needs_root {:b}, writes {:b}, ret {:?}, may_gc{chain}",
                     cx.sums.get(&d).map_or(0, |s| s.needs_root),
+                    cx.sums.get(&d).map_or(0, |s| s.wr),
                     cx.sums.get(&d).map(|s| s.ret)
                 );
             }

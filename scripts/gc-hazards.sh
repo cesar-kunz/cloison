@@ -52,6 +52,16 @@ if ! diff <(grep -v '^#' tools/gc-hazards/fixtures/recursion.expected) <(cut -f1
     echo "gc-hazards: the recursion analysis' fixtures (tools/gc-hazards/fixtures) are not found as expected" >&2
     exit 1
 fi
+# The hazard analysis' fixtures: the hazards expected (function, hazard).
+LD_LIBRARY_PATH="$sysroot/lib" GC_HAZARDS_OUT="$target/fixture-hazards.txt" \
+    GC_HAZARDS_ANNOTATIONS=tools/gc-hazards/fixtures/holders.annotations \
+    "$tool" rustc --crate-name cloison --crate-type lib --edition 2024 --emit=metadata \
+    -o "$target/fixture.rmeta" -A warnings tools/gc-hazards/fixtures/holders.rs 2>/dev/null
+if ! diff <(grep -v '^#' tools/gc-hazards/fixtures/holders.expected) \
+    <(cut -f2,3 "$target/fixture-hazards.txt" | sort) >&2; then
+    echo "gc-hazards: the hazard analysis' fixtures (tools/gc-hazards/fixtures) are not found as expected" >&2
+    exit 1
+fi
 
 # (A check cargo finds fresh runs no rustc: forget it.)
 find "$target/debug" -path '*fingerprint*' -name '*lib-cloison*' -delete 2>/dev/null || true

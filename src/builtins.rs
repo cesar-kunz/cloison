@@ -954,6 +954,24 @@ fn array_copy(vm: &mut Vm, from: Value) -> Value {
 fn split_uncached(vm: &mut Vm, this: Value, a: &[Value]) -> Result<Value> {
     let u = this_units(this)?;
     if let Some(re) = regexp_of(arg(&a, 0)) {
+        let limit = a.get(1).copied();
+        if !(crate::props::is_object(this) || limit.is_some_and(crate::props::is_object)) {
+            return regexp_split(vm, re, &u, limit).map(Fresh::take);
+        }
+        // (The receiver's or the limit's conversion may run user code.
+        // The receiver's comes first (RegExp.prototype[@@split] step 3),
+        // after which a RegExp no more pristine takes the generic
+        // algorithm; the limit's after the species' read and the
+        // splitter's making (steps 4-8, 11), so an object limit takes it
+        // too, which converts it there: what it changes can't change
+        // the splitter.)
+        let rv = arg(&a, 0);
+        if limit.is_some_and(crate::props::is_object) || !fast_after_conversions(vm, rv, 4, false)? {
+            let sc = Scope::new(vm);
+            let input = sc.root(this_string(vm, this, &u)).v();
+            // (Read again from the arguments, which root it.)
+            return generic_after_conversions(vm, rv, 4, false, input, arg(&a, 1));
+        }
         return regexp_split(vm, re, &u, a.get(1).copied()).map(Fresh::take);
     }
     let limit = match a.get(1) {
@@ -3364,15 +3382,22 @@ fn string_match_all(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     // (The receiver's ToString before the pattern's.)
     let s = this_units(this)?;
     let pattern = arg(&a, 0);
-    let rv = if regexp_of(pattern).is_some() {
+    let made = regexp_of(pattern).is_none();
+    let sc = Scope::new(vm);
+    let rv = if !made {
         pattern
     } else {
         let p = if pattern.is_undefined() { Vec::new() } else { units(pattern).into_owned() };
         if vm.conv_failed() {
             return Err(vm.take_conv_error());
         }
-        new_regexp(vm, &p, "g")?.take()
+        new_regexp(vm, &p, "g")?.root(&sc).v()
     };
+    // (After the receiver's conversion, see `fast_after_conversions`.)
+    if converts(this, pattern) && !fast_after_conversions(vm, rv, 1, made)? {
+        let input = sc.root(this_string(vm, this, &s)).v();
+        return generic_after_conversions(vm, rv, 1, made, input, Value::UNDEFINED);
+    }
     match_all(vm, this, &s, rv).map(Fresh::take)
 }
 
@@ -3419,6 +3444,7 @@ fn string_match(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
 #[inline(always)]
 fn match_fast(vm: &mut Vm, this: Value, a: &[Value]) -> Result<Value> {
     let s = this_units(this)?;
+    let made = regexp_of(arg(a, 0)).is_none();
     let sc_rv = Scope::new(vm);
     let rv = as_regexp(vm, arg(&a, 0))?.root(&sc_rv);
     // (The RegExp, maybe made here, then the input, rooted; and each match
@@ -3431,8 +3457,68 @@ fn match_fast(vm: &mut Vm, this: Value, a: &[Value]) -> Result<Value> {
     {
         let sc = Scope::new(vm);
         let _held = sc.roots([rv.peek(), input]);
+        if converts(this, arg(a, 0)) && !fast_after_conversions(vm, rv.peek(), 0, made)? {
+            return generic_after_conversions(vm, rv.peek(), 0, made, input, Value::UNDEFINED);
+        }
         match_with(vm, &s, rv.peek(), input).map(Fresh::take)
     }
+}
+
+/// Whether a String method's conversion of `this` or of a string
+/// `pattern` may have run user code (an object's `toString`), which may
+/// have changed what [`fast_after_conversions`] checks.
+#[inline(always)]
+fn converts(this: Value, pattern: Value) -> bool {
+    crate::props::is_object(this) || crate::props::is_object(pattern) && regexp_of(pattern).is_none()
+}
+
+/// Whether RegExp `rv`, which a String method's `Symbol.<k>` (`k` as
+/// [`delegate`]'s) found pristine before converting its arguments, still
+/// is after the conversions, which may have run user code: the
+/// algorithm's reads of `exec` and of the flags (and for `matchAll` and
+/// `split` of the species, see [`copies`]) come after them. `made`: the
+/// method's own RegExp, of a string pattern, which Invoke's lookup of
+/// `Symbol.<k>` must find the builtin method too.
+fn fast_after_conversions(vm: &mut Vm, rv: Value, k: usize, made: bool) -> Result<bool> {
+    let fast = if made {
+        pristine_for(vm, rv, Some(k))?
+    } else if copies(k) {
+        pristine_for(vm, rv, Some(0))?
+    } else {
+        pristine(vm, rv)?
+    };
+    Ok(fast && (!copies(k) || species_pristine(vm, rv)))
+}
+
+/// What a String method's `Symbol.<k>` does where
+/// [`fast_after_conversions`] says no: of the string `input` (and the
+/// replacement or the limit `extra`, converted), the generic algorithm
+/// through `exec`, or for a RegExp `made` of a string pattern
+/// Invoke(rv, @@k, « input »). `rv` and `input` are rooted.
+#[cold]
+#[inline(never)]
+fn generic_after_conversions(
+    vm: &mut Vm,
+    rv: Value,
+    k: usize,
+    made: bool,
+    input: Value,
+    extra: Value,
+) -> Result<Value> {
+    if made {
+        let atom = vm.regexp_atoms[1 + k];
+        let sc = Scope::new(vm);
+        let m = vm.get_atom_b(rv, atom)?.root(&sc);
+        return vm.call_b(m.peek(), rv, &[input]).map(Fresh::take);
+    }
+    match k {
+        0 => rx_match(vm, rv, input),
+        1 => rx_match_all(vm, rv, input),
+        2 => rx_replace(vm, rv, input, extra),
+        3 => rx_search(vm, rv, input),
+        _ => rx_split(vm, rv, input, extra),
+    }
+    .map(Fresh::take)
 }
 
 /// [`match_fast`] of `s` (as the string `input`) by RegExp `rv`, both
@@ -3491,8 +3577,13 @@ fn string_search(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
 #[inline(always)]
 fn search_fast(vm: &mut Vm, this: Value, a: &[Value]) -> Result<Value> {
     let s = this_units(this)?;
+    let made = regexp_of(arg(a, 0)).is_none();
     let sc_rv = Scope::new(vm);
     let rv = as_regexp(vm, arg(&a, 0))?.root(&sc_rv);
+    if converts(this, arg(a, 0)) && !fast_after_conversions(vm, rv.peek(), 3, made)? {
+        let input = sc_rv.root(this_string(vm, this, &s)).v();
+        return generic_after_conversions(vm, rv.peek(), 3, made, input, Value::UNDEFINED);
+    }
     let re = regexp_of(rv.peek()).unwrap();
     let Some(caps) = re.exec(&s, 0) else { return Ok(Value::from_i32(-1)) };
     // (The RegExp, maybe made here, rooted while the input's string is.)
@@ -3582,6 +3673,20 @@ fn replace(vm: &mut Vm, this: Value, a: &[Value], all: bool) -> Result<Value> {
     }
     let func = replacement.is_cell() && matches!(Obj::of(replacement).class(), Class::Function | Class::Native);
     let template = if func { std::borrow::Cow::Borrowed(&[][..]) } else { units(replacement) };
+    if !func && vm.conv_failed() {
+        return Err(vm.take_conv_error());
+    }
+    // (A RegExp pristine before the receiver's or the replacement's
+    // conversion and no more after: the generic algorithm, with them.)
+    if regexp_of(pattern).is_some()
+        && (crate::props::is_object(this) || crate::props::is_object(replacement) && !func)
+        && !fast_after_conversions(vm, pattern, 2, false)?
+    {
+        let sc = Scope::new(vm);
+        let input = sc.root(this_string(vm, this, &s)).v();
+        let extra = if func { replacement } else { sc.root(vm.mu().new_string(&template).v()).v() };
+        return generic_after_conversions(vm, pattern, 2, false, input, extra);
+    }
     // The matches: each one's groups.
     let mut flat: crate::regexp::Captures = Vec::new();
     let mut stride = 1;

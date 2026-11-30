@@ -801,6 +801,33 @@ fn generate_lazy_takes_text() {
     }
 }
 
+/// A compiled module edited loads only through `Checked::new` again,
+/// which refuses bad bytecode, a script or a nested function out of range:
+/// `Vm::load`, public, loaded it unchecked and panicked on each (it
+/// is the crate's now: see `asm::Checked`'s `compile_fail` example).
+#[test]
+fn edited_modules_are_checked_again() {
+    let ok = cloison::js::compile("function f() { return 1; } f() + 1").unwrap();
+    let edits: [&dyn Fn(&mut cloison::asm::Module); 4] = [
+        &|m| m.functions.iter_mut().for_each(|f| f.code.fill(0xff)),
+        &|m| m.functions.iter_mut().for_each(|f| f.code.truncate(f.code.len() - 1)),
+        &|m| m.script = 99,
+        &|m| {
+            let s = m.script;
+            m.functions[s].closures[0] = 1000;
+        },
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut m = ok.clone().into_inner();
+        edit(&mut m);
+        assert!(cloison::asm::Checked::new(m).is_err(), "edit {i} accepted");
+    }
+    let m = cloison::asm::Checked::new(ok.into_inner()).unwrap();
+    let mut vm = Vm::new();
+    let r = vm.run(&m).unwrap();
+    assert_eq!(display(r, &vm), "2");
+}
+
 /// Warm code tiering up looks at the calls its function makes for ones
 /// worth inlining (`jit::inlining_pays`): an array literal's elements are
 /// calls with no cache, in a function that may have no other.

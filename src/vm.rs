@@ -7712,8 +7712,11 @@ impl Vm {
         }
     }
 
-    /// Load `module`'s functions; returns its top-level code.
-    pub fn load(&mut self, module: Module) -> *const Code {
+    /// Load `module`'s functions; returns its top-level code. The crate's
+    /// own: `module` is unchecked, and bad bytecode in it panics here or
+    /// worse later; embedders load through [`Vm::run`], which takes an
+    /// [`asm::Checked`](crate::asm::Checked).
+    pub(crate) fn load(&mut self, module: Module) -> *const Code {
         for n in &module.declared {
             let a = self.intern_name(n);
             self.declared.insert(a);

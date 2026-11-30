@@ -237,6 +237,13 @@ pub struct Module {
 /// let mut m = cloison::js::compile("'a' + 'b'").unwrap();
 /// m.functions[m.script].constants.clear();
 /// ```
+///
+/// Nor loaded unchecked: `Vm::load` is the crate's own.
+///
+/// ```compile_fail,E0624
+/// let m = cloison::js::compile("0").unwrap().into_inner();
+/// cloison::vm::Vm::new().load(m);
+/// ```
 #[derive(Clone, Debug)]
 pub struct Checked(Module);
 

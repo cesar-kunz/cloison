@@ -1404,6 +1404,33 @@ impl<'a> Parser<'_, 'a, '_> {
                     None => self.for_in_rest(true, name, Vec::new()),
                 };
             }
+            // `for (var x = v in o)`, in sloppy code (Annex B.3.5): `v`
+            // assigned to `x` first, then `o` evaluated, as `(x = v, o)`.
+            if decls.len() == 1
+                && !decls[0].0.is_empty()
+                && decls[0].1.is_some()
+                && catch_vars.is_empty()
+                && !self.strict()
+                && self.is("in")
+            {
+                let pos = self.pos();
+                self.advance();
+                let (name, init) = decls.into_iter().next().unwrap();
+                let target = expr(self.arena, Expr { kind: ExprKind::Ident(name.clone()), pos });
+                let assign = Expr { kind: ExprKind::Assign(None, target, expr(self.arena, init.unwrap())), pos };
+                let object = self.expression(false)?;
+                let object = Expr { kind: ExprKind::Comma(expr(self.arena, assign), expr(self.arena, object)), pos };
+                self.expect(")")?;
+                let body = stmt(self.arena, self.loop_body(Vec::new())?);
+                return Ok(StmtKind::ForIn {
+                    var: true,
+                    fresh: false,
+                    name,
+                    head: Vec::new(),
+                    object: expr(self.arena, object),
+                    body,
+                });
+            }
             Some(ForInit::Var(decls))
         } else {
             let e = self.expression(true)?;
@@ -3951,8 +3978,7 @@ impl<'a> Parser<'_, 'a, '_> {
             let kind = match self.peek() {
                 Tok::Ident(n)
                     if matches!(&**n, "get" | "set")
-                        && !matches!(self.peek_at(1), Tok::Punct("(" | "=" | ";" | "}"))
-                        && !self.toks[self.i + 1].newline_before =>
+                        && !matches!(self.peek_at(1), Tok::Punct("(" | "=" | ";" | "}" | "*")) =>
                 {
                     let k = if &**n == "get" { 1 } else { 2 };
                     self.advance();

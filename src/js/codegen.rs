@@ -6163,12 +6163,18 @@ impl<'a> Gen<'a> {
                 let kr = self.alloc(pos)?;
                 let vr = self.alloc(pos)?;
                 let tr = self.alloc(pos)?;
-                // (`this` resolved before the key is evaluated.)
+                // (`this` resolved before the key is evaluated, the base
+                // after: the reference's, which the value can't change.)
                 self.into(this, tr)?;
                 self.into(k, kr)?;
+                self.intrinsic("super_ref_base", h, 1);
+                self.star(h);
                 match op {
                     None => self.value(v)?,
                     Some(op) => {
+                        // (The key converted once, by GetValue.)
+                        self.intrinsic("super_ref_key", h, 2);
+                        self.star(kr);
                         let m2 = self.temp;
                         let g = self.alloc(pos)?;
                         self.mov(h, g);
@@ -6176,13 +6182,13 @@ impl<'a> Gen<'a> {
                         self.mov(kr, g2);
                         let g3 = self.alloc(pos)?;
                         self.mov(tr, g3);
-                        self.intrinsic("super_get", g, 3);
+                        self.intrinsic("super_get_at", g, 3);
                         self.temp = m2;
                         self.apply(op, v, pos)?;
                     }
                 }
                 self.star(vr);
-                // `[home, key, value, this]`
+                // `[base, key, value, this]`
                 let order = self.alloc(pos)?;
                 let o2 = self.alloc(pos)?;
                 let o3 = self.alloc(pos)?;
@@ -6192,7 +6198,7 @@ impl<'a> Gen<'a> {
                 self.mov(vr, o3);
                 self.mov(tr, o4);
                 // (Sloppy code's failure silent.)
-                let name = if self.f.strict { "super_set" } else { "super_set_sloppy" };
+                let name = if self.f.strict { "super_set_at" } else { "super_set_at_sloppy" };
                 self.intrinsic(name, order, 4);
                 self.temp = mark;
                 Ok(())
@@ -6314,27 +6320,13 @@ impl<'a> Gen<'a> {
                 step(self);
                 self.keyed_write(ro, rk, read);
             }
-            ExprKind::SuperMember(home, k, this) => {
-                // `[home, key, this]` read, then `[home, key, v, this]` set.
-                let h = self.alloc(pos)?;
-                self.load_home(home, pos)?;
-                self.star(h);
-                let kr = self.alloc(pos)?;
-                let tr = self.alloc(pos)?;
-                self.into(this, tr)?;
-                self.into(k, kr)?;
-                self.intrinsic("super_get", h, 3);
+            ExprKind::SuperMember(..) => {
+                // `[base, key, this]` read (the key converted once), then
+                // `[base, key, v, this]` set.
+                let h = self.super_ref(t, pos)?;
+                self.super_ref_get(h);
                 step(self);
-                let order = self.alloc(pos)?;
-                let o2 = self.alloc(pos)?;
-                let o3 = self.alloc(pos)?;
-                let o4 = self.alloc(pos)?;
-                self.star(o3);
-                self.mov(h, order);
-                self.mov(kr, o2);
-                self.mov(tr, o4);
-                let name = if self.f.strict { "super_set" } else { "super_set_sloppy" };
-                self.intrinsic(name, order, 4);
+                self.super_store(h, pos)?;
             }
             ExprKind::Call(..) => self.invalid_target(t)?,
             _ => unreachable!("the parser checks increment targets"),

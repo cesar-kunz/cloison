@@ -39,8 +39,6 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("class_setup", class_setup),
     ("define_method", define_method),
     ("super_get", super_get),
-    ("super_set", super_set),
-    ("super_set_sloppy", super_set_sloppy),
     ("super_ref_base", super_ref_base),
     ("super_ref_key", super_ref_key),
     ("super_get_at", super_get_at),
@@ -717,21 +715,6 @@ fn super_store(vm: &mut Vm, base: Value, key: Key, v: Value, this: Value) -> Res
     ordinary_set(vm, base, key, v, this)
 }
 
-/// `super[key] = v`: `[home, key, v, this]`.
-fn super_set(vm: &mut Vm, a: &[Value]) -> Result<Value> {
-    let base = super_base(a[0])?;
-    let key = {
-        let held = Scope::new(vm);
-        let _held = held.roots([base]);
-        to_property_key(vm, a[1])
-    }?;
-    let (v, this) = (a[2], a[3]);
-    if !super_store(vm, base, key, v, this)? {
-        return Err(Error::type_error("Cannot assign to a read-only property"));
-    }
-    Ok(v)
-}
-
 /// A super property reference's base, `[home]`: the home's prototype
 /// when the reference is made (MakeSuperPropertyReference), for an
 /// assignment that reads or writes it after code that may change it
@@ -790,18 +773,6 @@ fn super_set_at(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 /// [`super_put_at`] in sloppy code: failing silently.
 fn super_set_at_sloppy(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     super_put_at(vm, a)?;
-    Ok(a[2])
-}
-
-/// `super[key] = v` in sloppy code: failing silently.
-fn super_set_sloppy(vm: &mut Vm, a: &[Value]) -> Result<Value> {
-    let base = super_base(a[0])?;
-    let key = {
-        let held = Scope::new(vm);
-        let _held = held.roots([base]);
-        to_property_key(vm, a[1])
-    }?;
-    super_store(vm, base, key, a[2], a[3])?;
     Ok(a[2])
 }
 

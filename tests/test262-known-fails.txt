@@ -214,8 +214,6 @@ language/expressions/assignment/dstr/syntax-error-ident-ref-let-escaped.js
 language/expressions/assignment/fn-name-lhs-cover.js
 language/expressions/assignment/target-cover-newtarget.js
 language/expressions/assignment/target-newtarget.js
-language/expressions/assignment/target-super-computed-reference-null.js
-language/expressions/assignment/target-super-identifier-reference-null.js
 language/expressions/assignmenttargettype/direct-arrowfunction-1.js
 language/expressions/assignmenttargettype/direct-asyncarrowfunction-1.js
 language/expressions/assignmenttargettype/direct-callexpression-templateliteral.js

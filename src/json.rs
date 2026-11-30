@@ -647,6 +647,26 @@ enum RecordKind {
     Entries(crate::jit::HashMap<Vec<u16>, Record>),
 }
 
+/// Dropped by a loop, not recursing into the elements' and entries'
+/// records: the text may nest as deep as the heap allows (a million
+/// levels overflowed the native stack).
+impl Drop for Record {
+    fn drop(&mut self) {
+        fn children(k: &mut RecordKind, out: &mut Vec<Record>) {
+            match std::mem::replace(k, RecordKind::None) {
+                RecordKind::Elements(es) => out.extend(es),
+                RecordKind::Entries(es) => out.extend(es.into_values()),
+                RecordKind::None | RecordKind::Source(..) => {}
+            }
+        }
+        let mut left = Vec::new();
+        children(&mut self.kind, &mut left);
+        while let Some(mut r) = left.pop() {
+            children(&mut r.kind, &mut left);
+        }
+    }
+}
+
 /// InternalizeJSONProperty: `holder[name]` revived, its properties first;
 /// `record` what the parse made there, if anything: while `holder[name]`
 /// is still that, the reviver gets a primitive's source text in its
@@ -801,6 +821,20 @@ struct Parser<'a> {
     records: Vec<Record>,
 }
 
+/// An array or object the parser is in (see [`Parser::value_raw`]).
+struct Open<'a> {
+    v: Value,
+    obj: bool,
+    /// An object's: the key of the value being parsed.
+    key: Option<std::borrow::Cow<'a, [u16]>>,
+    /// An array's: its elements so far.
+    n: usize,
+    /// Where its values' records start (if tracking), and an object's
+    /// keys, in order.
+    base: usize,
+    keys: Vec<Vec<u16>>,
+}
+
 /// A property's name in the text as a key (`Vm::to_key` of its string).
 fn property_key(vm: &mut Vm, k: &[u16]) -> Key {
     if let Some(i) = crate::vm::canonical_index(k) {
@@ -855,106 +889,178 @@ impl<'a> Parser<'a> {
         self.value_raw(vm).map(Fresh::new)
     }
 
+    /// [`Parser::value`]'s: a loop over the text, the arrays and objects
+    /// open on a stack of its own, not a call per level. So the depth is
+    /// the heap's to bound, not the native stack's: recursing, 3,400
+    /// levels exhausted it (V8, SpiderMonkey and JSC parse 200,000).
+    /// (Their values held raw in the stack, a `Vec`: parsing only
+    /// allocates, nothing collects.)
     fn value_raw(&mut self, vm: &mut Vm) -> Result<Value> {
-        check_native_stack(vm)?;
-        self.space();
-        let start = self.i;
-        let base = self.records.len();
-        let mut keys: Vec<Vec<u16>> = Vec::new();
-        // (`container`: whether an object's, or an array's.)
-        let (v, container) = match self.peek().map(|c| c as u8 as char) {
-            Some('{') if self.peek() < Some(128) => {
-                self.i += 1;
-                let o = {
-                    let arg = object_value(vm.object_prototype);
-                    vm.mu().new_plain(arg).v()
-                };
-                if !self.eat(b'}') {
-                    loop {
-                        self.space();
-                        let k = self.string()?;
-                        if !self.eat(b':') {
-                            return Err(self.error());
-                        }
-                        // raw: parsing only allocates, nothing collects (and
-                        // no Scope here: its end would drop the records' roots).
-                        let v = self.value(vm)?.raw();
-                        // (A name the object has, stored in its slot, a
-                        // new one added: no string of it, no descriptor.)
-                        match property_key(vm, &k) {
-                            Key::Name(a) => {
-                                let ob = Obj::of(o);
-                                match ob.shape().live().lookup(a) {
-                                    Some(slot) => vm.store_field(ob, slot, v.v()),
-                                    None => {
-                                        vm.add_property_keyed(ob, a, v.v());
-                                    }
+        let mut open: Vec<Open<'a>> = Vec::new();
+        loop {
+            self.space();
+            let start = self.i;
+            // A value made whole: a primitive or an empty container; else
+            // a container opened, and on to its first value.
+            let mut v = match self.peek().map(|c| c as u8 as char) {
+                Some('{') if self.peek() < Some(128) => {
+                    self.i += 1;
+                    let o = {
+                        let arg = object_value(vm.object_prototype);
+                        vm.mu().new_plain(arg).v()
+                    };
+                    if self.eat(b'}') {
+                        self.made_container(vm, o, self.records.len(), Some(Vec::new()))
+                    } else {
+                        let key = self.key()?;
+                        open.push(Open {
+                            v: o,
+                            obj: true,
+                            key: Some(key),
+                            n: 0,
+                            base: self.records.len(),
+                            keys: Vec::new(),
+                        });
+                        continue;
+                    }
+                }
+                Some('[') if self.peek() < Some(128) => {
+                    self.i += 1;
+                    // take: parsing only allocates, nothing collects (the
+                    // open containers are held in `open`, see above).
+                    let arr = vm.mu().new_array().v();
+                    if self.eat(b']') {
+                        self.made_container(vm, arr, self.records.len(), None)
+                    } else {
+                        open.push(Open {
+                            v: arr,
+                            obj: false,
+                            key: None,
+                            n: 0,
+                            base: self.records.len(),
+                            keys: Vec::new(),
+                        });
+                        continue;
+                    }
+                }
+                Some('"') if self.peek() < Some(128) => {
+                    let s = self.string()?;
+                    // take: parsing only allocates: nothing collects before
+                    // it is stored into its container.
+                    let v = vm.mu().new_string(&s).v();
+                    self.made_primitive(vm, v, start)
+                }
+                Some('t') if self.peek() < Some(128) => {
+                    let v = self.word("true", Value::TRUE)?;
+                    self.made_primitive(vm, v, start)
+                }
+                Some('f') if self.peek() < Some(128) => {
+                    let v = self.word("false", Value::FALSE)?;
+                    self.made_primitive(vm, v, start)
+                }
+                Some('n') if self.peek() < Some(128) => {
+                    let v = self.word("null", Value::NULL)?;
+                    self.made_primitive(vm, v, start)
+                }
+                Some('-' | '0'..='9') if self.peek() < Some(128) => {
+                    let v = self.number()?;
+                    self.made_primitive(vm, v, start)
+                }
+                _ => return Err(self.error()),
+            };
+            // `v` into the innermost container open, and that one, if it
+            // ends there, into the next.
+            loop {
+                let Some(c) = open.last_mut() else { return Ok(v) };
+                let ends = if c.obj {
+                    let k = c.key.take().expect("an object's value comes after its key");
+                    // (A name the object has, stored in its slot, a new
+                    // one added: no string of it, no descriptor.)
+                    match property_key(vm, &k) {
+                        Key::Name(a) => {
+                            let ob = Obj::of(c.v);
+                            match ob.shape().live().lookup(a) {
+                                Some(slot) => vm.store_field(ob, slot, v),
+                                None => {
+                                    vm.add_property_keyed(ob, a, v);
                                 }
                             }
-                            key => vm.create_data_property(o, key, v.v())?,
                         }
-                        if self.track {
-                            keys.push(k.into_owned());
-                        }
-                        if self.eat(b'}') {
-                            break;
-                        }
-                        if !self.eat(b',') {
-                            return Err(self.error());
-                        }
+                        key => vm.create_data_property(c.v, key, v)?,
                     }
-                }
-                (o, Some(true))
-            }
-            Some('[') if self.peek() < Some(128) => {
-                self.i += 1;
-                // raw: parsing only allocates, nothing collects (and no
-                // Scope here: its end would drop the records' roots).
-                let arr = vm.mu().new_array().raw();
-                let ao = Obj::of(arr.v());
-                let mut n = 0;
-                if !self.eat(b']') {
-                    loop {
-                        // raw: nothing collects before its last use.
-                        let v = self.value(vm)?.raw();
-                        // (Pushed: traced from here on.)
-                        vm.reserve_elems(ao, n + 1);
-                        vm.store_element(ao, n, v.v());
-                        n += 1;
-                        // SAFETY: within the capacity `reserve_elems` made above.
-                        unsafe { ao.set_elems_len(n as u32) };
-                        if self.eat(b']') {
-                            break;
-                        }
-                        if !self.eat(b',') {
-                            return Err(self.error());
-                        }
+                    if self.track {
+                        c.keys.push(k.into_owned());
                     }
+                    if self.eat(b'}') {
+                        true
+                    } else if self.eat(b',') {
+                        c.key = Some(self.key()?);
+                        false
+                    } else {
+                        return Err(self.error());
+                    }
+                } else {
+                    let ao = Obj::of(c.v);
+                    // (Pushed: traced from here on.)
+                    vm.reserve_elems(ao, c.n + 1);
+                    vm.store_element(ao, c.n, v);
+                    c.n += 1;
+                    // SAFETY: within the capacity `reserve_elems` made above.
+                    unsafe { ao.set_elems_len(c.n as u32) };
+                    if self.eat(b']') {
+                        true
+                    } else if self.eat(b',') {
+                        false
+                    } else {
+                        return Err(self.error());
+                    }
+                };
+                if !ends {
+                    break;
                 }
-                (arr.v(), Some(false))
+                let c = open.pop().expect("the container just ended");
+                v = self.made_container(vm, c.v, c.base, c.obj.then_some(c.keys));
             }
-            Some('"') if self.peek() < Some(128) => {
-                let s = self.string()?;
-                (vm.mu().new_string(&s).v(), None)
-            }
-            Some('t') if self.peek() < Some(128) => (self.word("true", Value::TRUE)?, None),
-            Some('f') if self.peek() < Some(128) => (self.word("false", Value::FALSE)?, None),
-            Some('n') if self.peek() < Some(128) => (self.word("null", Value::NULL)?, None),
-            Some('-' | '0'..='9') if self.peek() < Some(128) => (self.number()?, None),
-            _ => return Err(self.error()),
-        };
+        }
+    }
+
+    /// An object's next key and its `:`.
+    #[inline(always)]
+    fn key(&mut self) -> Result<std::borrow::Cow<'a, [u16]>> {
+        self.space();
+        let k = self.string()?;
+        if !self.eat(b':') {
+            return Err(self.error());
+        }
+        Ok(k)
+    }
+
+    /// `v`, a primitive from `start` to here in the text: if tracking,
+    /// its record pushed.
+    #[inline(always)]
+    fn made_primitive(&mut self, vm: &mut Vm, v: Value, start: usize) -> Value {
         if self.track {
             if v.is_cell() {
                 vm.handles.push(v);
             }
-            let kind = match container {
-                None => RecordKind::Source(start, self.i),
-                Some(true) => RecordKind::Entries(keys.into_iter().zip(self.records.split_off(base)).collect()),
-                Some(false) => RecordKind::Elements(self.records.split_off(base)),
+            self.records.push(Record { value: v, kind: RecordKind::Source(start, self.i) });
+        }
+        v
+    }
+
+    /// `v`, an array (`keys` none) or an object (its entries' `keys`)
+    /// whose values' records were pushed from `base` on: if tracking, its
+    /// record pushed, those taken off into it.
+    fn made_container(&mut self, vm: &mut Vm, v: Value, base: usize, keys: Option<Vec<Vec<u16>>>) -> Value {
+        if self.track {
+            vm.handles.push(v);
+            let kind = match keys {
+                Some(keys) => RecordKind::Entries(keys.into_iter().zip(self.records.split_off(base)).collect()),
+                None => RecordKind::Elements(self.records.split_off(base)),
             };
             self.records.push(Record { value: v, kind });
         }
-        Ok(v)
+        v
     }
 
     /// A JSON number: `-? int frac? exp?`, `int` without leading zeros.

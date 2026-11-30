@@ -1,5 +1,5 @@
 // Recursion too deep throws, where a `catch` around it catches it: calls
-// (`RangeError`), `JSON.parse`'s and `JSON.stringify`'s nesting
+// (`RangeError`), the nesting `JSON.parse` revives and `JSON.stringify`'s
 // (`RangeError`, as the native stack runs low), a pattern's groups and a
 // program's nesting (`SyntaxError`, see `crate::stack`), rather than
 // overflowing the native stack.
@@ -8,8 +8,8 @@
 var out = [];
 function t(name, f) { try { out.push(name + ":" + f()); } catch (e) { out.push(name + ":" + e.name); } }
 t("rec", function () { function f() { f(); } try { f(); } catch (e) { return "caught " + e.name; } });
-t("parse", function () { JSON.parse("[".repeat(100000) + "]".repeat(100000)); return "ok"; });
-t("object", function () { JSON.parse('{"a":'.repeat(100000) + "1" + "}".repeat(100000)); return "ok"; });
+t("parse", function () { JSON.parse("[".repeat(100000) + "]".repeat(100000), function (k, v) { return v; }); return "ok"; });
+t("object", function () { JSON.parse('{"a":'.repeat(100000) + "1" + "}".repeat(100000), function (k, v) { return v; }); return "ok"; });
 t("stringify", function () { var o = []; for (var i = 0; i < 100000; i++) o = [o]; JSON.stringify(o); return "ok"; });
 t("re", function () { new RegExp("(".repeat(50000) + "a" + ")".repeat(50000)); return "ok"; });
 t("re100", function () { return new RegExp("(".repeat(100) + "a" + ")".repeat(100)).test("a"); });

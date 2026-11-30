@@ -15294,7 +15294,12 @@ impl Lowering<'_> {
         // Nor a `that` of `f.call(that, …)` to convert: the runtime does.
         // Nor a function passing its arguments on, which reads them from
         // its frame's header (see `Insn::forward`).
-        if callee.live().interpreted || self.nullable_this(i, fo) || self.frame_args(callee) {
+        // Nor `new` of one that isn't a constructor: the runtime throws.
+        if callee.live().interpreted
+            || self.nullable_this(i, fo)
+            || self.frame_args(callee)
+            || i.op == Op::Construct && !callee.live().constructor()
+        {
             return false;
         }
         // Its only closure, which its lowerings for direct calls (with no
@@ -16037,7 +16042,8 @@ impl Lowering<'_> {
         // Not a derived class's: its `this` is `super(…)`'s, and a return
         // without that call throws (test262's `super-must-be-called`, once
         // `assert.throws`, which has a `try`, ran compiled).
-        if code.kind == 3 {
+        // Nor one that isn't a constructor: `new` throws, in the runtime.
+        if code.kind == 3 || !code.constructor() {
             return None;
         }
         let seen = code.ctor_result.get();

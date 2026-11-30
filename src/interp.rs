@@ -5955,7 +5955,10 @@ pub(crate) unsafe fn call_from_jit(
         let bytecode = fv.is_cell() && Obj::of(fv).class() == Class::Function;
         // `f.apply(that, list)`'s arguments (alive until the call returns).
         let spread: Vec<Value>;
-        if !bytecode {
+        // (`new` of a bytecode function that isn't a constructor, a method,
+        // an arrow, a generator or an async one, goes to `construct_own`,
+        // which throws, as `op_construct`'s slow path does.)
+        if !bytecode || op == Op::Construct && !Obj::of(fv).code().live().constructor() {
             // `f.call(that, …args)` with `f` a bytecode function: call `f`;
             // `f.apply(that, list)`: call `f` with `list`'s elements.
             if op == Op::Call

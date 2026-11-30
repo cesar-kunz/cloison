@@ -6363,6 +6363,113 @@ log.push(eval("4; { using c = null; }"));
     );
 }
 
+/// Async disposal takes DisposeResources' awaits and no more: the end of
+/// an `await using` statement list resumes with the last of them, a
+/// sync `[Symbol.dispose]` that throws is awaited as its rejected promise,
+/// and `%AsyncIteratorPrototype%[Symbol.asyncDispose]` without a
+/// `return` resolves at once. Expected values from SpiderMonkey,
+/// JavaScriptCore and V8, which agree.
+#[test]
+fn async_disposal_takes_the_specs_ticks() {
+    let src = r#"
+var lines = [];
+function ticker(log, n) {
+  var p = Promise.resolve();
+  for (let i = 1; i <= n; i++) p = p.then(() => log.push("t" + i));
+  return p;
+}
+function show(e) {
+  if (e instanceof SuppressedError) return "S(" + show(e.error) + "," + show(e.suppressed) + ")";
+  return String(e);
+}
+var AIP = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}.prototype));
+var cases = [
+  ["null", async (log) => { { await using x = null; } log.push("after"); }],
+  ["null+sync", async (log) => { { using s = { [Symbol.dispose]() { log.push("s"); } }; await using n = null; } log.push("after"); }],
+  ["sync+null", async (log) => { { await using n = null; using s = { [Symbol.dispose]() { log.push("s"); } }; } log.push("after"); }],
+  ["async", async (log) => { { await using a = { async [Symbol.asyncDispose]() { log.push("a"); } }; } log.push("after"); }],
+  ["async-throw", async (log) => { { await using a = { [Symbol.asyncDispose]() { log.push("a"); throw "x"; } }; } log.push("after"); }],
+  ["async-reject", async (log) => { { await using a = { [Symbol.asyncDispose]() { log.push("a"); return Promise.reject("r"); } }; } log.push("after"); }],
+  ["sync-throw", async (log) => {
+      await using a = { [Symbol.dispose]() { log.push("A"); } };
+      await using b = { [Symbol.dispose]() { log.push("B"); throw 1; } };
+  }],
+  ["null+sync-throw", async (log) => {
+      await using n = null;
+      await using b = { [Symbol.dispose]() { log.push("B"); throw 1; } };
+  }],
+  ["two-throws", async (log) => {
+      await using a = { [Symbol.dispose]() { log.push("a"); throw "A"; } };
+      await using b = { async [Symbol.asyncDispose]() { log.push("b"); throw "B"; } };
+      throw "body";
+  }],
+  ["return", async (log) => { { await using a = { [Symbol.dispose]() { log.push("a"); } }; return 5; } }],
+  ["loop-break", async (log) => {
+      for (let i = 0; i < 3; i++) { await using a = { [Symbol.dispose]() { log.push("a" + i); } }; if (i == 1) break; }
+      log.push("after");
+  }],
+  ["for-of", async (log) => {
+      for (await using x of [null, { [Symbol.dispose]() { log.push("x"); } }]) log.push("body");
+      log.push("after");
+  }],
+  ["for-await-of", async (log) => {
+      for await (await using x of [null, { [Symbol.dispose]() { log.push("x"); } }]) log.push("body");
+      log.push("after");
+  }],
+  ["stack-sync-throw", async (log) => {
+      var s = new AsyncDisposableStack();
+      s.use({ [Symbol.dispose]() { log.push("A"); } });
+      s.use({ [Symbol.dispose]() { log.push("B"); throw 1; } });
+      await s.disposeAsync();
+  }],
+  ["stack-mixed", async (log) => {
+      var s = new AsyncDisposableStack();
+      s.defer(() => { log.push("d1"); });
+      s.adopt(1, (v) => { log.push("ad" + v); throw "AD"; });
+      s.use({ [Symbol.dispose]() { log.push("u"); } });
+      s.defer(async () => { log.push("d2"); });
+      await s.disposeAsync();
+  }],
+  ["gen", async (log) => {
+      async function* g() { await using a = { [Symbol.dispose]() { log.push("a"); } }; yield 1; log.push("g-end"); }
+      for await (var v of g()) log.push("v" + v);
+      log.push("after");
+  }],
+  ["iterator-no-return", (log) => AIP[Symbol.asyncDispose].call({}).then(() => log.push("disposed"))],
+];
+(async () => {
+  for (const [name, f] of cases) {
+    const log = [];
+    const done = ticker(log, 8);
+    f(log).then((v) => log.push("ok:" + v), (e) => log.push("err:" + show(e)));
+    await done;
+    await null; await null;
+    lines.push(name + ": " + log.join(" "));
+  }
+  globalThis.out = lines.join("\n");
+})();
+"#;
+    let want = "\
+null: t1 after t2 ok:undefined t3 t4 t5 t6 t7 t8
+null+sync: t1 s after t2 ok:undefined t3 t4 t5 t6 t7 t8
+sync+null: s t1 after t2 ok:undefined t3 t4 t5 t6 t7 t8
+async: a t1 after t2 ok:undefined t3 t4 t5 t6 t7 t8
+async-throw: a t1 err:x t2 t3 t4 t5 t6 t7 t8
+async-reject: a t1 t2 err:r t3 t4 t5 t6 t7 t8
+sync-throw: B t1 A t2 t3 err:1 t4 t5 t6 t7 t8
+null+sync-throw: B t1 t2 err:1 t3 t4 t5 t6 t7 t8
+two-throws: b t1 a t2 t3 err:S(A,S(B,body)) t4 t5 t6 t7 t8
+return: a t1 t2 ok:5 t3 t4 t5 t6 t7 t8
+loop-break: a0 t1 a1 t2 after t3 ok:undefined t4 t5 t6 t7 t8
+for-of: body t1 body x t2 after t3 ok:undefined t4 t5 t6 t7 t8
+for-await-of: t1 t2 body t3 t4 t5 body x t6 t7 t8 after ok:undefined
+stack-sync-throw: B t1 A t2 t3 t4 err:1 t5 t6 t7 t8
+stack-mixed: d2 t1 u t2 ad1 d1 t3 t4 t5 err:AD t6 t7 t8
+gen: t1 t2 v1 g-end a t3 t4 after t5 ok:undefined t6 t7 t8
+iterator-no-return: t1 disposed t2 ok:2 t3 t4 t5 t6 t7 t8";
+    assert_eq!(out_after_jobs(src), want);
+}
+
 /// Files `files` (name, text) in a directory of their own, for modules to
 /// import each other: its path.
 fn module_dir(test: &str, files: &[(&str, &str)]) -> PathBuf {

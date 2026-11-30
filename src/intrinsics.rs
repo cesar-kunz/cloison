@@ -102,6 +102,12 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("dispose_add", dispose_add),
     ("dispose_run", dispose_run),
     ("dispose_run_async", dispose_run_async),
+    ("dispose_step", |vm, a| crate::dispose::dispose_step(vm, a[0]).map(Value::from_bool)),
+    ("dispose_pending", |_, a| Ok(crate::dispose::dispose_pending(a[0]))),
+    ("dispose_threw", |vm, a| {
+        crate::dispose::dispose_threw(vm, a[0], a[1]);
+        Ok(Value::UNDEFINED)
+    }),
     ("dynamic_import", |vm, a| crate::module::dynamic_import(vm, a[0], a[1], a[2], a[3]).map(Fresh::take)),
     ("import_meta", |vm, a| crate::module::import_meta(vm, a[0]).map(Fresh::take)),
 ];
@@ -121,14 +127,16 @@ fn dispose_run(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     crate::dispose::dispose_resources(vm, a[0], completion).map(Fresh::take)
 }
 
-/// As [`dispose_run`] with `await using` declarations: a promise of their
-/// disposal to await, or `undefined` if there is nothing to dispose of (no
-/// await then; `error` thrown, if any).
+/// As [`dispose_run`] with `await using` declarations: their disposal's
+/// run, for the statement list to step through (`dispose_step`,
+/// `dispose_pending`, `dispose_threw`) with awaits of its own, or
+/// `undefined` if there is nothing to dispose of (no await then; `error`
+/// thrown, if any).
 fn dispose_run_async(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     if crate::dispose::is_empty(a[0]) {
         return if a[1] == Value::TRUE { Err(Error::thrown(a[2])) } else { Ok(Value::UNDEFINED) };
     }
-    crate::dispose::dispose_resources_async(vm, a[0], a[1] == Value::TRUE, a[2]).map(Fresh::take)
+    crate::dispose::start_async(vm, a[0], a[1] == Value::TRUE, a[2]).map(Fresh::take)
 }
 
 /// The id of the intrinsic `name`.

@@ -309,9 +309,10 @@ fn dispose_resources_raw(vm: &mut Vm, state: Value, completion: Result<Value>) -
     completion
 }
 
-/// The async disposal helper: `(resources, hasError, error)` to a promise
-/// settled once each resource is disposed of (DisposeResources with its
-/// awaits), made on first use.
+/// The async disposal helper: a run (see [`start_async`]) to a promise
+/// settled once each resource is disposed of, made on first use: the
+/// language's awaits of what [`dispose_step`] leaves to await, as
+/// `lower_using` lowers an `await using` statement list's end.
 #[inline(always)]
 fn async_helper(vm: &mut Vm) -> Result<Fresh<'_>> {
     async_helper_raw(vm).map(Fresh::new)
@@ -326,56 +327,75 @@ fn async_helper_raw(vm: &mut Vm) -> Result<Value> {
     let make = crate::builtins::run_source(vm, ASYNC_DISPOSE)?.root(&sc_make);
     let h = vm.handle_scope(|vm| {
         vm.handles.push(make.peek());
-        let call = object_value(vm.native_function("call", helper_call, 2, crate::jit::Ty::Any, false).ptr());
-        vm.handles.push(call);
-        let suppress =
-            object_value(vm.native_function("suppress", helper_suppress, 2, crate::jit::Ty::Any, false).ptr());
-        vm.handles.push(suppress);
-        vm.call_b(make.peek(), Value::UNDEFINED, &[call, suppress]).map(Fresh::take)
+        let any = crate::jit::Ty::Any;
+        let step = object_value(vm.native_function("step", helper_step, 1, any, false).ptr());
+        vm.handles.push(step);
+        let pending = object_value(vm.native_function("pending", helper_pending, 1, any, false).ptr());
+        vm.handles.push(pending);
+        let threw = object_value(vm.native_function("threw", helper_threw, 2, any, false).ptr());
+        vm.handles.push(threw);
+        vm.call_b(make.peek(), Value::UNDEFINED, &[step, pending, threw]).map(Fresh::take)
     })?;
     vm.dispose_roots[Root::AsyncHelper as usize] = h;
     Ok(h)
 }
 
-/// DisposeResources with hint async (ECMA-262 §9.5.6), its kinds as
-/// [`SYNC`] and the others number them.
-const ASYNC_DISPOSE: &str = r#"(function (call, suppress) {
+/// The driver of an async disposal's steps.
+const ASYNC_DISPOSE: &str = r#"(function (step, pending, threw) {
   "use strict";
-  return async function (resources, hasError, error) {
-    let needsAwait = false, hasAwaited = false;
-    for (let i = resources.length - 3; i >= 0; i -= 3) {
-      const value = resources[i], method = resources[i + 1], kind = resources[i + 2];
-      const sync = kind === 0 || kind === 3;
-      if (sync && needsAwait && !hasAwaited) {
-        await undefined;
-        needsAwait = false;
-      }
-      if (kind === 5) {
-        needsAwait = true;
-        continue;
-      }
-      try {
-        const r = kind === 3 || kind === 4 ? call(method, undefined, value) : call(method, value);
-        if (!sync) {
-          await (kind === 2 ? undefined : r);
-          hasAwaited = true;
-        }
-      } catch (e) {
-        error = hasError ? suppress(e, error) : e;
-        hasError = true;
-      }
+  return async function (run) {
+    while (step(run)) {
+      try { await pending(run); } catch (e) { threw(run, e); }
     }
-    if (needsAwait && !hasAwaited) await undefined;
-    if (hasError) throw error;
   };
 })"#;
 
-fn helper_call(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    vm.call_b(arg(&a, 0), arg(&a, 1), a.get(2..).unwrap_or(&[])).map(Fresh::take)
+fn helper_step(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
+    dispose_step(vm, arg(&a, 0)).map(Value::from_bool)
 }
 
-fn helper_suppress(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    Ok(suppressed_error(vm, arg(&a, 0), arg(&a, 1)))
+fn helper_pending(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
+    Ok(dispose_pending(arg(&a, 0)))
+}
+
+fn helper_threw(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
+    dispose_threw(vm, arg(&a, 0), arg(&a, 1));
+    Ok(Value::UNDEFINED)
+}
+
+// An async disposal under way (DisposeResources with hint async-dispose,
+// ECMA-262 §9.5.6), a hidden array of its variables: the resources left
+// to dispose of the first `RUN_LEFT` triples of `RUN_RESOURCES`, what to
+// await next `RUN_PENDING`.
+const RUN_RESOURCES: usize = 0;
+const RUN_LEFT: usize = 1;
+const RUN_NEEDS_AWAIT: usize = 2;
+const RUN_HAS_AWAITED: usize = 3;
+const RUN_HAS_ERROR: usize = 4;
+const RUN_ERROR: usize = 5;
+const RUN_PENDING: usize = 6;
+
+/// DisposeResources with hint async of capability `state`'s resources
+/// after a throw of `error` (if `has_error`), begun: its run, to step
+/// through with [`dispose_step`], awaiting [`dispose_pending`] between
+/// steps (and passing what that throws to [`dispose_threw`]). The awaits
+/// are the caller's, so that it resumes as soon as the last one does.
+#[inline(always)]
+pub(crate) fn start_async(vm: &mut Vm, state: Value, has_error: bool, error: Value) -> Result<Fresh<'_>> {
+    start_async_raw(vm, state, has_error, error).map(Fresh::new)
+}
+
+fn start_async_raw(vm: &mut Vm, state: Value, has_error: bool, error: Value) -> Result<Value> {
+    let resources = elem(state, RESOURCES);
+    let sc_h = Scope::new(vm);
+    // (Out of `state` from here, `resources` is only this frame's: rooted
+    // across the allocations. As `error`, which only the caller may hold.)
+    let _held = sc_h.roots([resources, error]);
+    let empty = vm.mu().new_array();
+    put(state, RESOURCES, empty.v());
+    let left = Value::from_i32((len(resources) / 3) as i32);
+    let (f, has) = (Value::FALSE, Value::from_bool(has_error));
+    crate::array::new_array_of(vm, &[resources, left, f, f, has, error, Value::UNDEFINED]).map(Fresh::take)
 }
 
 /// DisposeResources with hint async of capability `state`'s resources
@@ -386,17 +406,105 @@ pub(crate) fn dispose_resources_async(vm: &mut Vm, state: Value, has_error: bool
 }
 
 fn dispose_resources_async_raw(vm: &mut Vm, state: Value, has_error: bool, error: Value) -> Result<Value> {
-    let resources = elem(state, RESOURCES);
     let sc_h = Scope::new(vm);
-    // (Out of `state` from here, `resources` is only this frame's, and a
-    // native stack word pins a cell but keeps nothing alive: rooted
-    // before the allocation and the helper's compile and run, which
-    // collect. As `error`, which only the caller may hold.)
-    let _held = sc_h.roots([resources, error]);
-    let empty = vm.mu().new_array();
-    put(state, RESOURCES, empty.v());
+    let run = start_async(vm, state, has_error, error)?.root(&sc_h);
     let h = async_helper(vm)?.root(&sc_h);
-    vm.call_b(h.peek(), Value::UNDEFINED, &[resources, Value::from_bool(has_error), error]).map(Fresh::take)
+    vm.call_b(h.peek(), Value::UNDEFINED, &[run.peek()]).map(Fresh::take)
+}
+
+/// The next step of async disposal `run`: its resources disposed of up to
+/// its next Await, `true` if there is one (of [`dispose_pending`]); else,
+/// once done, `false`, or the disposal's error thrown.
+pub(crate) fn dispose_step(vm: &mut Vm, run: Value) -> Result<bool> {
+    let sc = Scope::new(vm);
+    // (Held across the disposers, which may collect.)
+    let run = sc.root(run);
+    loop {
+        let r = run.peek();
+        let left = elem(r, RUN_LEFT).as_i32_unchecked() as usize;
+        let await_owed = elem(r, RUN_NEEDS_AWAIT) == Value::TRUE && elem(r, RUN_HAS_AWAITED) != Value::TRUE;
+        if left == 0 {
+            if await_owed {
+                // (Step 4: Await(undefined).)
+                put(r, RUN_NEEDS_AWAIT, Value::FALSE);
+                put(r, RUN_PENDING, Value::UNDEFINED);
+                return Ok(true);
+            }
+            if elem(r, RUN_HAS_ERROR) == Value::TRUE {
+                return Err(Error::thrown(elem(r, RUN_ERROR)));
+            }
+            return Ok(false);
+        }
+        let resources = elem(r, RUN_RESOURCES);
+        let k = left - 1;
+        let (v, method) = (elem(resources, 3 * k), elem(resources, 3 * k + 1));
+        let kind = elem(resources, 3 * k + 2).as_i32_unchecked();
+        let sync = kind == SYNC || kind == ADOPT_SYNC;
+        if sync && await_owed {
+            // (Step 3.d: an Await before a sync-dispose resource.)
+            put(r, RUN_NEEDS_AWAIT, Value::FALSE);
+            put(r, RUN_PENDING, Value::UNDEFINED);
+            return Ok(true);
+        }
+        put(r, RUN_LEFT, Value::from_i32(k as i32));
+        if kind == NULL_ASYNC {
+            // (Step 3.f: no method.)
+            put(r, RUN_NEEDS_AWAIT, Value::TRUE);
+            continue;
+        }
+        let result = match kind {
+            ADOPT_SYNC | ADOPT_ASYNC => vm.call_b(method, Value::UNDEFINED, &[v]),
+            _ => vm.call_b(method, v, &[]),
+        };
+        match result {
+            Ok(x) if !sync => {
+                // (Step 3.e.ii: the result awaited; a sync method's, in an
+                // async place, through GetDisposeMethod's closure: a
+                // promise of undefined.)
+                let x = if kind == ASYNC_FROM_SYNC { Value::UNDEFINED } else { x.take() };
+                let r = run.peek();
+                put(r, RUN_PENDING, x);
+                put(r, RUN_HAS_AWAITED, Value::TRUE);
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let sc_e = Scope::new(vm);
+                let e = thrown(vm, e)?.root(&sc_e);
+                dispose_threw(vm, run.peek(), e.peek());
+                if kind == ASYNC_FROM_SYNC {
+                    // (GetDisposeMethod's closure turns the throw into a
+                    // rejected promise, awaited as any result.)
+                    let r = run.peek();
+                    put(r, RUN_PENDING, Value::UNDEFINED);
+                    put(r, RUN_HAS_AWAITED, Value::TRUE);
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
+/// What async disposal `run` awaits next (after [`dispose_step`]).
+pub(crate) fn dispose_pending(run: Value) -> Value {
+    let v = elem(run, RUN_PENDING);
+    put(run, RUN_PENDING, Value::UNDEFINED);
+    v
+}
+
+/// Async disposal `run`'s error set to `e`, suppressing the one before
+/// (step 3.e.iii).
+pub(crate) fn dispose_threw(vm: &mut Vm, run: Value, e: Value) {
+    if elem(run, RUN_HAS_ERROR) == Value::TRUE {
+        let sc = Scope::new(vm);
+        // (Held across the allocation.)
+        let [run, _] = sc.roots([run, e]);
+        let s = suppressed_error(vm, e, elem(run.peek(), RUN_ERROR));
+        put(run.peek(), RUN_ERROR, s);
+    } else {
+        put(run, RUN_ERROR, e);
+        put(run, RUN_HAS_ERROR, Value::TRUE);
+    }
 }
 
 // ---- SuppressedError ----
@@ -576,19 +684,26 @@ fn iterator_dispose(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
 /// `%AsyncIteratorPrototype%[Symbol.asyncDispose]()`: a promise of
 /// `this.return()` settling (to undefined), if it has one.
 fn async_iterator_dispose(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
-    let r = (|| -> Result<Value> {
+    let r = (|| -> Result<Option<Value>> {
         let a = vm.intern_name("return");
         let sc_m = Scope::new(vm);
         let m = vm.get_atom_b(this, a)?.root(&sc_m);
         if m.peek().is_undefined() || m.peek().is_null() {
-            return Ok(Value::UNDEFINED);
+            return Ok(None);
         }
-        vm.call_b(m.peek(), this, &[]).map(Fresh::take)
+        vm.call_b(m.peek(), this, &[]).map(|v| Some(v.take()))
     })();
     match r {
         Err(e) => rejected(vm, e).map(Fresh::take),
+        // (No `return`: the promise resolved at once, step 5.)
+        Ok(None) => {
+            let sc_p = Scope::new(vm);
+            let p = sc_p.root(crate::promise::new_promise(vm));
+            crate::promise::resolve_own(vm, p.peek(), Value::UNDEFINED)?;
+            Ok(p.peek())
+        }
         // (PromiseResolve of the result, then to undefined.)
-        Ok(v) => {
+        Ok(Some(v)) => {
             // (`return()`'s result held across the helper's first making:
             // rooted.)
             // take: a function the VM keeps (`vm.dispose_roots`).

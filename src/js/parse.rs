@@ -28,6 +28,8 @@ struct UsingNames {
     error: Name,
     caught: Name,
     pending: Name,
+    /// What an await of the disposal throws.
+    thrown: Name,
 }
 
 pub fn parse<'a>(toks: &mut [Token], arena: &'a Arenas<'a>) -> Result<Program<'a>, Error> {
@@ -1032,8 +1034,9 @@ impl<'a> Parser<'_, 'a, '_> {
             error: format!("%usingerr{k}").into(),
             caught: format!("{}{k}", super::ast::USING_CATCH).into(),
             pending: format!("%usingres{k}").into(),
+            thrown: format!("%usingthrown{k}").into(),
         };
-        for n in [&names.state, &names.has, &names.error, &names.caught, &names.pending] {
+        for n in [&names.state, &names.has, &names.error, &names.caught, &names.pending, &names.thrown] {
             self.hidden_var(n.clone());
         }
         names
@@ -1152,17 +1155,25 @@ impl<'a> Parser<'_, 'a, '_> {
         ];
         let args = vec![id(&names.state), id(&names.has), id(&names.error)];
         let finally = if is_await {
-            let run = Expr { kind: ExprKind::Intrinsic("dispose_run_async", args), pos };
-            let wait = Stmt {
-                kind: StmtKind::Lexical(
-                    false,
-                    vec![("".into(), Some(Expr { kind: ExprKind::Await(expr(self.arena, id(&names.pending))), pos }))],
-                ),
+            // (`%run = dispose_run_async(…); if (%run) while
+            // (dispose_step(%run)) try { await dispose_pending(%run); }
+            // catch (%thrown) { dispose_threw(%run, %thrown); }`: the
+            // awaits DisposeResources takes, in this frame, so that the
+            // list's end resumes with the last of them.)
+            let lone = |e: Expr<'a>| Stmt { kind: StmtKind::Lexical(false, vec![("".into(), Some(e))]), pos };
+            let call = |name: &'static str, args: Vec<Expr<'a>>| Expr { kind: ExprKind::Intrinsic(name, args), pos };
+            let run = call("dispose_run_async", args);
+            let pending = call("dispose_pending", vec![id(&names.pending)]);
+            let wait = lone(Expr { kind: ExprKind::Await(expr(self.arena, pending)), pos });
+            let threw = lone(call("dispose_threw", vec![id(&names.pending), id(&names.thrown)]));
+            let step = Stmt { kind: StmtKind::Try(vec![wait], Some((names.thrown.clone(), vec![threw])), None), pos };
+            let steps = Stmt {
+                kind: StmtKind::While(call("dispose_step", vec![id(&names.pending)]), stmt(self.arena, step)),
                 pos,
             };
             vec![
                 assign(self, &names.pending, run),
-                Stmt { kind: StmtKind::If(id(&names.pending), stmt(self.arena, wait), None), pos },
+                Stmt { kind: StmtKind::If(id(&names.pending), stmt(self.arena, steps), None), pos },
             ]
         } else {
             vec![Stmt {

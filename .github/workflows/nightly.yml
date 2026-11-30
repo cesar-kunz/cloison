@@ -1,7 +1,8 @@
 # Once a day (and by hand, from the Actions tab): the tests on arm64 and
 # with the `intl` feature, all the scripts under precise Rust roots and
 # stress (the `// stress slow:` ones too), the scripts with every
-# collection moving cells (scripts/evacuation-stress.py), test262
+# collection moving cells (scripts/evacuation-stress.py), the scripts
+# and test262 in every tier (scripts/tier-diff.py), test262
 # against the failures known, and the `intl` tests and test262 again
 # with debug assertions (pull requests run the default tests with them,
 # ci.yml).
@@ -68,6 +69,35 @@ jobs:
       # stale address or a value rooted nowhere crashes or differs. What
       # takes over 30 s is listed, not failed (see the script).
       - run: python3 -I scripts/evacuation-stress.py --jobs 4 --limit 30
+
+  tier-diff:
+    name: Scripts and test262, every tier
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # (`debug_assert!`s on: the JIT's checks of what it selected.)
+      CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install || rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: debug-assertions
+      # (How two runs' outcomes are classified: a repeated crash fails.)
+      - run: python3 -I scripts/tier-diff.py --self-test
+      - run: cargo build --release --bin cloison
+      # Each file interpreted, compiled after one and after two back edges
+      # (`CLOISON_TIER`) and by default: any difference in output or exit
+      # status, or a crash, fails (see the script).
+      - run: python3 -I scripts/tier-diff.py --jobs 4 --limit 30
+      - name: Check out test262
+        run: |
+          rev=$(sed -n 's/^# test262 //p' tests/test262-known-fails.txt)
+          git init -q test262
+          git -C test262 fetch -q --depth 1 https://github.com/tc39/test262.git "$rev"
+          git -C test262 checkout -q FETCH_HEAD
+      # (test262's script tests: about 4 minutes.)
+      - run: python3 -I scripts/tier-diff.py --jobs 4 --limit 30 --test262
 
   debug-assertions:
     name: Tests and test262 (debug assertions)

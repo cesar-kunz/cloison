@@ -9,27 +9,78 @@
 #   scripts/gc-hazards.sh --update   rewrite the baseline
 # Needs the pinned toolchain's `rustc-dev` (rustup component add rustc-dev
 # llvm-tools-preview). The analysis' assumptions: tools/gc-hazards/annotations.txt.
+# The same run finds the recursion with no native stack check (see
+# tools/gc-hazards/src/recursion.rs): each cycle it finds must be reviewed
+# in tools/gc-hazards/recursion.txt, a new one fails.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 target=${GC_HAZARDS_TARGET:-target/gc-hazards}
 baseline=tools/gc-hazards/baseline.txt
 # Hazards reviewed and safe: a baseline line, a tab, `# ` and why.
 safe=tools/gc-hazards/safe.txt
+# Cycles reviewed as bounded: the cycle's functions and the fingerprint of
+# its unchecked edges, a tab, `# ` and why.
+reviewed=tools/gc-hazards/recursion.txt
 mkdir -p "$target"
 out=$(realpath "$target")/hazards.txt
+rec=$(realpath "$target")/recursion.txt
 
 # The driver links rustc's libraries dynamically: not with the static host
 # flags of .cargo/config.toml (RUSTFLAGS overrides them).
 RUSTFLAGS="-Cdebuginfo=0" cargo build --quiet --release --manifest-path tools/gc-hazards/Cargo.toml \
     --target-dir "$target/tool"
 sysroot=$(rustc --print sysroot)
+tool=$(realpath "$target")/tool/release/gc-hazards
+
+# The recursion analysis on its fixtures first (a second): the cycles
+# expected, and a planted edge changing its component's key.
+fixture() {
+    LD_LIBRARY_PATH="$sysroot/lib" GC_HAZARDS_RECURSION_OUT="$1" GC_HAZARDS_RECURSION_ONLY=1 \
+        GC_HAZARDS_OUT="$target/fixture-hazards.txt" GC_HAZARDS_ANNOTATIONS=/dev/null \
+        "$tool" rustc --crate-name cloison --crate-type lib --edition 2024 --emit=metadata \
+        -o "$target/fixture.rmeta" -A warnings "${@:2}" tools/gc-hazards/fixtures/recursion.rs 2>/dev/null
+}
+fixture "$target/fixture.txt"
+fixture "$target/fixture-plant.txt" --cfg plant
+# (A planted component: found, with another key.)
+planted() {
+    grep -qF -- "$1 [" "$target/fixture-plant.txt" &&
+        ! grep -qxF -- "$(grep -F -- "$1 [" "$target/fixture.txt" | cut -f1)" <(cut -f1 "$target/fixture-plant.txt")
+}
+if ! diff <(grep -v '^#' tools/gc-hazards/fixtures/recursion.expected) <(cut -f1 "$target/fixture.txt") >&2 ||
+    ! planted 'ring_a | ring_b | ring_c' || ! planted 'spawn | spawn::{closure}'; then
+    echo "gc-hazards: the recursion analysis' fixtures (tools/gc-hazards/fixtures) are not found as expected" >&2
+    exit 1
+fi
+
 # (A check cargo finds fresh runs no rustc: forget it.)
 find "$target/debug" -path '*fingerprint*' -name '*lib-cloison*' -delete 2>/dev/null || true
-rm -f "$out"
-LD_LIBRARY_PATH="$sysroot/lib" RUSTC_WORKSPACE_WRAPPER="$(realpath "$target")/tool/release/gc-hazards" \
+rm -f "$out" "$rec"
+LD_LIBRARY_PATH="$sysroot/lib" RUSTC_WORKSPACE_WRAPPER="$tool" \
     GC_HAZARDS_OUT="$out" GC_HAZARDS_ANNOTATIONS="$PWD/tools/gc-hazards/annotations.txt" \
-    cargo check --quiet --lib --target-dir "$target"
-[ -f "$out" ] || { echo "gc-hazards: the analysis wrote nothing" >&2; exit 1; }
+    GC_HAZARDS_RECURSION_OUT="$rec" cargo check --quiet --lib --target-dir "$target"
+[ -f "$out" ] && [ -f "$rec" ] || { echo "gc-hazards: the analysis wrote nothing" >&2; exit 1; }
+
+# The cycles found against the reviewed ones (a cycle's key: its functions
+# and the fingerprint of its unchecked edges, the line up to its first tab).
+cycles() { grep -v '^#' "$1" | sed -E 's/\t.*$//' | grep . | sort -u || true; }
+rnew=$(comm -13 <(cycles "$reviewed") <(cycles "$rec"))
+rgone=$(comm -23 <(cycles "$reviewed") <(cycles "$rec"))
+if [ -n "$rgone" ]; then
+    echo "gc-hazards: recursion no longer found (drop it from $reviewed):"
+    echo "$rgone" | sed 's/^/  /'
+fi
+if [ -n "$rnew" ]; then
+    echo "gc-hazards: recursion with no native stack check (check the stack on the cycle, or say in $reviewed why it is bounded):"
+    while IFS= read -r k; do
+        grep -F -- "$k" "$rec" | awk -F'\t' -v k="$k" '$1 == k { print "  " $1 "\n    e.g. " $2 }'
+        # (A reviewed component whose unchecked edges changed: which.)
+        if cycles "$reviewed" | sed -E 's/ \[[0-9a-f]+\]$//' | grep -qxF -- "${k% \[*}"; then
+            echo "    reviewed with other unchecked edges; its edges now:"
+            grep -F -- "$k" "$rec" | awk -F'\t' -v k="$k" '$1 == k { print "      " $3 }'
+        fi
+    done <<< "$rnew"
+fi
 
 # A hazard's key: its function, value and callee (not its line; a
 # temporary's number neither).
@@ -60,4 +111,5 @@ if [ -n "$new" ]; then
     done <<< "$new"
     exit 1
 fi
-echo "gc-hazards: $(keys "$out" | wc -l) known, none new"
+[ -z "$rnew" ] || exit 1
+echo "gc-hazards: $(keys "$out" | wc -l) known, none new; $(cycles "$rec" | wc -l) cycles reviewed bounded, none new"

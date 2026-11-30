@@ -54,6 +54,8 @@ use rustc_span::Span;
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
+mod recursion;
+
 /// A value's rootedness: `un` — may be unrooted (fresh); `params` — as
 /// rooted as these parameters (bits) are; `guards` — rooted while these
 /// `root_scope` guards (bits) live. All clear: rooted.
@@ -1765,6 +1767,16 @@ fn analyze<'tcx>(tcx: TyCtxt<'tcx>) {
         }
         if !stale.is_empty() {
             std::process::exit(2);
+        }
+    }
+    // The recursion with no native stack check (see `recursion`).
+    if let Ok(out) = std::env::var("GC_HAZARDS_RECURSION_OUT") {
+        let lines = recursion::cycles(tcx, &defs, &|d| cx.path(d));
+        std::fs::write(&out, lines.iter().map(|l| l.clone() + "\n").collect::<String>()).expect("write the cycles");
+        eprintln!("gc-hazards: wrote {} unchecked cycles to {out}", lines.len());
+        if std::env::var("GC_HAZARDS_RECURSION_ONLY").is_ok() {
+            std::fs::write(std::env::var("GC_HAZARDS_OUT").unwrap_or_else(|_| "gc-hazards.txt".into()), "").ok();
+            return;
         }
     }
     let trace = std::env::var("GC_HAZARDS_TRACE").ok();

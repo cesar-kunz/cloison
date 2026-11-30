@@ -162,6 +162,53 @@ For debugging:
 - `GC_HAZARDS_TRACE=part` prints the summaries and collection chains of
   the functions whose path contains `part`.
 
+## Recursion with no native stack check
+
+The same run looks for a second kind of bug: Rust recursion that a deep
+enough JavaScript value or program drives past the native stack, which
+aborts the process (`tools/gc-hazards/src/recursion.rs`). It builds the
+crate's call graph: calls, the closures a function makes (not those
+it hands to a thread's spawning, which run on a stack of their own),
+the function items it passes as values (`iter.map(depth)`,
+`opt.and_then(f)`: the callee may call them), and calls through a
+function pointer, which go to every function made a pointer of that
+type, whatever its safety or ABI, in a function, a constant, a static
+or a promoted constant (a native's `NativeFn` goes to every native:
+`define_natives` takes them in promoted slices). An edge is checked
+when every path to it in its function goes through the branch where a
+check said the stack is not low: a probe (`stack::low`,
+`native_stack_low`) said false, or a check returning a `Result` was
+`Ok` (`interp::check_native_stack()?`, and the functions that check on
+every normal return: the calls into JS, a proxy's trap lookup, the
+parser's `deep`). A check's result ignored checks nothing (nor its
+error recursed on), and a test checks only if the local it tests holds
+the check's result on every path to it (a path that skips the check
+and sets the local otherwise checks nothing). The cycles left, the
+strongly connected components of the unchecked edges with a call that
+keeps its frame (tail calls only, `become`, as the interpreter's
+handlers dispatch, don't grow the stack), must each be in
+`tools/gc-hazards/recursion.txt` with why it is bounded (it runs once,
+a depth counter, the parser's checked nesting,
+`codegen::check_depth`). A component is keyed by its functions and a
+fingerprint of its unchecked edges, so a new call within a reviewed
+component, maybe a new and unbounded cycle, fails the run too. In the
+edges, a function's closures in the component are told apart by their
+rank among its closures there (`f::{closure~0}`, `f::{closure~1}`),
+not by their numbers, which shift when a closure is added before them. A new
+one is printed with one of its shortest cycles (and its edges, for a
+component reviewed with others): check the stack on it, or add it with
+its reason. The script first runs the analysis on its fixtures,
+`tools/gc-hazards/fixtures/recursion.rs`.
+
+It doesn't see calls through `dyn`, trait methods called from generic
+code, drop glue, or a function pointer made by a transmute; and it
+takes a check's `Result` tested through a reference (`is_ok()`) as
+untested (a cycle found, to restructure or review). Its first run, 2026-11-30, found seven real ones
+(a compile of direct callees, an async generator's queue, `instanceof`
+of bound functions, class heritages and long chains in the front end,
+a constructor's shapes, module graphs loaded in parts), now fixed, and
+64 bounded ones, reviewed in the list.
+
 ## When it fails
 
 Each line names the place, the function, the value and the call:

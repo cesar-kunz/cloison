@@ -1,0 +1,22 @@
+# The cycles the recursion analysis finds in recursion.rs, by key (its
+# functions and the fingerprint of its edges): scripts/gc-hazards.sh
+# checks them.
+bypass [09b069b1]
+bypass_copied [18954aab]
+bypass_negated [9aa237ef]
+bypass_overwritten [450e8c62]
+depth [f8b0bd7a]
+generic [b80fdbe6]
+ignored [f087dcb7]
+merged [a801a1f7]
+mixed_a | mixed_b [fcbd5aa5]
+promoted_a | promoted_b [6e0a66b3]
+result_err [4a4279a1]
+result_ignored [f13e454e]
+reversed [8cd94c46]
+reversed_negated [33dc6a05]
+ring_a | ring_b | ring_c [c50ccdc0]
+spawn | spawn::{closure} [b80a04d0]
+static_a | static_b [46509789]
+then_a | then_b [3f5fb7c1]
+unsafe_a | unsafe_b [14513e29]

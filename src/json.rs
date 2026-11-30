@@ -284,6 +284,9 @@ fn value_rooted(
     mut v: Value,
     out: &mut Vec<u16>,
 ) -> Result<bool> {
+    // (Each level of nesting goes through here: an object's members, a
+    // replacer's or `toJSON`'s new object, an int a replacer replaced.)
+    check_native_stack(vm)?;
     let sc = Scope::new(vm);
     // (What `sc` roots already: not rooted again below.)
     let mut rooted = Value::UNDEFINED;
@@ -297,7 +300,6 @@ fn value_rooted(
             return Ok(true);
         }
     } else {
-        check_native_stack(vm)?;
         if is_object(v) || crate::bigint::is_bigint(v) {
             // (Maybe a getter's new object, the receiver of a proxy's
             // trap on its prototype chain: rooted across the trap's

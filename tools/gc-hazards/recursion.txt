@@ -1,0 +1,74 @@
+# The recursion scripts/gc-hazards.sh finds with no native stack check on
+# its cycle (tools/gc-hazards/src/recursion.rs), reviewed as bounded:
+# the cycle's functions (a closure's number left out) and, in brackets, the
+# fingerprint of its unchecked edges (a new edge is a new cycle, maybe not
+# bounded: the script prints them; a function's closures told apart by
+# their order), a tab, `# ` and why.
+# A new cycle fails the script: check the stack on it
+# (interp::check_native_stack, stack::low), or add it here with why it is
+# bounded, checked against the code.
+array::merge_sort [af7eff82]	# halves its range: log2(length) deep
+bigint::Big::shl [7428ddb1]	# once: a negative operand's right shift, of its magnitude less one, not negative
+builtins::delegate | builtins::delegate::{closure} | builtins::string_match | builtins::string_match_all | builtins::string_replace | builtins::string_replace_all | builtins::string_search | builtins::string_split [73588f23]	# calls the String method again with a string pattern, which delegates no more: one level
+date::local_tza [fe0f0755]	# once, with an equivalent year localtime_r handles
+heap::Heap::alloc | heap::Heap::alloc_slow [6bcef131]	# alloc_slow made a hole the size asked: alloc succeeds, one level
+interp::frame_args [1b1666e0]	# follows callers passing their arguments on through `apply`, a native call a level, which call_own checks
+interp::loose_equals [617d6819]	# after converting an operand toward a primitive or a number: three levels at most
+interp::to_number [274523e6]	# once, on ToPrimitive's primitive
+interp::to_string_units [9f7b5a2e]	# once, on ToPrimitive's primitive
+jit::CallSite::drop_targets [d597c896]	# a site's dispatch table's sites have none: two levels
+jit::CallSite::each_code [ccee9a99]	# a site's dispatch table's sites have none: two levels
+jit::Lowering::<'_>::emit_frame | jit::Lowering::<'_>::inline | jit::Lowering::<'_>::inline_case | jit::Lowering::<'_>::inline_construct | jit::Lowering::<'_>::inline_poly [d588ed88]	# inlining: MAX_INLINE_DEPTH levels (small leaves past it, never one twice in a chain), 255 frames at most
+jit::Lowering::<'_>::small_tree [7220e3a3]	# `levels` deep
+jit::age_functions::unbind_site [006c204a]	# a site's dispatch table's sites have none: two levels
+jit::kept_by_function::site_addrs [7815bfd6]	# a site's dispatch table's sites have none: two levels
+jit::retire_functions::unbind [fd47216c]	# a site's dispatch table's sites have none: two levels
+jit::select_types [a1c20718]	# once, with no speculation
+jit::shape_words::Walk::<'_>::code | jit::shape_words::Walk::<'_>::site | jit::shape_words::Walk::<'_>::snap [10b0f9a9]	# a site's dispatch table's sites have none: two levels a code
+jit::unbind_calls::unbind [396d6734]	# a site's dispatch table's sites have none: two levels
+js::ast::Pattern::<'_>::names | js::ast::Pattern::<'_>::names::{closure} [ad74a5fb]	# patterns nest as the parser recursed, checking the stack (`deep`), with larger frames
+js::codegen::Gen::<'a>::async_close | js::codegen::Gen::<'a>::leave_trys | js::codegen::Gen::<'a>::return_acc | js::codegen::Gen::<'a>::suspend | js::codegen::Gen::<'a>::yield_acc [4d6c8061]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::Gen::<'a>::binary | js::codegen::Gen::<'a>::test_binary [5b232111]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::Gen::<'a>::delete [254bec0b]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::Gen::<'a>::effect | js::codegen::Gen::<'a>::invalid_target | js::codegen::Gen::<'a>::update [08980e68]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::Gen::<'a>::jump_if [ba66325d]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::Gen::<'a>::load_raw [be731776]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::Gen::<'a>::script_vars::walk | js::codegen::Gen::<'a>::script_vars::walk::{closure} [343efa34]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::Gen::<'a>::store_raw | js::codegen::Gen::<'a>::store_var | js::codegen::Gen::<'a>::with_store | js::codegen::Gen::<'a>::with_store::{closure} [78d055e7]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::alias_expr | js::codegen::alias_expr::{closure} | js::codegen::alias_expr::{closure}::{closure} | js::codegen::stores_parameter_in | js::codegen::stores_parameter_in::stmt | js::codegen::stores_parameter_in::stmt::{closure} | js::codegen::stores_parameter_in::{closure} | js::codegen::target_aliases | js::codegen::target_aliases::{closure} | js::codegen::target_aliases::{closure}::{closure} [58cb0533]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::arguments_escape::arrow_reads | js::codegen::arguments_escape::arrow_reads::{closure} | js::codegen::arguments_escape::reads | js::codegen::arguments_escape::reads::{closure} [a31213f9]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::arguments_escape::expr | js::codegen::arguments_escape::expr::{closure} [f59bb3b6]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::assigns | js::codegen::assigns::{closure} | js::codegen::pattern_assigns | js::codegen::pattern_assigns::{closure} | js::codegen::pattern_assigns::{closure}::{closure} [30e3009b]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::declared_in | js::codegen::declared_in::{closure} [47452f96]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::expr_names | js::codegen::expr_names::{closure} | js::codegen::pattern_refs | js::codegen::pattern_refs::{closure} [aac6df26]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::for_each_expr::stmt | js::codegen::for_each_expr::stmt::{closure} [00ac4848]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::loop_lexicals::stmt | js::codegen::loop_lexicals::stmt::{closure} [2fd315dc]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::loops_in | js::codegen::loops_in::{closure} [11bcec80]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::names::stmt | js::codegen::names::stmt::{closure} [90dd3f5f]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::num_const_within [d7605d49]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::pattern_name | js::codegen::pattern_name::{closure} | js::codegen::pattern_name::{closure}::{closure} [1f1d1272]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::codegen::returns::jumps [113dada2]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
+js::parse::Parser::<'_, 'a, '_>::to_pattern [d3139396]	# into array and object literals, which the parser nested by recursing, checking the stack
+js::parse::declared_in | js::parse::declared_in::{closure} [862e4f4b]	# statements nest as the parser recursed, checking the stack, with larger frames
+js::parse::rename_pattern | js::parse::rename_pattern::{closure} [a7c0979c]	# patterns nest as the parser recursed, checking the stack, with larger frames
+normalize::decompose [7ef67023]	# Unicode's decompositions: a few levels
+props::<impl vm::Vm>::define_own_property | props::<impl vm::Vm>::define_own_property_inner | props::<impl vm::Vm>::put_key | props::<impl vm::Vm>::set_key | props::<impl vm::Vm>::store_named | props::<impl vm::Vm>::store_own | proxy::define_property | proxy::generic_set | vm::Vm::define_accessor | vm::Vm::set | vm::Vm::set::{closure} | vm::Vm::set_far | vm::Vm::set_keyed | vm::Vm::set_keyed::{closure} | vm::Vm::set_keyed_flagged | vm::Vm::set_primitive | vm::Vm::set_through | vm::array_push | vm::array_push_flagged | vm::array_push_flagged::{closure} | vm::array_push_generic | vm::array_push_generic::{closure} | vm::array_push_generic::{closure}::{closure} | vm::array_push_generic_of [a251c54a]	# through define_accessor's push to its new accessor pair, a plain array: no setter, trap or proxy there; JS-level recursion through this cycle calls a setter or a trap (checked calls)
+regexp::Parser::<'_>::fold | regexp::Parser::<'_>::fold::{closure} [f25862b9]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
+regexp::Parser::<'_>::set_operand [1f39afc7]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
+regexp::Program::emit [99a39752]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
+regexp::Regex::first | regexp::Regex::first::{closure} [93e95a28]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
+regexp::Regex::lead::leads [6eaf6940]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
+regexp::Regex::offsets | regexp::Regex::offsets::{closure} [c047608a]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
+regexp::anchored | regexp::anchored::{closure} [bc2ccdfc]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
+regexp::code_points [afed791a]	# an atom's alternatives: a class's in v mode (strings, then its code points' cp_class, an Alt of astral and BMP parts at most), whose members are no Alt: three levels
+regexp::seq_width | regexp::width [47389e30]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
+vm::Vm::define_property [f0f021dd]	# once, after compacting a dictionary
+vm::Vm::delete_property | vm::Vm::delete_property::{closure} [b84bdca2]	# once, entering the VM (`host`) when it isn't running
+vm::Vm::elements_transition [d85f49e5]	# once, to FieldType::Any
+vm::Vm::get | vm::Vm::get::{closure} [40a6db05]	# once, entering the VM (`host`) when it isn't running
+vm::Vm::get_keyed | vm::Vm::get_keyed::{closure} [0b5398a9]	# once, entering the VM (`host`) when it isn't running
+vm::Vm::has_property | vm::Vm::has_property::{closure} [57d8befa]	# once, entering the VM (`host`) when it isn't running
+vm::Vm::instance_of | vm::Vm::instance_of::{closure} [298eac71]	# once, entering the VM (`host`) when it isn't running
+vm::Vm::new_string | vm::Vm::new_string_with | vm::Vm::string_too_long [cc7ede60]	# string_too_long makes its short message once
+vm::Vm::to_number | vm::Vm::to_number::{closure} [ae183bf6]	# once, entering the VM (`host`) when it isn't running
+vm::number_ascii [f7b620dd]	# once, with -d

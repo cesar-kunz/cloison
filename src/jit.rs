@@ -15483,7 +15483,8 @@ impl Lowering<'_> {
 
     /// A self tail call `i` (see [`Lowering::tail_call`]) to `fo`: a guard
     /// that the callee register holds `fo` and the frame isn't a `new`
-    /// one, the arguments moved into the parameters, `this` set, the
+    /// one, one that its receiver is an object if `fo` boxes it
+    /// ([`Lowering::guard_this`]), the arguments moved into the parameters, `this` set, the
     /// registers the function may read before writing (`entry_live`) set
     /// to `undefined`, and a jump to the start, whose index it returns for
     /// fixing up. The frame is reused: deep tail recursion runs in constant
@@ -15498,6 +15499,9 @@ impl Lowering<'_> {
         guard.guard = fo as u64;
         guard.tail = true;
         self.push(guard, Prop::None);
+        // A primitive receiver, which a sloppy function that reads `this`
+        // sees boxed, exits to the call before anything moves.
+        self.guard_this(0, i, fo);
         let mov = |cx: &mut Self, src: Option<usize>, dst: usize| {
             match src {
                 Some(r) => cx.push(synth(Op::Ldar, r as u8, 0, pc), Prop::None),

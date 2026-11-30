@@ -4472,10 +4472,25 @@ fn rx_replace_raw(vm: &mut Vm, r: Value, s: Value, replace: Value) -> Result<Val
             let pv = vm.get_atom_b(res, ai)?;
             let p = to_number(pv.peek());
             let position = if p.is_nan() { 0 } else { p.max(0.0).min(su.len() as f64) as usize };
-            let mut caps = Vec::with_capacity(ncaps);
+            // (`length` is the result's, which user code sets: the
+            // captures are read one by one, not room made for them all,
+            // and an abrupt one throws. A template refers to the first 99
+            // alone, `$1` to `$99`: the others are read and converted,
+            // not kept. A replacer is given them all, as arguments: past
+            // the most a call takes, a RangeError.)
+            let mut caps = Vec::new();
             for k in 1..=ncaps {
+                if functional && k + 3 > crate::array::APPLY_MAX {
+                    return Err(Error::range_error("Too many arguments in function call"));
+                }
                 // take: checked, then given at once to to_string.
-                let v = vm.get_keyed_b(res, Value::from_i32(k as i32))?.take();
+                let v = vm.get_keyed_b(res, Value::number(k as f64))?.take();
+                if !functional && k > 99 {
+                    if !v.is_undefined() {
+                        let _ = vm.to_string_b(v)?;
+                    }
+                    continue;
+                }
                 caps.push(if v.is_undefined() {
                     None
                 } else {
@@ -4761,7 +4776,7 @@ fn rx_split_with_raw(vm: &mut Vm, s: Value, limit: Value, splitter: Value, out: 
         let ncaps = (get_length(vm, z.peek(), "length")? - 1.0).max(0.0) as usize;
         for k in 1..=ncaps {
             let sc_v = Scope::new(vm);
-            let v = vm.get_keyed_b(z.peek(), Value::from_i32(k as i32))?.root(&sc_v);
+            let v = vm.get_keyed_b(z.peek(), Value::number(k as f64))?.root(&sc_v);
             crate::vm::array_push(vm, out, &[v.peek()])?;
             n += 1.0;
             if n == lim {

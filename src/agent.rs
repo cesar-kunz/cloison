@@ -111,7 +111,8 @@ struct Started {
     thread: std::thread::JoinHandle<()>,
 }
 
-type Reports = Arc<Mutex<VecDeque<String>>>;
+/// Reports' strings, as their code units (a lone surrogate kept).
+type Reports = Arc<Mutex<VecDeque<Vec<u16>>>>;
 
 /// A VM's part: the agents it started and the reports they made; if it
 /// is an agent, its `receiveBroadcast` callback, whether it is leaving,
@@ -343,9 +344,8 @@ fn agent_broadcast(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 fn agent_get_report(vm: &mut Vm, _: Value, _: Args<'_>) -> Result<Value> {
     let r = lock(&vm.agent.reports).pop_front();
     Ok(match r {
-        Some(s) => {
+        Some(u) => {
             crate::shared::catch_up(vm);
-            let u: Vec<u16> = s.encode_utf16().collect();
             vm.mu().new_string(&u).v()
         }
         None => Value::NULL,
@@ -362,7 +362,7 @@ fn agent_receive_broadcast(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> 
 /// starter (a VM no agent's: its own).
 fn agent_report(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let s = vm.to_string_b(arg(&a, 0))?;
-    let s = String::from_utf16_lossy(string_units(s.peek()).unwrap_or(&[]));
+    let s = string_units(s.peek()).unwrap_or(&[]).to_vec();
     lock(vm.agent.report_to.as_ref().unwrap_or(&vm.agent.reports)).push_back(s);
     Ok(Value::UNDEFINED)
 }

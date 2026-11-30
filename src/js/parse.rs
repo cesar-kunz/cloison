@@ -870,8 +870,11 @@ impl<'a> Parser<'_, 'a, '_> {
                             self.frames.last_mut().unwrap().catch = false;
                             let mut names = Vec::new();
                             let mut pat = self.binding_pattern(&mut names)?;
+                            // (Uninitialized through the pattern's own
+                            // defaults, as a `let`'s are: `catch ({ a: x = x })`.)
+                            let end = self.pos();
                             let map: Vec<(Name, Name)> =
-                                names.iter().map(|n| (n.clone(), self.declare(n, LET, 0))).collect();
+                                names.iter().map(|n| (n.clone(), self.declare(n, LET, end))).collect();
                             rename_pattern(&mut pat, &map);
                             let k = self.classes;
                             self.classes += 1;

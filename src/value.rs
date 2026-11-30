@@ -211,7 +211,11 @@ impl Value {
         } else if self == Self::TRUE {
             1.0
         } else {
-            todo!("ToNumber on heap values")
+            // A cell, or an internal value JS code never sees (the hole
+            // of a binding in its dead zone, `EMPTY`): a caller's bug.
+            // NaN rather than a crash on a script's input.
+            debug_assert!(false, "ToNumber of {self:?}: not a primitive");
+            f64::NAN
         }
     }
 }

@@ -122,6 +122,7 @@ share needs an `unsafe impl Send` ([docs/gc.md](docs/gc.md#what-the-compiler-che
 - [docs/gc-hazards.md](docs/gc-hazards.md): the static analysis of unrooted cells, every path
 - [docs/object-model.md](docs/object-model.md): objects, shapes, escape analysis
 - [docs/direct-calls.md](docs/direct-calls.md): the call convention
+- [docs/jit-fast-path-guards.md](docs/jit-fast-path-guards.md): what each inlined access and builtin checks
 - [docs/sparse-arrays.md](docs/sparse-arrays.md): sparse arrays and their defaults
 - [docs/opcode-targets.md](docs/opcode-targets.md) and
   [docs/arm64-targets.md](docs/arm64-targets.md): stencils against handwritten code

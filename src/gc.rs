@@ -3613,6 +3613,7 @@ impl Vm {
         for c in &dead {
             self.code_set.remove(&(&**c as *const crate::vm::Code as usize));
         }
+        self.forget_megamorphic(dead.iter().map(|c| &**c));
         self.condemned.extend(dead);
     }
 

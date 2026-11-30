@@ -8815,6 +8815,47 @@ main();
     }
 }
 
+/// The megamorphic sites of freed code go with it: `Vm::megamorphic`
+/// kept every cache address that overflowed its ways, those of code freed
+/// since too, and a cache of new code made there was compiled through the
+/// runtime from its first misses. Functions made at run time, each with a
+/// load meeting eight shapes, and scripts run by indirect `eval` (whose
+/// caches go once run), dropped and collected, leave a bounded number.
+#[test]
+fn megamorphic_sites_go_with_their_code() {
+    let src = r#"
+var out = [];
+var objs = [];
+for (var i = 0; i < 8; i++) { var o = {}; o["p" + i] = i; o.x = i; objs.push(o); }
+var sum = 0, ev = eval;
+async function main() {
+  for (var r = 0; r < 20; r++) {
+    for (var k = 0; k < 30; k++) {
+      var f = new Function("objs", "var s = 0; for (var i = 0; i < 64; i++) s += objs[i & 7].x + " + k + "; return s;");
+      sum += f(objs);
+      sum += ev("var s = 0; for (var i = 0; i < 16; i++) s += objs[i & 7].x + " + k + "; s");
+    }
+    await null;
+    $262.gc();
+  }
+  out.push(sum);
+}
+main();
+"#;
+    let module = cloison::js::compile(src).unwrap();
+    let report = cloison::js::compile("out.join(' ')").unwrap();
+    for budget in [i64::MAX, 2] {
+        let mut vm = Vm::new();
+        vm.set_tier_back_edges(budget);
+        vm.run(&module).unwrap();
+        let r = vm.run(&report).map(|v| display(v, &vm)).map_err(|e| e.to_string());
+        assert_eq!(r.as_deref(), Ok("864000"), "tier at {budget}");
+        vm.verify_heap();
+        let kept = vm.megamorphic_count();
+        assert!(kept < 60, "{kept} megamorphic sites kept (tier at {budget})");
+    }
+}
+
 /// A tagged template's strings array goes with the code whose site it is
 /// (#35): `Vm::template_cache` kept every one for good, a root of every
 /// collection, so code made at run time with a template grew the heap at

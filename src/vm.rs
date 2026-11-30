@@ -8523,6 +8523,37 @@ impl Vm {
         self.codes.len() + self.condemned.len()
     }
 
+    /// The named-access sites found megamorphic, of codes not freed (for
+    /// tests: see `Vm::forget_megamorphic`).
+    pub fn megamorphic_count(&self) -> usize {
+        self.megamorphic.len()
+    }
+
+    /// Forget the megamorphic sites of the caches of `codes`, which go
+    /// (condemned, or a script's released): their addresses are then
+    /// other caches', which would be compiled through the runtime as
+    /// megamorphic from their first misses.
+    pub(crate) fn forget_megamorphic<'c>(&mut self, codes: impl Iterator<Item = &'c Code>) {
+        if self.megamorphic.is_empty() {
+            return;
+        }
+        let mut ranges: Vec<(usize, usize)> = codes
+            .map(|c| {
+                let ics = c.made_ics();
+                (ics.as_ptr() as usize, ics.as_ptr() as usize + size_of_val(ics))
+            })
+            .filter(|&(a, b)| a < b)
+            .collect();
+        if ranges.is_empty() {
+            return;
+        }
+        ranges.sort_unstable();
+        self.megamorphic.retain(|&a| {
+            let i = ranges.partition_point(|&(from, _)| from <= a);
+            i == 0 || a >= ranges[i - 1].1
+        });
+    }
+
     /// The compiled regular expressions kept (for tests: see
     /// `Vm::prune_regexps`).
     pub fn regexp_count(&self) -> usize {

@@ -5072,6 +5072,7 @@ pub(crate) fn run_script_with(
         vm.native_top = saved;
         // It has run, for good: its caches go (see `Code::release`).
         if !again {
+            vm.forget_megamorphic(std::iter::once(code.live()));
             code.live().release(&mut vm.heap);
         }
         if v == Value::EMPTY {

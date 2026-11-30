@@ -656,9 +656,10 @@ fn string_locale_compare(_vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value
 }
 
 /// The search string of `startsWith` and the like: a `TypeError` for a
-/// regular expression.
-fn search_string<'a>(v: Value, what: &str) -> Result<Cow<'a, [u16]>> {
-    if regexp_of(v).is_some() {
+/// regular expression (IsRegExp: an object's `Symbol.match` says, else
+/// whether it is a RegExp).
+fn search_string<'a>(vm: &mut Vm, v: Value, what: &str) -> Result<Cow<'a, [u16]>> {
+    if is_regexp(vm, v)? {
         return Err(Error::type_error(format!(
             "First argument to String.prototype.{what} must not be a regular expression"
         )));
@@ -666,16 +667,16 @@ fn search_string<'a>(v: Value, what: &str) -> Result<Cow<'a, [u16]>> {
     Ok(units(v))
 }
 
-fn string_starts_with(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+fn string_starts_with(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
-    let s = search_string(arg(&a, 0), "startsWith")?;
+    let s = search_string(vm, arg(&a, 0), "startsWith")?;
     let at = int_arg(&a, 1).clamp(0.0, u.len() as f64) as usize;
     Ok(Value::from_bool(u[at..].starts_with(&s)))
 }
 
-fn string_ends_with(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+fn string_ends_with(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
-    let s = search_string(arg(&a, 0), "endsWith")?;
+    let s = search_string(vm, arg(&a, 0), "endsWith")?;
     let end = match a.get(1) {
         Some(v) if !v.is_undefined() => int_arg(&a, 1).clamp(0.0, u.len() as f64) as usize,
         _ => u.len(),
@@ -683,9 +684,9 @@ fn string_ends_with(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     Ok(Value::from_bool(u[..end].ends_with(&s)))
 }
 
-fn string_includes(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+fn string_includes(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
-    let s = search_string(arg(&a, 0), "includes")?;
+    let s = search_string(vm, arg(&a, 0), "includes")?;
     let at = int_arg(&a, 1).clamp(0.0, u.len() as f64) as usize;
     Ok(Value::from_bool(find(&u, &s, at).is_some()))
 }

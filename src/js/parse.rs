@@ -811,6 +811,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 let name = self.ident()?;
                 let c = self.class(Some(name.clone()), pos)?;
                 let end = self.pos();
+                self.check_not_param(&name)?;
                 let binding = self.declare(&name, LET, end);
                 let e = Expr { kind: ExprKind::Class(Box::new(c)), pos };
                 StmtKind::Lexical(false, vec![(binding, Some(e))])
@@ -3895,10 +3896,10 @@ impl<'a> Parser<'_, 'a, '_> {
     /// A block-scoped declaration of `name` here: an error directly in a
     /// function's body if a parameter has the name.
     fn check_not_param(&self, name: &Name) -> R<()> {
-        let params = self.param_names.iter().rev().find(|(f, _)| *f == self.current);
+        // (The parameters looked up only directly in a body.)
         if self.frames.last().is_some_and(|fr| fr.body)
             && self.current != 0
-            && params.is_some_and(|(_, ns)| ns.contains(name))
+            && self.param_names.iter().rev().find(|(f, _)| *f == self.current).is_some_and(|(_, ns)| ns.contains(name))
         {
             return self.err(format!("`{name}` has already been declared"));
         }

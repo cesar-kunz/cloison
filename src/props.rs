@@ -154,6 +154,8 @@ impl Vm {
         if s.unique && same_attrs && (!no_elements || s.elems_code == NO_ELEMENTS && s.elems == FieldType::Any) {
             return;
         }
+        let is_proto = o.flags() & crate::object::PROTOTYPE != 0;
+        let relied = is_proto && !drop_code && self.prototype_relied(o);
         self.shape_left(s);
         let u = Shape {
             class: s.class,
@@ -179,13 +181,19 @@ impl Vm {
             traced: Cell::new(0),
             pinned: Cell::new(false),
             dictionary: false,
+            proto_relied: Cell::new(0),
         };
         crate::object::set_shape(o.ptr(), self.add_shape(u));
-        if drop_code {
-            self.bump_code_epoch();
-        }
-        if o.flags() & crate::object::PROTOTYPE != 0 {
-            self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        if !is_proto {
+            if drop_code {
+                self.bump_code_epoch();
+            }
+        } else if drop_code {
+            self.prototypes_changed();
+        } else {
+            // (Its named lookups find what they found: compiled code is
+            // dropped only if it relied on it, as for any change.)
+            self.prototype_reshaped(relied);
         }
     }
 
@@ -234,6 +242,7 @@ impl Vm {
                     traced: Cell::new(0),
                     pinned: Cell::new(false),
                     dictionary: false,
+                    proto_relied: Cell::new(0),
                 });
                 self.add_transition(s, FIXED_KEY, level, t);
                 t
@@ -271,6 +280,7 @@ impl Vm {
             traced: Cell::new(0),
             pinned: Cell::new(false),
             dictionary: false,
+            proto_relied: Cell::new(0),
         })
     }
 
@@ -315,6 +325,8 @@ impl Vm {
             crate::object::set_shape(o.ptr(), t);
             return;
         }
+        let is_proto = o.flags() & crate::object::PROTOTYPE != 0;
+        let relied = is_proto && self.prototype_relied(o);
         self.shape_left(s);
         let u = Shape {
             class: s.class,
@@ -337,10 +349,11 @@ impl Vm {
             traced: Cell::new(0),
             pinned: Cell::new(false),
             dictionary: false,
+            proto_relied: Cell::new(0),
         };
         crate::object::set_shape(o.ptr(), self.add_shape(u));
-        if o.flags() & crate::object::PROTOTYPE != 0 {
-            self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        if is_proto {
+            self.prototype_reshaped(relied);
         }
     }
 
@@ -1274,6 +1287,8 @@ impl Vm {
             if s.class == Class::TypedArray {
                 crate::typed::note_proto(self, o.kind(), proto);
             }
+            let is_proto = o.flags() & crate::object::PROTOTYPE != 0;
+            let relied = is_proto && self.prototype_relied(o);
             self.shape_left(s);
             let u = Shape {
                 class: s.class,
@@ -1296,10 +1311,21 @@ impl Vm {
                 traced: Cell::new(0),
                 pinned: Cell::new(false),
                 dictionary: false,
+                proto_relied: Cell::new(0),
             };
             crate::object::set_shape(o.ptr(), self.add_shape(u));
-            self.bump_code_epoch();
-            self.proto_epoch = self.proto_epoch.wrapping_add(1);
+            // Lookups through `o` find others now: if it is a prototype,
+            // code that relied on it is dropped. Another object leaves its
+            // shape for one of its own, which no cache or compiled code has
+            // seen; code that took objects of at least the old shape to
+            // keep its slots (or exactly it: stable) is dropped by
+            // `shape_left`. (A class's prototype gets its parent's, an
+            // object a native constructor made for a subclass its
+            // prototype: dropping every compiled function for each made
+            // them recompile till out of compilations.)
+            if is_proto {
+                self.prototype_reshaped(relied);
+            }
             true
         }
     }

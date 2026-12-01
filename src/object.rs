@@ -832,6 +832,15 @@ pub struct Shape {
     /// or elements' type, nor compiled code: what they would rely on
     /// changes without the shape changing.
     pub(crate) dictionary: bool,
+    /// A prototype's shape that compiled code relied on
+    /// (`jit::rely_on_protos`): that the prototype keeps its properties,
+    /// their attributes and slots, and its own prototype, as a lookup
+    /// through it found them. `Vm::jit_proto_epoch` plus one as of then,
+    /// 0 for never: the mark holds while that epoch does (each bump of it
+    /// drops all compiled code). A prototype moving to another shape
+    /// carries it there ([`set_shape`]), whatever the change, so
+    /// that the next one compiled code may see is still asked about.
+    pub(crate) proto_relied: Cell<u32>,
 }
 
 /// Field cells per chunk of a [`CellSlab`].
@@ -1087,12 +1096,22 @@ pub(crate) fn set_shape(o: *mut Object, s: *const Shape) {
             "no room for the shape's slots"
         );
     }
-    unsafe { set_shape_unchecked(o.ptr(), s) }
+    if o.flags() & PROTOTYPE != 0 {
+        prototype_moves(o.shape(), s);
+    }
+    // SAFETY: of `o`'s class, checked above. (Not `set_shape_unchecked`,
+    // which asserts `o` is no prototype.) Atomic: see there.
+    unsafe {
+        (*o.ptr()).shape.set(s);
+        mark_shape(s);
+    }
 }
 
-/// [`set_shape`] without its test of the class, for the interpreter's
-/// cached transitions (the test cost 1% instructions on Octane's
-/// RayTrace and Splay without the JIT).
+/// [`set_shape`] without its tests of the class and of a prototype, for
+/// the interpreter's cached transitions (the test of the class cost 1%
+/// instructions on Octane's RayTrace and Splay without the JIT, that of
+/// a prototype 1-2% more), which start from shared shapes: no prototype
+/// has one (see [`prototype_moves`]).
 ///
 /// # Safety
 /// `s` must be a shape of `o`'s class.
@@ -1100,11 +1119,36 @@ pub(crate) fn set_shape(o: *mut Object, s: *const Shape) {
 pub(crate) unsafe fn set_shape_unchecked(o: *mut Object, s: *const Shape) {
     debug_assert_eq!(s.live().class, unsafe { Obj::from_ptr(o) }.class(), "a shape of another class");
     unsafe {
+        debug_assert!((*o).flags & PROTOTYPE == 0, "a prototype's shape set unchecked");
         // (Atomic: the marker thread reads an old object's header while
         // the mutator gives it a shape; `Vm::add_shape`'s fence orders a
         // new shape's fields before this store.)
         (*o).shape.set(s);
         mark_shape(s);
+    }
+}
+
+/// A prototype moves from shape `old` to `new`: compiled code's mark on
+/// `old` ([`Shape::proto_relied`]) goes with it, whatever the change. One
+/// that changes what lookups through the prototype find also drops the
+/// code that relied on it (`Vm::prototype_reshaped`, asked before);
+/// others (its elements' type generalized, say) keep the code, and the
+/// next change is asked about `new`. Every shape write comes here but the
+/// interpreter's cached transitions (`set_shape_unchecked`) and compiled
+/// code's, which give shapes only to new objects and objects of shared
+/// shapes, which no prototype has: so no path loses the mark.
+#[cold]
+#[inline(never)]
+fn prototype_moves(old: *const Shape, new: *const Shape) {
+    let (old, new) = (old.live(), new.live());
+    // (A prototype's shape is its own (`Vm::make_prototype`): a shared one
+    // would take inline caches' and compiled code's transitions, which
+    // skip the prototype epoch, and carry the mark to other objects.)
+    debug_assert!(new.unique, "a prototype given a shared shape");
+    // (The latest mark: an earlier epoch's is void.)
+    let (o, n) = (old.proto_relied.get(), new.proto_relied.get());
+    if o != 0 && (n == 0 || (o.wrapping_sub(n) as i32) > 0) {
+        new.proto_relied.set(o);
     }
 }
 
@@ -1664,6 +1708,7 @@ mod tests {
             traced: Cell::new(0),
             pinned: Cell::new(false),
             dictionary: false,
+            proto_relied: Cell::new(0),
         };
         assert_eq!(s.location(0), 32);
         assert_eq!(s.location(1), 40);
@@ -1705,6 +1750,7 @@ mod tests {
                 traced: Cell::new(0),
                 pinned: Cell::new(false),
                 dictionary: false,
+                proto_relied: Cell::new(0),
             };
             // The thread's first chunk in memory filled, `used` and all set,
             // as the allocator may give: given to the slab directly, not

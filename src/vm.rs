@@ -1144,6 +1144,12 @@ pub struct Vm {
     /// takes a typed array's shape made from a known one to have no
     /// `length` (`jit::typed_length_known`).
     pub(crate) typed_length_unusual: bool,
+    /// `jit_proto_epoch` plus one when compiled code last took every typed
+    /// array's `length` to be the builtin getter's
+    /// (`jit::typed_lengths_standard`), 0 for never: while it holds, a
+    /// typed array kind's prototype becoming one is relied on from then
+    /// (see `Vm::make_prototype`).
+    pub(crate) typed_lengths_relied: u32,
     /// Prototype slots whose values compiled code folded (`jit::rely_on_slot`):
     /// a store of another value to one bumps `proto_epoch`; to another
     /// prototype slot, nothing (compiled code reads those when it runs).
@@ -1151,6 +1157,16 @@ pub struct Vm {
     // gc: pinned evacuate_from; compared (a slot's address, which stores compare theirs with: a
     //     dead cell's only costs a needless epoch bump)
     pub(crate) relied_slots: crate::jit::HashSet<usize>,
+    /// The prototype epoch compiled code is keyed by: bumped with
+    /// `proto_epoch` when a prototype compiled code relied on changes
+    /// (`Shape::proto_relied`), or with any change no list tracks. A change to
+    /// another prototype (a class being set up, say) bumps `proto_epoch`
+    /// alone, which the interpreter's caches and the JIT's lowering of them
+    /// check, and keeps compiled code (see `Vm::prototype_reshaped`).
+    /// Moved by [`Vm::prototypes_changed`] alone, which drops all compiled
+    /// code with it: a bump voids every mark, so code still running that
+    /// relied on one would no longer be dropped by a change to it.
+    jit_proto_epoch: u32,
     /// The functions the JIT has state for (see `bump_code_epoch`).
     // gc: pruned condemn_codes, rehome
     pub(crate) jitted: Vec<*const Code>,
@@ -1899,7 +1915,9 @@ impl Vm {
             interp_megas: vec![InterpMega::EMPTY; INTERP_MEGAS].into_boxed_slice(),
             typed_lengths: [TypedLength::EMPTY; TYPED_LENGTHS],
             typed_length_unusual: false,
+            typed_lengths_relied: 0,
             relied_slots: Default::default(),
+            jit_proto_epoch: 0,
             jitted: Vec::new(),
             home: std::ptr::null(),
             rehomes: 0,
@@ -3048,6 +3066,7 @@ impl Vm {
             traced: Cell::new(0),
             pinned: Cell::new(false),
             dictionary: false,
+            proto_relied: Cell::new(0),
         });
         self.roots.insert(key, s);
         s
@@ -3080,6 +3099,7 @@ impl Vm {
             traced: Cell::new(0),
             pinned: Cell::new(false),
             dictionary: false,
+            proto_relied: Cell::new(0),
         })
     }
 
@@ -3136,6 +3156,7 @@ impl Vm {
             traced: Cell::new(0),
             pinned: Cell::new(false),
             dictionary: false,
+            proto_relied: Cell::new(0),
         });
         if !s.unique {
             self.shape_left_stable(s);
@@ -3217,8 +3238,22 @@ impl Vm {
             traced: Cell::new(0),
             pinned: Cell::new(false),
             dictionary: false,
+            proto_relied: Cell::new(0),
         };
         crate::object::set_shape(o.ptr(), self.add_shape(u));
+        // What compiled code assumed of `o` before must hold of it as a
+        // prototype from now on, or a change to it drop the code: its new
+        // shape carries no mark (`Shape::proto_relied`), as no lookup went
+        // through it yet. A typed array kind's prototype is the exception:
+        // code may take every typed array's `length` to be the builtin
+        // getter's (`jit::typed_lengths_standard`), which a `length` given
+        // to a kind's prototype once it has typed arrays would change, so
+        // it is relied on from the start if such code may run. (Asked
+        // first: the search cost 1.3% instructions on a micro-benchmark
+        // making a prototype at each step.)
+        if self.typed_lengths_relied == self.jit_proto_epoch.wrapping_add(1) && self.typed_prototypes.contains(&o) {
+            crate::jit::rely_on_protos_in(self, object_value(o.ptr()));
+        }
     }
 
     /// The parent of a shape made from `s`: `s`, or if it is unique (an
@@ -3386,12 +3421,16 @@ impl Vm {
     }
 
     /// Room in `o`'s out-of-line slots (`props`) for slot `i`: doubled
-    /// (at least 4) if there is none.
+    /// (at least 4) if there is none. A prototype's moving drops the
+    /// compiled code that relied on it: it reads them where they were.
     #[inline]
     pub(crate) fn reserve_props(&mut self, o: Obj, i: u32) {
         unsafe {
             let old = Object::props_cap(o.ptr().cast_const());
             if i >= old {
+                if old > 0 && o.flags() & PROTOTYPE != 0 {
+                    self.prototype_props_move(o);
+                }
                 let cap = (old * 2).max(4).max(i + 1);
                 let p = self.heap.alloc_values(cap as usize);
                 if !o.props().is_null() {
@@ -3403,23 +3442,40 @@ impl Vm {
         }
     }
 
+    /// Prototype `o`'s out-of-line slots are about to move: compiled code
+    /// that relied on it is dropped. (Out of line: `reserve_props`, inlined
+    /// into the adds of each regexp match's properties, stays small.)
+    #[cold]
+    #[inline(never)]
+    fn prototype_props_move(&mut self, o: Obj) {
+        if self.prototype_relied(o) {
+            self.prototypes_changed();
+        }
+    }
+
     /// Add the property that shape `new`, a transition from `o`'s, adds,
     /// with `value`: its slot.
     pub(crate) fn add_property_shaped(&mut self, o: Obj, new: *const Shape, value: Value) -> u32 {
         let ns = new.live();
         let slot = ns.keys().len() as u32 - 1;
+        let proto = o.flags() & PROTOTYPE != 0;
+        let relied = proto && self.prototype_relied(o);
         if slot >= ns.capacity.get() {
             self.reserve_props(o, slot - ns.capacity.get());
         }
         // SAFETY: `new`, a transition from `o`'s shape, is of `o`'s class,
         // and the room for its new slot was just made. (Not `set_shape`,
         // whose checks of both cost 1% instructions on Octane's RegExp:
-        // each exec's result gets its properties here.)
-        unsafe { crate::object::set_shape_unchecked(o.ptr(), new) };
+        // each exec's result gets its properties here. A prototype's, which
+        // carries compiled code's mark, does.)
+        if proto {
+            crate::object::set_shape(o.ptr(), new);
+        } else {
+            unsafe { crate::object::set_shape_unchecked(o.ptr(), new) };
+        }
         self.store_field(o, slot, value);
-        if o.flags() & PROTOTYPE != 0 {
-            self.proto_epoch = self.proto_epoch.wrapping_add(1);
-            self.bump_code_epoch();
+        if proto {
+            self.prototype_reshaped(relied);
         }
         slot
     }
@@ -3726,9 +3782,81 @@ impl Vm {
     #[inline(never)]
     fn prototype_slot_changed(&mut self, at: *mut Value) {
         if self.relied_slots.contains(&(at as usize)) {
-            self.relied_slots.clear();
+            self.prototypes_changed();
+        }
+    }
+
+    /// Something about prototypes changed that compiled code may rely on,
+    /// and no list says which code: both prototype epochs move, and all
+    /// compiled code is dropped, the code running too (once its call
+    /// returns). The one place `jit_proto_epoch` moves: a bump voids
+    /// every prototype's mark (`Shape::proto_relied`) and every relied
+    /// slot, which code kept running would still rely on, unasked.
+    pub(crate) fn prototypes_changed(&mut self) {
+        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        self.jit_proto_epoch = self.jit_proto_epoch.wrapping_add(1);
+        self.relied_slots.clear();
+        self.bump_code_epoch();
+    }
+
+    /// The prototype epoch compiled code is keyed by (see
+    /// [`Vm::prototypes_changed`]).
+    #[inline]
+    pub(crate) fn jit_proto_epoch(&self) -> u32 {
+        self.jit_proto_epoch
+    }
+
+    /// Whether compiled code relied on prototype `o` as it is now: on its
+    /// shape (`Shape::proto_relied`, which its shapes carry from one to the
+    /// next), or on the value of one of its slots (`relied_slots`). Asked
+    /// before `o` changes, while its slots are where its shape says (they
+    /// may move: out-of-line ones grow).
+    ///
+    /// Asked before every change to a prototype, so in time
+    /// O(min(its slots, relied slots)), not O(its slots): a prototype
+    /// built property by property, while one relied slot elsewhere is
+    /// set, would take quadratic time.
+    pub(crate) fn prototype_relied(&self, o: Obj) -> bool {
+        let s = o.shape().live();
+        if s.proto_relied.get() == self.jit_proto_epoch.wrapping_add(1) {
+            return true;
+        }
+        if self.relied_slots.is_empty() {
+            return false;
+        }
+        let n = s.keys().len();
+        if n <= self.relied_slots.len() {
+            return (0..n as u32).any(|k| {
+                let at = unsafe { Object::slot(o.ptr(), s.location(k)) };
+                self.relied_slots.contains(&(at as usize))
+            });
+        }
+        // Slots 0..n are the first `capacity` in the object, then the rest
+        // out of line from the first (`Shape::location`): two runs of
+        // words, which a relied slot's address is in or not.
+        let cap = s.capacity.get() as usize;
+        let inline = n.min(cap);
+        let base = o.ptr() as usize + crate::layout::slots_offset(s.class);
+        let runs = [(base, inline), (if n > cap { o.props() as usize } else { 0 }, n.saturating_sub(cap))];
+        self.relied_slots.iter().any(|&a| {
+            runs.iter().any(|&(start, len)| len > 0 && a >= start && a < start + 8 * len && (a - start) % 8 == 0)
+        })
+    }
+
+    /// A prototype changed shape (gained, lost or redefined a property,
+    /// changed its elements or its prototype): the interpreter's caches
+    /// look again (`proto_epoch`). Compiled code is dropped only if it
+    /// relied on the prototype as it was (`relied`, from
+    /// [`Vm::prototype_relied`] before the change): a lookup through it
+    /// may find something else now. Code that never looked through it
+    /// can't tell (each lookup compiled code relies on marks the shapes of
+    /// the prototypes on its way), so a class set up, or an object made
+    /// with a new prototype, drops no code.
+    pub(crate) fn prototype_reshaped(&mut self, relied: bool) {
+        if relied {
+            self.prototypes_changed();
+        } else {
             self.proto_epoch = self.proto_epoch.wrapping_add(1);
-            self.bump_code_epoch();
         }
     }
 
@@ -3777,6 +3905,7 @@ impl Vm {
             traced: Cell::new(0),
             pinned: Cell::new(false),
             dictionary: false,
+            proto_relied: Cell::new(0),
         });
         if !s.unique {
             self.shape_left_stable(s);
@@ -5168,6 +5297,8 @@ impl Vm {
                 self.dict_compact(o);
                 return self.define_property(o, name, value, attrs);
             }
+            let proto = o.flags() & PROTOTYPE != 0;
+            let relied = proto && self.prototype_relied(o);
             self.shape_left(s);
             let mut slot_attrs = s.attrs().to_vec();
             slot_attrs[slot as usize] = attrs;
@@ -5192,11 +5323,20 @@ impl Vm {
                 traced: Cell::new(0),
                 pinned: Cell::new(false),
                 dictionary: false,
+                proto_relied: Cell::new(0),
             };
             crate::object::set_shape(o.ptr(), self.add_shape(u));
-            self.bump_code_epoch();
-            if o.flags() & PROTOTYPE != 0 {
-                self.proto_epoch = self.proto_epoch.wrapping_add(1);
+            // A prototype's: code that relied on it is dropped. Another
+            // object leaves its shape for one of its own, which no cache or
+            // compiled code has seen: code that took objects of at least the
+            // old shape to have its properties as they were (or exactly it:
+            // stable) is dropped by `shape_left`, code that folded the
+            // property's value by `store_field` if that changes. (Each
+            // class set up gives its constructor's `prototype` attributes:
+            // dropping every compiled function each time made them
+            // recompile till out of compilations.)
+            if proto {
+                self.prototype_reshaped(relied);
             }
         }
         if let Some(v) = value {
@@ -5784,6 +5924,7 @@ impl Vm {
                 traced: Cell::new(0),
                 pinned: Cell::new(false),
                 dictionary: false,
+                proto_relied: Cell::new(0),
             };
             let new = self.add_shape(u);
             crate::object::set_shape(o.ptr(), new);
@@ -5794,8 +5935,7 @@ impl Vm {
                 crate::heap::store(o.ptr().cast(), at, v);
             }
             if o.flags() & PROTOTYPE != 0 {
-                self.proto_epoch = self.proto_epoch.wrapping_add(1);
-                self.bump_code_epoch();
+                self.prototypes_changed();
             }
             true
         }
@@ -5891,6 +6031,7 @@ impl Vm {
                 traced: Cell::new(0),
                 pinned: Cell::new(false),
                 dictionary: true,
+                proto_relied: Cell::new(0),
             });
             crate::object::set_shape(o.ptr(), d);
         }
@@ -5986,6 +6127,7 @@ impl Vm {
                 traced: Cell::new(0),
                 pinned: Cell::new(false),
                 dictionary: false,
+                proto_relied: Cell::new(0),
             });
             crate::object::set_shape(o.ptr(), u);
         }
@@ -7490,6 +7632,7 @@ impl Vm {
                 traced: Cell::new(0),
                 pinned: Cell::new(false),
                 dictionary: false,
+                proto_relied: Cell::new(0),
             });
             // Out-of-line room for the slots past the object's capacity.
             let cap = new.live().capacity.get() as usize;
@@ -7509,8 +7652,7 @@ impl Vm {
                 self.store_field(o, (first + k) as u32, v);
             }
             if o.flags() & PROTOTYPE != 0 {
-                self.proto_epoch = self.proto_epoch.wrapping_add(1);
-                self.bump_code_epoch();
+                self.prototypes_changed();
             }
         }
     }
@@ -7980,8 +8122,7 @@ impl Vm {
                 self.store_field(g, slot, Value::UNDEFINED);
             }
             if g.flags() & PROTOTYPE != 0 {
-                self.proto_epoch = self.proto_epoch.wrapping_add(1);
-                self.bump_code_epoch();
+                self.prototypes_changed();
             }
         }
     }
@@ -8036,11 +8177,13 @@ impl Vm {
             traced: Cell::new(0),
             pinned: Cell::new(false),
             dictionary: false,
+            proto_relied: Cell::new(0),
         };
         crate::object::set_shape(g.ptr(), self.add_shape(u));
-        self.bump_code_epoch();
         if g.flags() & PROTOTYPE != 0 {
-            self.proto_epoch = self.proto_epoch.wrapping_add(1);
+            self.prototypes_changed();
+        } else {
+            self.bump_code_epoch();
         }
     }
 

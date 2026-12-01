@@ -739,3 +739,25 @@ fn huge_nursery_settings_are_refused() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().next(), Some("1"));
     assert!(out.status.success());
 }
+
+/// Each change to a prototype first asks whether compiled code relied on
+/// one of its slots (`Vm::prototype_relied`), which looked up each of
+/// them once compiled code relied on any prototype's slot: a prototype
+/// built property by property took quadratic time (150,000 properties,
+/// 25 s). The relied slots are looked through instead when fewer: well
+/// within the 10 s `output_within` allows.
+#[test]
+fn a_prototype_built_property_by_property_takes_linear_time() {
+    let src = "function A() {}\n\
+               A.prototype.k = 3;\n\
+               var a = new A();\n\
+               function rd() { var s = 0; for (var i = 0; i < 5000; i++) s += a.k; return s; }\n\
+               rd();\n\
+               rd();\n\
+               var P = {};\n\
+               var kid = Object.create(P);\n\
+               for (var i = 0; i < 150000; i++) P['p' + i] = i;\n\
+               print(Object.keys(P).length, kid.p5);";
+    let out = output_within("proto-built", src, false).expect("past 10 s");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "150000 5\nundefined\n");
+}

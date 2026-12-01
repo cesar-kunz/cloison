@@ -1510,11 +1510,18 @@ fn rt_instance_of(args: Value, _: Value) -> u64 {
     }
     let r = Value::from_bits(r);
     // The site's cache: the receiver's shape and the prototype, read as the
-    // stencil reads them (see `test_instanceof_m`).
-    if !cache.is_null() && v.is_cell() {
+    // stencil reads them (see `test_instanceof_m`). The receiver's shape
+    // fixes its prototype chain only while the prototypes on it keep
+    // theirs: they are relied on, and a change to one drops the code with
+    // its cache. Not for a proxy, nor through one: its `getPrototypeOf` is
+    // its target's, which no shape tells. (The function's own chain needn't
+    // be: of the plain function shape, it finds
+    // `Function.prototype[Symbol.hasInstance]`, which can't change.)
+    if !cache.is_null() && v.is_cell() && !(vm.proxies_exist && proxy_on_chain(vm, v)) {
         let fo = Obj::of(f);
         unsafe {
             if std::ptr::eq(fo.shape(), vm.function_shape) {
+                rely_on_protos_in(vm, Obj::of(v).shape().live().proto);
                 let p = fo.slot_value(vm.function_shape.live().location(0));
                 // The new entry first, the first one moved to second.
                 let cache = &*cache;
@@ -3591,6 +3598,9 @@ fn exact_transition(s: u64, name: Atom) -> Option<Prop> {
     let ns = new.live();
     let slot = ns.lookup(name)?;
     let (oop, off) = split_location(ns.location(slot));
+    if off <= MAX_SLOT_OFF {
+        rely_on_protos(shape.proto);
+    }
     (off <= MAX_SLOT_OFF).then(|| Prop::Transition {
         shape: s,
         new_shape: new as u64,
@@ -3735,15 +3745,20 @@ impl Feedback {
         let holder = ic.holder;
         match insn.op {
             Op::GetNamed if !holder.is_null() && ic.epoch != epoch => Prop::None,
-            Op::GetNamed if !holder.is_null() => Prop::Proto {
-                shape,
-                addr: unsafe { Object::slot(holder, ic.loc) } as u64,
-                ft: field(unsafe { Obj::from_ptr(holder) }.shape()),
-            },
+            Op::GetNamed if !holder.is_null() => {
+                rely_on_protos_of(shape);
+                Prop::Proto {
+                    shape,
+                    addr: unsafe { Object::slot(holder, ic.loc) } as u64,
+                    ft: field(unsafe { Obj::from_ptr(holder) }.shape()),
+                }
+            }
             // (A setter or a read-only property may be on the prototype
             // chain since: see `Ic`.)
             Op::SetNamed if !ic.new_shape.is_null() && ic.epoch != epoch => Prop::None,
+            // (No setter nor read-only property on the way.)
             Op::SetNamed if !ic.new_shape.is_null() => {
+                rely_on_protos_of(shape);
                 Prop::Transition { shape, new_shape: ic.new_shape as u64, off, ft: field(ic.new_shape), oop }
             }
             Op::GetNamed | Op::SetNamed if oop => Prop::Oop { shape, off, ft: field(ic.shape) },
@@ -4604,8 +4619,9 @@ fn identity_test(op: Op, a: Ty, b: Ty) -> bool {
 /// its slot relied on, so that compiled code reads a typed array's from
 /// its header on its class alone, as an array's: no typed array's shape
 /// has a `length`, each has its kind's prototype, which has none (a kind's
-/// prototype not one yet was checked when it got its first typed array,
-/// see `typed::note_proto`), with %TypedArray%.prototype for prototype,
+/// prototype not one yet is checked when it gets its first typed array,
+/// see `typed::note_proto`, and relied on from when it becomes one,
+/// `Vm::make_prototype`), with %TypedArray%.prototype for prototype,
 /// all of one realm (`Vm::typed_length_unusual`).
 fn typed_lengths_standard() -> bool {
     use crate::object::{ACCESSOR, PROTOTYPE, as_object};
@@ -4641,6 +4657,13 @@ fn typed_lengths_standard() -> bool {
                 return false;
             }
         }
+        let protos: Vec<Value> = (vm.typed_prototypes.iter())
+            .filter(|p| p.flags() & PROTOTYPE != 0)
+            .map(|p| crate::object::object_value(p.ptr()))
+            .collect();
+        protos.into_iter().for_each(rely_on_protos);
+        // (And those that become prototypes: `Vm::make_prototype`.)
+        vm.typed_lengths_relied = vm.jit_proto_epoch().wrapping_add(1);
         rely_on_slot(at as u64);
     }
     true
@@ -4698,6 +4721,7 @@ fn typed_length_known(t: Ty) -> bool {
         }
         shape.lineage_relied.set(true);
     }
+    rely_on_protos(shape.proto);
     rely_on_slot(at as u64);
     true
 }
@@ -5897,6 +5921,49 @@ impl Drop for Compiling {
 /// store of another drops it (`Vm::relied_slots`).
 fn rely_on_slot(addr: u64) {
     unsafe { (*crate::interp::current_vm()).relied_slots.insert(addr as usize) };
+}
+
+/// Compiled code takes a lookup through the prototype chain from `p` (an
+/// object, or null) to find what it finds now: a change to any prototype
+/// on it drops the code (`Shape::proto_relied`). The whole chain, wherever
+/// the lookup stopped: simpler, and the prototypes past it are those
+/// every chain shares. A prototype marked already has its chain marked:
+/// a change to the chain past it reshapes a marked prototype, which
+/// drops all code and voids every mark. (`instanceof`'s misses mark at
+/// run time, each.)
+fn rely_on_protos(p: Value) {
+    rely_on_protos_in(unsafe { &*crate::interp::current_vm() }, p)
+}
+
+/// [`rely_on_protos`], the current VM given.
+pub(crate) fn rely_on_protos_in(vm: &crate::vm::Vm, mut p: Value) {
+    let mark = vm.jit_proto_epoch().wrapping_add(1);
+    while p.is_cell() {
+        // (Only a prototype's mark is asked, and carried.)
+        debug_assert!(Obj::of(p).flags() & crate::object::PROTOTYPE != 0, "a prototype not marked as one");
+        let s = Obj::of(p).shape().live();
+        if s.proto_relied.replace(mark) == mark {
+            return;
+        }
+        p = s.proto;
+    }
+}
+
+/// Whether `p` (an object, or null) or an object on its prototype chain
+/// is a proxy.
+fn proxy_on_chain(vm: &crate::vm::Vm, mut p: Value) -> bool {
+    while p.is_cell() {
+        if crate::proxy::is_proxy(vm, Obj::of(p)) {
+            return true;
+        }
+        p = Obj::of(p).shape().live().proto;
+    }
+    false
+}
+
+/// [`rely_on_protos`] from the prototype of objects of shape `s`.
+fn rely_on_protos_of(s: u64) {
+    rely_on_protos((s as *const Shape).live().proto)
 }
 
 /// The classes of cells that are primitives (`props::is_object`): a mask,
@@ -11310,8 +11377,9 @@ struct VmState {
     /// have changed since), or it was never done. Entries otherwise skip
     /// it, which matters for functions entered at every call.
     dirty: bool,
-    /// The prototype epoch the versions were compiled under: a prototype's
-    /// slot addresses are only valid while it holds.
+    /// The prototype epoch the versions were compiled under
+    /// (`Vm::jit_proto_epoch`): the prototypes their lookups went through
+    /// keep their shapes, so slot addresses, while it holds.
     epoch: u32,
     /// The field epoch they were compiled under: the field types they
     /// assume hold until it changes.
@@ -12050,7 +12118,7 @@ unsafe fn direct_version(site: *const CallSite, this: Ty, args: &[Ty]) -> Versio
         }
     };
     let field_epoch = unsafe { (*vm).field_epoch.wrapping_add((*site.callee).field_deps.get()) };
-    match unsafe { f.entry_version((*vm).proto_epoch, field_epoch, make_state) } {
+    match unsafe { f.entry_version((*vm).jit_proto_epoch(), field_epoch, make_state) } {
         Some((code, nregs)) => Version::Ready(code, nregs),
         None => Version::None,
     }
@@ -13743,6 +13811,10 @@ fn fold_constant_loads(out: &mut Lowered, exits: &HashMap<(usize, usize), u32>) 
             (Op::GetNamed, Prop::Proto { shape, addr, ft }) => {
                 of(i.reg).and_then(object).filter(|&o| word(o as u64) == shape).map(|o| {
                     rely_on_slot(addr);
+                    // (A prototype's, unchecked: which keeps its shape.)
+                    if proto(o) {
+                        rely_on_protos(crate::object::object_value(o));
+                    }
                     (word(addr), if proto(o) { 0 } else { o as u64 }, shape, ft, o as u64)
                 })
             }
@@ -16761,6 +16833,9 @@ impl Lowering<'_> {
             {
                 return None;
             }
+            for &s in &shapes {
+                rely_on_protos_of(s);
+            }
             rely_on_slot(at as u64);
             Some((fo, shapes, at as u64, inline))
         }
@@ -16806,6 +16881,9 @@ impl Lowering<'_> {
             if !shapes.iter().all(|&s| (*(s as *const Shape)).class == Class::TypedArray) {
                 return None;
             }
+            for &s in &shapes {
+                rely_on_protos_of(s);
+            }
             rely_on_slot(at as u64);
             Some((shapes, at as u64))
         }
@@ -16847,6 +16925,7 @@ impl Lowering<'_> {
                     }
                     let addr = Object::slot(o, s.location(slot)) as u64;
                     rely_on_slot(addr);
+                    rely_on_protos(shape.live().proto);
                     return Some(Prop::Proto { shape: shape as u64, addr, ft: s.field_type_relied(slot) });
                 }
                 p = s.proto;
@@ -17444,7 +17523,10 @@ impl JitFunction {
     fn refresh(&mut self, epoch: u32, field_epoch: u32) {
         self.stats.lowers += 1;
         let vm = self.vm.as_mut().unwrap();
-        let low = lower(vm, epoch);
+        // (The caches' epoch, which says whether a prototype lookup cached
+        // is still what a lookup finds; `epoch`, which the versions are
+        // keyed by, moves only with prototypes compiled code relied on.)
+        let low = lower(vm, unsafe { (*vm.vm).proto_epoch });
         vm.dirty = false;
         // With no versions left, nothing new uses the call sites: a new
         // snapshot gives new versions unbound ones, so direct calls bind to
@@ -18374,7 +18456,7 @@ unsafe fn vm_run_(vm: &mut crate::vm::Vm, code: &crate::vm::Code, regs: *mut Val
                 acc,
                 regs,
                 vm.stack_end,
-                vm.proto_epoch,
+                vm.jit_proto_epoch(),
                 vm.field_epoch.wrapping_add(code.field_deps.get()),
             )
         });
@@ -18458,7 +18540,7 @@ unsafe fn vm_prepare_entry(
                 acc,
                 regs,
                 vm.stack_end,
-                vm.proto_epoch,
+                vm.jit_proto_epoch(),
                 vm.field_epoch.wrapping_add(code.field_deps.get()),
             )
         };
@@ -18487,7 +18569,7 @@ unsafe fn vm_prepare_entry(
             None => {
                 // Refused for good: calls stop trying (`run_new_frame`).
                 let field_epoch = vm.field_epoch.wrapping_add(code.field_deps.get());
-                let epochs = (vm.proto_epoch, field_epoch);
+                let epochs = (vm.jit_proto_epoch(), field_epoch);
                 if pc == 0 && code.jit.borrow().as_ref().unwrap().never_entered(epochs) {
                     code.calls_interpret.set(true);
                 }

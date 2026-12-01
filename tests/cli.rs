@@ -611,6 +611,66 @@ fn an_inlined_functions_upvalue_cell_stays_where_compiled_code_reads_it() {
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// A self tail call compiles as a guard that the callee is the closure
+/// its cache saw, then a jump to the function's start. Lowered at a
+/// loop's entry, whose version has no tail call (it is before the loop),
+/// that closure was kept by nothing: it died, and the start's version,
+/// compiled later from that lowering, jumped to `g`'s start for a function
+/// of other code made at its address (10 for one of the arrows,
+/// `g`'s result for `n` 0). The arrows `mk(1)` makes fill the holes the
+/// dead closures left, four of the same size each, from their start, so
+/// one lands where `g1` was. Out of compilations (`CLOISON_JIT_COMPILES`),
+/// the version stays after a call whose callee fails the guard, so each
+/// arrow is tried. A process of its own, as the layout is the CLI's.
+#[test]
+fn a_self_tail_call_to_a_dead_closure_calls_its_successor() {
+    let src = "function mk(k) {\n\
+               \x20 if (k) return (n, h, m) => -1;\n\
+               \x20 return (n, h, m) => {\n\
+               \x20   if (n > 0) return h(n - 1, h, m);\n\
+               \x20   let s = 0;\n\
+               \x20   for (let i = 0; i < m; i++) s += i;\n\
+               \x20   return s;\n\
+               \x20 };\n\
+               }\n\
+               const live = new Array(2000).fill(0);\n\
+               function fill(from, to) {\n\
+               \x20 for (let i = from; i < to; i++) {\n\
+               \x20   live[i] = mk(1);\n\
+               \x20   mk(1); mk(1); mk(1); mk(1);\n\
+               \x20 }\n\
+               }\n\
+               function setup() {\n\
+               \x20 fill(0, 1000);\n\
+               \x20 live[1000] = mk(1);\n\
+               \x20 mk(1); mk(1); mk(1);\n\
+               \x20 const g1 = mk(0);\n\
+               \x20 fill(1001, 2000);\n\
+               \x20 for (let i = 0; i < 3; i++) g1(1, g1, 0);\n\
+               \x20 g1(0, g1, 60000);\n\
+               }\n\
+               function scrub(n) {\n\
+               \x20 let a = n, b = n + 1, c = n + 2, d = n + 3, e = n + 4, f = n + 5;\n\
+               \x20 if (n > 0) return scrub(n - 1) + a + b + c + d + e + f;\n\
+               \x20 return 0;\n\
+               }\n\
+               const g2 = mk(0);\n\
+               setup();\n\
+               scrub(30);\n\
+               $262.gc();\n\
+               $262.gc();\n\
+               const others = new Array(20000).fill(0);\n\
+               for (let i = 0; i < others.length; i++) others[i] = mk(1);\n\
+               for (let i = 0; i < 3000; i++) g2(0, null, 1);\n\
+               let bad = 0;\n\
+               for (const o of others) {\n\
+               \x20 for (let i = 0; i < 8; i++) g2(0, null, 1);\n\
+               \x20 if (g2(1, o, 5) !== -1) bad++;\n\
+               }\n\
+               print('bad ' + bad);";
+    prints_in_both_modes("tail-guard", src, &[("CLOISON_JIT_COMPILES", "2")], "bad 0");
+}
+
 /// An `await using` block's resources, taken out of its state for the
 /// async disposal, are rooted while the helper that disposes of them is
 /// made and called: the list was only the native's then, and a full

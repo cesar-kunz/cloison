@@ -2686,7 +2686,15 @@ struct Insn {
     /// A call's inline-cache slot.
     ic: u32,
     /// For a guard [`lower`] adds before an inlined call: the function the
-    /// callee register must hold (and `op` is `Nop`).
+    /// callee register must hold (and `op` is `Nop`). A closure whose
+    /// code runs past it (inlined, called directly, jumped to by a self
+    /// tail call) is kept by the lowering (`Heap::keep`), which pins it
+    /// too: versions compiled from it later compare with its address,
+    /// which nothing updates. (A polymorphic call's case calling
+    /// through the runtime calls what the register holds: a function
+    /// at a dead one's address only takes that case.) A native's is the
+    /// VM's; a code's, with `CODE_GUARD` or `CALL_CODE_GUARD`, lives while
+    /// the lowering's frames or sites name it.
     guard: u64,
     /// The guard is before a self tail call (see `Lowering::tail_call`):
     /// the frame must not be a `new` one, either.
@@ -15632,6 +15640,13 @@ impl Lowering<'_> {
         let mut guard = synth(Op::Nop, i.reg, 0, pc);
         guard.guard = fo as u64;
         guard.tail = true;
+        // (Kept with the lowering, as the callees inlined or called directly
+        // are: a version only keeps what it embeds, and one entered at a
+        // loop the tail call isn't after doesn't. Unkept, the closure could
+        // die, or move, and a version compiled later from this lowering
+        // jump to this function's start for whatever function took its
+        // address.)
+        unsafe { (*self.state.vm).heap.keep(fo as usize) };
         self.push(guard, Prop::None);
         // A primitive receiver, which a sloppy function that reads `this`
         // sees boxed, exits to the call before anything moves.

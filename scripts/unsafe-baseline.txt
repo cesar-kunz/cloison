@@ -18,7 +18,7 @@
 12 src/intrinsics.rs
 2 src/iterator.rs
 1 src/jit/rx.rs
-394 src/jit.rs
+395 src/jit.rs
 1 src/js/ast.rs
 1 src/js/mod.rs
 2 src/json.rs

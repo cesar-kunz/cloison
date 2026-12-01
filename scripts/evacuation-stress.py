@@ -16,7 +16,7 @@ others flaky.
 
 Usage: scripts/evacuation-stress.py [--bin PATH] [--jobs N] [--limit S] [SCRIPT ...]
 """
-import argparse, concurrent.futures, json, os, pathlib, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, itertools, json, os, pathlib, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MODES = {"compiled": {}, "interpreted": {"CLOISON_NO_JIT": "1"}}
@@ -38,6 +38,20 @@ def parse(text):
             return word, json.loads(arg) if json_ else arg, after
         rest = after
     raise ValueError("no `// expect:`, `// error:` or `// compile error:` line")
+
+
+def intl_only(text):
+    """Whether a leading `//` line is `// intl only: why`."""
+    head = itertools.takewhile(lambda l: l.startswith("//"), text.split("\n"))
+    return any(l.startswith("// intl only:") for l in head)
+
+
+def has_intl(cli, tmp):
+    """Whether the binary was built with the `intl` feature."""
+    probe = pathlib.Path(tmp) / "intl-probe.js"
+    probe.write_text("print(typeof Intl)\n")
+    p = subprocess.run([cli, str(probe)], capture_output=True)
+    return p.stdout.decode(errors="replace").startswith("object")
 
 
 def check(cli, path, mode, limit, tmp):
@@ -78,9 +92,16 @@ def main():
     ap.add_argument("scripts", nargs="*", type=pathlib.Path)
     a = ap.parse_args()
     scripts = a.scripts or sorted((ROOT / "tests/scripts").glob("*.js"))
-    runs = [(s, m) for s in scripts for m in MODES]
     bad, slow = [], []
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
+        # (A script marked `// intl only:` is left out of a binary built
+        # without the `intl` feature, as the harness leaves it out.)
+        if not has_intl(a.bin, tmp):
+            left = [s for s in scripts if intl_only(s.read_text())]
+            scripts = [s for s in scripts if s not in left]
+            if left:
+                print(f"{len(left)} `// intl only:` scripts left out: {a.bin} has no Intl")
+        runs = [(s, m) for s in scripts for m in MODES]
         futures = {ex.submit(check, a.bin, s, m, a.limit, tmp): (s, m) for s, m in runs}
         for f in concurrent.futures.as_completed(futures):
             s, m = futures[f]

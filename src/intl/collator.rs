@@ -75,11 +75,14 @@ fn collator_ctor(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let construct = vm.is_construct();
     let f = vm.callee_obj();
     let default = object_value(root(vm, Root::CollatorPrototype).ptr());
-    let proto = if construct { vm.take_new_target(f, default)? } else { default };
+    // (The prototype, maybe a new object a proxy's `get` made, across the
+    // locales' and options' getters and the locale's string: rooted.)
+    let sc = Scope::new(vm);
+    let proto = sc.root(if construct { vm.take_new_target(f, default)? } else { default });
     let (handle, locale, flags) = initialize(vm, arg(&a, 0), arg(&a, 1))?;
     let locale = crate::temporal::string(vm, &locale);
     let slots = [Value::from_i32(handle as i32), Value::UNDEFINED, locale, Value::from_i32(flags.pack())];
-    Ok(create(vm, proto, Kind::Collator, &slots))
+    Ok(create(vm, proto.v(), Kind::Collator, &slots))
 }
 
 /// InitializeCollator: the collator `locales` and `options` ask for (its

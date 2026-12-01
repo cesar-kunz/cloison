@@ -75,7 +75,10 @@ fn segmenter_ctor(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     }
     let f = vm.callee_obj();
     let default = object_value(root(vm, Root::SegmenterPrototype).ptr());
-    let proto = vm.take_new_target(f, default)?;
+    // (The prototype, maybe a new object a proxy's `get` made, across the
+    // locales' and options' getters and the locale's string: rooted.)
+    let sc = Scope::new(vm);
+    let proto = sc.root(vm.take_new_target(f, default)?);
     // ResolveOptions (no relevant extension keys).
     let requested = canonicalize_locale_list(vm, arg(&a, 0))?;
     let sc_options = Scope::new(vm);
@@ -89,7 +92,7 @@ fn segmenter_ctor(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
         vm.intl.breakers[g] = Some(Breaker::new(granularity).map_err(data_error)?);
     }
     let locale = crate::temporal::string(vm, &r.locale);
-    Ok(create(vm, proto, Kind::Segmenter, &[locale, Value::from_i32(g as i32)]))
+    Ok(create(vm, proto.v(), Kind::Segmenter, &[locale, Value::from_i32(g as i32)]))
 }
 
 /// `Intl.Segmenter.supportedLocalesOf(locales, options)`.

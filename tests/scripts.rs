@@ -13,10 +13,12 @@
 //! build, whose larger frames reach a stack limit sooner, and a `// stress
 //! slow: why` line leaves it out under `CLOISON_GC_STRESS` (a script that
 //! collects by design, thousands of times: CI's precise-roots job runs
-//! the rest, the nightly one all, with `--include-ignored`). The script runs
-//! with the interpreter only, tiering up after 1, 2 and 1000 back edges and
-//! with the default, each in a new `Vm` whose heap is verified at the end;
-//! all must agree.
+//! the rest, the nightly one all, with `--include-ignored`); an `// intl
+//! only: why` line leaves it out of a build without the `intl` feature,
+//! where `Intl` is not defined (it is not run, even with
+//! `--include-ignored`). The script runs with the interpreter only,
+//! tiering up after 1, 2 and 1000 back edges and with the default, each
+//! in a new `Vm` whose heap is verified at the end; all must agree.
 
 use std::path::{Path, PathBuf};
 
@@ -170,7 +172,8 @@ fn main() {
             let marked = |m: &str| text.lines().take_while(|l| l.starts_with("//")).any(|l| l.starts_with(m));
             let ignored = marked("// release only:") && cfg!(debug_assertions)
                 || marked("// stress slow:") && std::env::var_os("CLOISON_GC_STRESS").is_some();
-            Trial::test(name, move || check(&p)).with_ignored_flag(ignored)
+            let intl = !marked("// intl only:") || cfg!(feature = "intl");
+            Trial::test(name, move || if intl { check(&p) } else { Ok(()) }).with_ignored_flag(ignored || !intl)
         })
         .collect();
     libtest_mimic::run(&args, trials).exit();

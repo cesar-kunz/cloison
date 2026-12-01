@@ -3229,10 +3229,29 @@ impl<'a> Gen<'a> {
         self.entering = false;
         let mut fns = Vec::new();
         self.f.body.iter().for_each(|s| hoisted_vars(self.p, s, &mut fns));
+        // (Sloppy direct `eval` code's in its caller's variable scope
+        // itself, `%e2` or the global object, not the binding its chain
+        // finds first, a catch parameter's by the name (EvalDeclaration-
+        // Instantiation step 17: varEnv.SetMutableBinding, or
+        // CreateGlobalFunctionBinding).)
+        let var_env = self.index == 0 && self.p.direct_eval && !self.f.strict && !self.p.eval_locals;
         for i in fns {
-            self.closure(i);
             let name = self.p.functions[i].name.as_deref().unwrap();
-            self.store_var(name, self.f.pos)?;
+            if var_env && self.p.eval_global {
+                self.closure(i);
+                self.global(Op::StaGlobal, name);
+            } else if var_env {
+                let mark = self.temp;
+                let env = self.alloc(self.f.pos)?;
+                self.load_raw("%e2", self.f.pos)?;
+                self.star(env);
+                self.closure(i);
+                self.named(Op::SetNamed, env, name);
+                self.temp = mark;
+            } else {
+                self.closure(i);
+                self.store_var(name, self.f.pos)?;
+            }
         }
         let body = &self.f.body;
         if self.index == 0 {

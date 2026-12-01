@@ -415,7 +415,7 @@ pub fn reserve() -> Option<Slice> {
 /// compiled code's `ptr + size`, for a size up to [`LARGE`] checked
 /// against the hole's end after it is made, is an address in the space
 /// even in the last slice (see `bump_to` in the stencils).
-const ROOM: usize = SLICE - BLOCK;
+pub(crate) const ROOM: usize = SLICE - BLOCK;
 const _: () = assert!(LARGE <= BLOCK);
 
 /// The heap limit for `CLOISON_HEAP_LIMIT=mb`, in bytes: `mb` MiB, not

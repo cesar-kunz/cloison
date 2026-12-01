@@ -662,3 +662,20 @@ fn the_heap_limit_ends_the_shell_cleanly() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "300000\n", "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(0));
 }
+
+/// `CLOISON_GC_NURSERY` past what a heap holds, or not a number, is
+/// refused as an unknown GC setting is (as it was: its MiB saturated to a
+/// nursery no heap reaches, and a word fixed the default size); a size
+/// it takes runs.
+#[test]
+fn huge_nursery_settings_are_refused() {
+    for v in ["99999999999999999999", "17592186044416", "100000", "big"] {
+        let out = cloison("nursery-huge", "print(1)").env("CLOISON_GC_NURSERY", v).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{v}: ran");
+        assert!(err.contains("CLOISON_GC_NURSERY") && err.contains("unknown value"), "{v}: {err}");
+    }
+    let out = cloison("nursery-ok", "print(1)").env("CLOISON_GC_NURSERY", "16").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().next(), Some("1"));
+    assert!(out.status.success());
+}

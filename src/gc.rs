@@ -199,6 +199,17 @@ fn bad_setting(name: &str, v: &str, values: &str) -> ! {
     panic!("{name}={v:?}: unknown value (it takes {values})")
 }
 
+/// `CLOISON_GC_NURSERY=mb`'s bytes. A value that is not a number of MiB,
+/// or more than a heap holds, is refused as an unknown one is, not taken
+/// for another size (as it was: the default, fixed; a saturated size no heap
+/// reaches, minor collections never made).
+fn nursery_setting(v: &str) -> usize {
+    match v.parse::<usize>().ok().and_then(|mb| mb.checked_mul(1 << 20)) {
+        Some(n) if n <= crate::heap::ROOM => n,
+        _ => bad_setting("CLOISON_GC_NURSERY", v, &format!("MiB, up to {}", crate::heap::ROOM >> 20)),
+    }
+}
+
 /// Milliseconds since `t`, and `t` now.
 pub(crate) fn lap(t: &mut std::time::Instant) -> f64 {
     let now = std::time::Instant::now();
@@ -444,10 +455,7 @@ impl Gc {
                 Err(_) | Ok("fragmented") => Evacuate::Fragmented,
                 Ok(v) => bad_setting("CLOISON_GC_EVACUATE", v, "off (0), all (1), fragmented"),
             },
-            nursery: std::env::var("CLOISON_GC_NURSERY")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .map_or(NURSERY_MIN, crate::heap::mib),
+            nursery: std::env::var("CLOISON_GC_NURSERY").ok().map_or(NURSERY_MIN, |s| nursery_setting(&s)),
             nursery_fixed: env("CLOISON_GC_NURSERY"),
             full_at: FULL_MIN,
             growth: std::env::var("CLOISON_GC_GROWTH").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(GROWTH),

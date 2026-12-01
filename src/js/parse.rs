@@ -391,6 +391,9 @@ struct Frame {
     vars: bool,
     /// A catch clause's parameter.
     catch: bool,
+    /// A catch clause's parameters (a name or a pattern's), whose block
+    /// may not declare them again (ECMA-262 14.15.1).
+    clause: bool,
 }
 
 struct Parser<'t, 'a, 'p> {
@@ -960,7 +963,9 @@ impl<'a> Parser<'_, 'a, '_> {
                     let key = self.i;
                     self.expect("(")?;
                     self.push_scope(key, false, false);
-                    self.frames.last_mut().unwrap().catch = true;
+                    let frame = self.frames.last_mut().unwrap();
+                    frame.catch = true;
+                    frame.clause = true;
                     let r = (|| {
                         if self.is("[") || self.is("{") {
                             // `catch ([a, b])`: the exception in a variable
@@ -2471,6 +2476,10 @@ impl<'a> Parser<'_, 'a, '_> {
         // The level of the `var` statement being read, while its
         // declarations may follow.
         let mut var_level = None;
+        // The catch clauses being read: their blocks' levels, and the
+        // tokens of their parameters (a function declared in one by a
+        // parameter's name is an early error: parsed in full).
+        let mut catches: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
         loop {
             let t = &self.toks[self.i];
             // (A legacy octal literal: an error if the code is strict,
@@ -2520,10 +2529,28 @@ impl<'a> Parser<'_, 'a, '_> {
                     level += 1;
                 }
                 Tok::Punct("{" | "[") => level += 1,
+                Tok::Keyword("catch") if self.toks[self.i + 1].tok == Tok::Punct("(") => {
+                    let mut j = self.i + 2;
+                    let mut depth = 0usize;
+                    loop {
+                        match &self.toks[j].tok {
+                            Tok::Eof => return None,
+                            Tok::Punct("(" | "[" | "{") => depth += 1,
+                            Tok::Punct(")") if depth == 0 => break,
+                            Tok::Punct(")" | "]" | "}") => depth = depth.checked_sub(1)?,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    catches.push((level + 1, self.i + 2..j));
+                }
                 Tok::Punct(p @ ("}" | ")" | "]")) => {
                     level -= 1;
                     if var_level.is_some_and(|v| level < v) {
                         var_level = None;
+                    }
+                    while *p == "}" && catches.last().is_some_and(|(l, _)| *l > level) {
+                        catches.pop();
                     }
                     if *p == ")" {
                         let calls = &mut frames.last_mut().unwrap().calls;
@@ -2576,7 +2603,13 @@ impl<'a> Parser<'_, 'a, '_> {
                 }
                 Tok::Keyword("function") => {
                     let mut j = self.i + 1;
-                    if matches!(self.toks[j].tok, Tok::Ident(_)) {
+                    if let Tok::Ident(n) = &self.toks[j].tok {
+                        if let Some((l, ps)) = catches.last()
+                            && *l == level
+                            && self.toks[ps.clone()].iter().any(|t| matches!(&t.tok, Tok::Ident(p) if p == n))
+                        {
+                            return None;
+                        }
                         j += 1;
                     }
                     let (params, body) = header(self.toks, j)?;
@@ -3590,7 +3623,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 names.push((n.clone(), r));
             }
         }
-        self.frames.push(Frame { key, names, switch, body, vars: false, catch: false });
+        self.frames.push(Frame { key, names, switch, body, vars: false, catch: false, clause: false });
     }
 
     /// The `var`s and functions a function with parameter defaults declares
@@ -3661,7 +3694,15 @@ impl<'a> Parser<'_, 'a, '_> {
             return None;
         }
         // (A `var`s frame: the body's scope, inside it, is the function's.)
-        self.frames.push(Frame { key: usize::MAX - 1, names, switch: false, body: false, vars: true, catch: false });
+        self.frames.push(Frame {
+            key: usize::MAX - 1,
+            names,
+            switch: false,
+            body: false,
+            vars: true,
+            catch: false,
+            clause: false,
+        });
         Some(copies)
     }
 
@@ -3751,7 +3792,7 @@ impl<'a> Parser<'_, 'a, '_> {
             }
             None => Vec::new(),
         };
-        self.frames.push(Frame { key, names, switch: false, body: false, vars: true, catch: false });
+        self.frames.push(Frame { key, names, switch: false, body: false, vars: true, catch: false, clause: false });
     }
 
     /// Past a `{`: a block's statements, in its own scope (a function's
@@ -3773,10 +3814,23 @@ impl<'a> Parser<'_, 'a, '_> {
             let key = frame.key;
             // (Sloppy code's block functions may share a name, Annex B.)
             let strict = self.functions[self.current].strict;
+            // (A catch clause's block may not declare its parameters again,
+            // `catch (e) { let e; }`, even a function in sloppy code:
+            // ECMA-262 14.15.1; Annex B.3.4 lets only a `var` do it.)
+            let n = self.frames.len();
+            let clause = kind != CATCH
+                && n >= 2
+                && self.frames[n - 2].clause
+                && self.table.decls.get(&self.frames[n - 2].key).is_some_and(|ds| ds.iter().any(|(o, _)| o == name));
             let decls = self.table.decls.entry(key).or_default();
-            if decls.iter().any(|&(ref n, k)| {
-                n == name && !(k == BLOCK_FUNCTION && kind == BLOCK_FUNCTION && !strict) && k != CATCH && kind != CATCH
-            }) && self.redeclared.is_none()
+            if (clause
+                || decls.iter().any(|&(ref n, k)| {
+                    n == name
+                        && !(k == BLOCK_FUNCTION && kind == BLOCK_FUNCTION && !strict)
+                        && k != CATCH
+                        && kind != CATCH
+                }))
+                && self.redeclared.is_none()
             {
                 self.redeclared =
                     Some((self.toks[self.i.saturating_sub(1)].pos, format!("`{name}` has already been declared")));

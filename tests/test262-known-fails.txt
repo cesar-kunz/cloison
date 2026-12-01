@@ -517,8 +517,6 @@ language/statements/try/catch-parameter-boundnames-restriction-arguments-eval-th
 language/statements/try/catch-parameter-boundnames-restriction-arguments-negative-early.js
 language/statements/try/catch-parameter-boundnames-restriction-eval-eval-throws.js
 language/statements/try/catch-parameter-boundnames-restriction-eval-negative-early.js
-language/statements/try/early-catch-function.js
-language/statements/try/early-catch-lex.js
 language/statements/try/tco-catch-finally.js
 language/statements/try/tco-catch.js
 language/statements/try/tco-finally.js

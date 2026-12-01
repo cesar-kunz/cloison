@@ -10431,7 +10431,7 @@ impl JitCode {
             let main = match exit_live.filter(|e| e.len() == n) {
                 Some(e) if matches!(name.as_str(), "call_direct" | "call_direct_nc") => {
                     let site = unsafe { &*(main.imm64 as *const CallSite) };
-                    let (g, f) = live_slots(e, mats, live_sets, &homes, i, n);
+                    let (g, f) = live_slots(e, mats, live_sets, share_live.as_deref(), &homes, i, n);
                     let call = arch::direct_call(
                         &g,
                         &f,
@@ -18816,17 +18816,33 @@ extern "C" fn cloison_rt_enter(regs: Value, site: Value) -> Value {
 /// The slot registers to keep across call `i`, as (GPRs, xmm registers):
 /// those of registers live after it, to compiled code (`live`) or to the
 /// interpreter after an exit there (`exit_live`, and the fields of objects
-/// an exit there allocates). All of them: the callee's code preserves no
-/// slot register, unlike a C function.
+/// an exit there allocates), and those whose slots an exit or a `Return`
+/// after it writes back (`share`, the live sets slot sharing goes by: with
+/// `this` live into the frame's `Return`s, which write it back for `new`'s
+/// result; without them, every slot is written back). All of them: the
+/// callee's code preserves no slot register, unlike a C function. (A
+/// constructor entered compiled, `this` in a slot and read last before a
+/// direct call, kept it there unsaved: the callee's code reused the
+/// register, and an exit after the call wrote what it held as `this`,
+/// which `new` returned: snap's `RingMorph`.)
 fn live_slots(
     exit_live: &[RegSet],
     mats: Option<&HashMap<usize, Vec<Rc<Mat>>>>,
     live: &[RegSet],
+    share: Option<&[RegSet]>,
     homes: &[Home],
     i: usize,
     n: usize,
 ) -> (Vec<u8>, Vec<u8>) {
     let mut set = [0; 4];
+    match share {
+        Some(l) => {
+            for k in [i, i + 1].into_iter().filter(|&k| k < n) {
+                rs_or(&mut set, &l[k]);
+            }
+        }
+        None => (0..homes.len().min(256)).for_each(|r| rs_add(&mut set, r)),
+    }
     for k in [i, i + 1].into_iter().filter(|&k| k < n) {
         rs_or(&mut set, &exit_live[k]);
         for m in mats.and_then(|m| m.get(&k)).into_iter().flatten() {

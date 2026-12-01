@@ -330,6 +330,23 @@ struct Table {
     /// A function in a catch clause refers to its parameter, or a direct
     /// `eval` is in one (see `Parser::note_catch_ref`).
     catch_closure: bool,
+    /// The functions declared in blocks, for whether one has an Annex B
+    /// `var` (see `Parser::block_function`), known only once the scopes
+    /// around it are: see `Parser::without_annex_b`. By where the
+    /// parameters of the function they are declared in start (its
+    /// `Function::params_pos`).
+    block_functions: crate::jit::HashMap<Pos, Vec<BlockFunction>>,
+}
+
+/// A function declared in a block (see [`Table::block_functions`]).
+struct BlockFunction {
+    name: Name,
+    /// Whether it may have an Annex B `var`: a plain function, in sloppy
+    /// code, with no parameter of the name.
+    may: bool,
+    /// The scopes around its block up to the function's body (but catch
+    /// clauses'), whose block-scoped declaration of its name forbids it.
+    scopes: Vec<usize>,
 }
 
 impl Table {
@@ -3606,8 +3623,11 @@ impl<'a> Parser<'_, 'a, '_> {
         let arguments = !self.functions[index].arrow;
         let mut names = Vec::new();
         let mut copies = Vec::new();
+        // (Not those only block functions with no Annex B `var` declare.)
+        let local = self.without_annex_b(fs, k, pos);
+        any.retain(|n| !local.contains(n));
         for n in var_names(fs, k) {
-            if names.iter().any(|(o, _)| *o == n) {
+            if names.iter().any(|(o, _)| *o == n) || local.contains(&n) && Some(&n) != own.as_ref() {
                 continue;
             }
             // (`arguments` and the function's own name, outside its
@@ -3659,6 +3679,42 @@ impl<'a> Parser<'_, 'a, '_> {
             .collect()
     }
 
+    /// The names that only functions declared in blocks of the first
+    /// pass's function `k` (its parameters at `pos`) declare, none of
+    /// them with an Annex B `var` (strict code's, generators', or with a
+    /// block-scoped binding of the name between: see `block_function`):
+    /// not its variables, so names past those blocks are outer ones' (an
+    /// arrow's `arguments` too).
+    fn without_annex_b(&self, fs: &[Function], k: usize, pos: Pos) -> Vec<Name> {
+        // (Mostly no block function: then not its names either.)
+        let Some(bs) = self.table.block_functions.get(&pos) else {
+            return Vec::new();
+        };
+        let blocked = |b: &BlockFunction| {
+            b.scopes.iter().any(|k| self.table.decls.get(k).is_some_and(|ds| ds.iter().any(|d| d.0 == b.name)))
+        };
+        // (Each name, and whether one of its functions has the `var`.)
+        let mut names: crate::jit::HashMap<&Name, bool> = crate::jit::HashMap::default();
+        for b in bs {
+            *names.entry(&b.name).or_default() |= b.may && !blocked(b);
+        }
+        let f = &fs[k];
+        let mut declared = var_names_of(fs, k, false);
+        declared.extend(f.body.iter().filter_map(|s| match &s.kind {
+            StmtKind::Function(i) => fs[*i].name.clone(),
+            _ => None,
+        }));
+        let declared: crate::jit::HashSet<Name> = declared.into_iter().collect();
+        let mut out: Vec<Name> = Vec::new();
+        for b in bs {
+            if names.get(&b.name) == Some(&false) && !declared.contains(&b.name) {
+                names.remove(&b.name);
+                out.push(b.name.clone());
+            }
+        }
+        out
+    }
+
     /// Enter a function's parameters and `var`s (keyed by the token
     /// before its parameters), which shadow outer block-scoped bindings.
     /// (The names come from the first pass's function starting there.)
@@ -3671,6 +3727,12 @@ impl<'a> Parser<'_, 'a, '_> {
                 match fs.get(k) {
                     Some(f) if f.params_pos == pos => {
                         let mut names = var_names(fs, k);
+                        // (Not the names only block functions with no
+                        // Annex B `var` declare, but a function's
+                        // `arguments`: its object's binding.)
+                        let local = self.without_annex_b(fs, k, pos);
+                        let own = f.name.as_ref().filter(|_| f.binds_name);
+                        names.retain(|n| !local.contains(n) || Some(n) == own || !f.arrow && &**n == "arguments");
                         // (With parameter expressions, its parameters' scope
                         // alone: the body's `var`s, renamed apart in a scope
                         // of their own (see `push_body_vars`), don't shadow
@@ -3876,15 +3938,32 @@ impl<'a> Parser<'_, 'a, '_> {
         let name = self.functions[f].name.clone().unwrap();
         let plain = !self.functions[f].generator && !self.functions[f].is_async;
         let binding = self.declare(&name, if plain { BLOCK_FUNCTION } else { BLOCK_OTHER_FUNCTION }, 0);
-        if self.collect {
-            return;
-        }
         // (Not a parameter's name, a pattern's too: Annex B.3.2.1 step
         // a.ii's parameterNames. Nor a generator's or an async
         // function's: B.3.2 is of FunctionDeclarations.)
         let params = self.param_names.iter().rev().find(|(g, _)| *g == self.current);
         let mut annex_b =
             plain && !self.functions[self.current].strict && !params.is_some_and(|(_, ns)| ns.contains(&name));
+        if self.collect {
+            // (The scopes it checks below, for the second pass's function
+            // to know before its body whether the name is a `var` of its:
+            // see `without_annex_b`.)
+            let mut scopes = Vec::new();
+            for frame in self.frames.iter().rev().skip(1) {
+                if frame.vars {
+                    break;
+                }
+                if !frame.catch {
+                    scopes.push(frame.key);
+                }
+                if frame.body {
+                    break;
+                }
+            }
+            let owner = self.functions[self.current].params_pos;
+            self.table.block_functions.entry(owner).or_default().push(BlockFunction { name, may: annex_b, scopes });
+            return;
+        }
         for frame in self.frames.iter().rev().skip(1) {
             if frame.vars {
                 break;

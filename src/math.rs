@@ -835,8 +835,10 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         return if hy < 0 { -PI_O_2 - TINY } else { PI_O_2 + TINY };
     }
     let k = (iy - ix) >> 20;
+    let mut m = m;
     let z = if k > 60 {
-        // |y/x| > 2^60
+        // |y/x| > 2^60: +-pi/2 whatever x's sign (fdlibm's `m &= 1`)
+        m &= 1;
         PI_O_2 + 0.5 * PI_LO
     } else if hx < 0 && k < -60 {
         // |y|/x < -2^60

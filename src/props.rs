@@ -653,6 +653,13 @@ impl Vm {
         }
     }
 
+    /// `key` as error messages name it: a symbol's as `Symbol(desc)`, not
+    /// its atom's internal name (see `symbol`), which starts with a mark.
+    pub(crate) fn shown_key(&mut self, key: Key) -> String {
+        let v = self.key_value(key);
+        crate::vm::shown(v)
+    }
+
     /// Whether `o` may get new properties.
     pub(crate) fn is_extensible(o: Obj) -> bool {
         o.flags() & NOT_EXTENSIBLE == 0
@@ -1453,11 +1460,8 @@ impl Vm {
     pub(crate) fn put_key(&mut self, o: Value, key: Key, v: Value) -> Result<()> {
         if is_object(o) && crate::proxy::chain_has_proxy(self, Obj::of(o)) {
             if !crate::proxy::generic_set(self, o, key, v, o)? {
-                let k = self.key_string(key);
-                return Err(Error::type_error(format!(
-                    "Cannot assign to property '{}' of object",
-                    crate::vm::shown(k)
-                )));
+                let k = self.shown_key(key);
+                return Err(Error::type_error(format!("Cannot assign to property '{k}' of object")));
             }
             return Ok(());
         }
@@ -1520,11 +1524,8 @@ impl Vm {
                 }
             };
             if blocked {
-                let k = self.key_string(key);
-                return Err(Error::type_error(format!(
-                    "Cannot assign to read only property '{}' of object",
-                    crate::vm::shown(k)
-                )));
+                let k = self.shown_key(key);
+                return Err(Error::type_error(format!("Cannot assign to read only property '{k}' of object")));
             }
         }
         self.set_key(o, key, v)
@@ -1546,8 +1547,8 @@ impl Vm {
     /// `delete o[key]` where failure is a `TypeError` (the builtins').
     pub(crate) fn delete_key(&mut self, o: Value, key: Key) -> Result<()> {
         if is_object(o) && !crate::proxy::delete(self, Obj::of(o), key)? {
-            let k = self.key_string(key);
-            return Err(Error::type_error(format!("Cannot delete property '{}' of object", crate::vm::shown(k))));
+            let k = self.shown_key(key);
+            return Err(Error::type_error(format!("Cannot delete property '{k}' of object")));
         }
         Ok(())
     }
@@ -1563,8 +1564,8 @@ impl Vm {
         }
         let d = Desc::data(v, true, true, true);
         if !self.define_own_property(obj, key, &d)? {
-            let k = self.key_string(key);
-            return Err(Error::type_error(format!("Cannot define property '{}'", crate::vm::shown(k))));
+            let k = self.shown_key(key);
+            return Err(Error::type_error(format!("Cannot define property '{k}'")));
         }
         Ok(())
     }
@@ -1686,8 +1687,8 @@ fn object_define_property(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let d = vm.to_descriptor_b(arg(&a, 2))?.root(&sc);
     if !vm.define_own_property(o, key, &d.desc())? {
-        let k = vm.key_string(key);
-        return Err(Error::type_error(format!("Cannot redefine property: {}", crate::vm::shown(k))));
+        let k = vm.shown_key(key);
+        return Err(Error::type_error(format!("Cannot redefine property: {k}")));
     }
     Ok(arg(&a, 0))
 }
@@ -1731,8 +1732,8 @@ fn define_all(vm: &mut Vm, o: Obj, descs: &[(Key, RootedDesc)]) -> Result<()> {
     for (key, d) in descs {
         let key = *key;
         if !vm.define_own_property(o, key, &d.desc())? {
-            let k = vm.key_string(key);
-            return Err(Error::type_error(format!("Cannot redefine property: {}", crate::vm::shown(k))));
+            let k = vm.shown_key(key);
+            return Err(Error::type_error(format!("Cannot redefine property: {k}")));
         }
     }
     Ok(())

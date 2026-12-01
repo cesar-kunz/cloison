@@ -4671,7 +4671,7 @@ impl Vm {
         if obj.is_undefined() || obj.is_null() {
             return Err(Error::type_error(format!(
                 "Cannot read properties of {obj:?} (reading '{}')",
-                self.atom_name(name)
+                self.shown_key(Key::Name(name))
             )));
         }
         // A number's properties are `Number.prototype`'s, a boolean's
@@ -4828,7 +4828,7 @@ impl Vm {
         if obj.is_undefined() || obj.is_null() {
             return Err(Error::type_error(format!(
                 "Cannot set properties of {obj:?} (setting '{}')",
-                self.atom_name(name)
+                self.shown_key(Key::Name(name))
             )));
         }
         // (An inherited setter's `this` the primitive.)

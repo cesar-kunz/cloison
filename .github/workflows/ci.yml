@@ -88,6 +88,11 @@ jobs:
       # A cell held in a Rust local across a call that may collect, rooted
       # nowhere else: on every path (the job above, on the scripts' paths).
       - run: scripts/gc-hazards.sh
+      # Again with the `intl` feature: src/intl (Collator, Segmenter,
+      # localeCompare) is compiled only then.
+      - run: scripts/gc-hazards.sh
+        env:
+          GC_HAZARDS_FEATURES: intl
 
   lint:
     name: rustfmt and clippy

@@ -220,6 +220,9 @@ The script builds the driver and runs `cargo check` of the library
 through it, about 3 to 4 minutes. The driver links rustc's libraries
 dynamically, so the script overrides `.cargo/config.toml`'s static host
 flags with `RUSTFLAGS`. `GC_HAZARDS_TARGET` moves its target directory.
+`GC_HAZARDS_FEATURES=intl` analyses the library with the `intl` feature,
+whose code (src/intl) is not compiled otherwise; CI runs it both ways,
+against the same lists (the default run finds none of intl's).
 
 It compares what it finds with two lists, keyed by function, value and
 callee (not by line, so unrelated edits don't disturb them):

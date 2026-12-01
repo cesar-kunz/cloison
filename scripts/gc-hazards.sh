@@ -7,6 +7,9 @@
 # dropped from it.
 #   scripts/gc-hazards.sh            check
 #   scripts/gc-hazards.sh --update   rewrite the baseline
+# GC_HAZARDS_FEATURES (`intl`) analyses the library with those cargo
+# features (CI runs it with and without `intl`); GC_HAZARDS_TARGET moves
+# the target directory.
 # Needs the pinned toolchain's `rustc-dev` (rustup component add rustc-dev
 # llvm-tools-preview). The analysis' assumptions: tools/gc-hazards/annotations.txt.
 # The same run finds the recursion with no native stack check (see
@@ -15,6 +18,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 target=${GC_HAZARDS_TARGET:-target/gc-hazards}
+features=${GC_HAZARDS_FEATURES:-}
 baseline=tools/gc-hazards/baseline.txt
 # Hazards reviewed and safe: a baseline line, a tab, `# ` and why.
 safe=tools/gc-hazards/safe.txt
@@ -68,7 +72,7 @@ find "$target/debug" -path '*fingerprint*' -name '*lib-cloison*' -delete 2>/dev/
 rm -f "$out" "$rec"
 LD_LIBRARY_PATH="$sysroot/lib" RUSTC_WORKSPACE_WRAPPER="$tool" \
     GC_HAZARDS_OUT="$out" GC_HAZARDS_ANNOTATIONS="$PWD/tools/gc-hazards/annotations.txt" \
-    GC_HAZARDS_RECURSION_OUT="$rec" cargo check --quiet --lib --target-dir "$target"
+    GC_HAZARDS_RECURSION_OUT="$rec" cargo check --quiet --lib --target-dir "$target" ${features:+--features "$features"}
 [ -f "$out" ] && [ -f "$rec" ] || { echo "gc-hazards: the analysis wrote nothing" >&2; exit 1; }
 
 # The cycles found against the reviewed ones (a cycle's key: its functions

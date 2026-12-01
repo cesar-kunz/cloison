@@ -1965,27 +1965,46 @@ fn math_f16round(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     Ok(num(crate::math::f16_value(crate::math::f16_bits(math_arg(&a, 0)))))
 }
 /// `Math.hypot(…values)`: every argument coerced first; infinity wins
-/// over NaN.
+/// over NaN. V8's way, so its results bit for bit: the absolute values
+/// scaled by the largest, their squares summed with Kahan's compensation.
 pub(crate) fn math_hypot(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
-    let mut xs: Vec<f64> = Vec::with_capacity(a.len());
-    for i in 0..a.len() {
-        xs.push(math_arg(&a, i));
+    // (A few values on the stack.)
+    let mut small = [0.0f64; 8];
+    let mut big = Vec::new();
+    let abs: &mut [f64] = if a.len() <= small.len() {
+        &mut small[..a.len()]
+    } else {
+        big.resize(a.len(), 0.0);
+        &mut big
+    };
+    let (mut max, mut nan) = (0.0f64, false);
+    for (i, slot) in abs.iter_mut().enumerate() {
+        let x = math_arg(&a, i);
         // (No more conversions after one throws.)
         if vm.conv_failed() {
             return Err(vm.take_conv_error());
         }
+        nan |= x.is_nan();
+        *slot = x.abs();
+        max = max.max(*slot);
     }
-    if xs.iter().any(|x| x.is_infinite()) {
+    if max == f64::INFINITY {
         return Ok(num(f64::INFINITY));
     }
-    if xs.iter().any(|x| x.is_nan()) {
+    if nan {
         return Ok(num(f64::NAN));
     }
-    let max = xs.iter().fold(0.0f64, |m, &x| m.max(x.abs()));
     if max == 0.0 {
         return Ok(num(0.0));
     }
-    let sum: f64 = xs.iter().map(|&x| (x / max) * (x / max)).sum();
+    let (mut sum, mut compensation) = (0.0f64, 0.0f64);
+    for &x in abs.iter() {
+        let n = x / max;
+        let summand = n * n - compensation;
+        let preliminary = sum + summand;
+        compensation = (preliminary - sum) - summand;
+        sum = preliminary;
+    }
     Ok(num(sum.sqrt() * max))
 }
 /// `Math.sumPrecise(items)`: the exact sum of the numbers `items` yields,

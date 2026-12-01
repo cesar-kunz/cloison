@@ -9131,57 +9131,121 @@ const CAPTURING_ENTRY_SIZE: usize = 100;
 const COMPILE_SIZE_MAX: usize = 200_000;
 
 /// Which of `module`'s functions look recursive: they reach themselves
-/// through the names their inline caches look up (`LdaGlobal fib` in
-/// `fib`; `isOdd` naming `isEven`, which names `isOdd`). A global loaded
-/// only to read a property of it (`LdaGlobal C; Star r; GetNamed r, …`:
-/// `C.parent.call(this)` in constructor `C`) isn't a call of it.
+/// through the functions they call by name (`fib(n - 1)` in `fib`,
+/// `LdaGlobal fib`; `isOdd` calling `isEven`, which calls `isOdd`;
+/// `this.visit(c)` in a method `visit`). Only a name loaded to be called
+/// counts: a global read for a property of it (`C.parent.call(this)` in
+/// constructor `C`) or a field read or written (`a.P |= 1`, minified
+/// code's fields sharing its functions' names) isn't a call of the
+/// function so named. A name finds the last function so named
+/// (`function f`, `f = function`, a method `f() {}`); a property's (a
+/// method's, or a name of a scope kept as an object, as one with a direct
+/// `eval`) also the function assigned to such a property (`o.f =
+/// function`, named `<f>`), if it is the only one: which of several a
+/// call finds depends on its receiver.
 fn recursive_functions(module: &Module) -> Vec<bool> {
     use crate::bytecode::Op;
     let fs = &module.functions;
     let by_name: HashMap<&str, usize> = fs.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
-    // The inline-cache slots of `f`'s global loads that only feed a
-    // property read.
-    let property_bases = |f: &crate::asm::FunctionDef| {
-        let (code, mut pc, mut bases) = (&f.code, 0, Vec::new());
-        let op_at = |pc: usize| code.get(pc).and_then(|&b| Op::from_u8(b));
-        while let Some(op) = op_at(pc) {
-            let star = pc + op.size();
-            if op == Op::LdaGlobal
-                && op_at(star) == Some(Op::Star)
-                && op_at(star + Op::Star.size()) == Some(Op::GetNamed)
-                && code[star + 1] == code[star + Op::Star.size() + 1]
-            {
-                bases.push(u32::from_le_bytes(code[pc + 1..pc + 5].try_into().unwrap()) as usize);
-            }
-            pc = star;
+    // `o.f = function`'s, named `<f>`: the one so named, if no other is
+    // (`this.list.add(x)` in a method `add` calls another class's `add`,
+    // most likely).
+    let mut methods: HashMap<&str, Option<usize>> = HashMap::default();
+    for (i, f) in fs.iter().enumerate() {
+        if let Some(n) = f.name.strip_prefix('<').and_then(|n| n.strip_suffix('>')) {
+            methods.entry(n).and_modify(|m| *m = None).or_insert(Some(i));
         }
-        bases
-    };
+    }
+    // What each function calls: a load's inline-cache slot, and whether
+    // a property's (`GetNamed`) rather than a global's, when its value is
+    // called. Followed straight through the code (a load, `Star r`, maybe
+    // a `Mov`, then a call of `r`), its jumps ignored.
+    let mut regs: Vec<Option<(u32, bool)>> = Vec::new();
     let edges: Vec<Vec<usize>> = fs
         .iter()
         .map(|f| {
-            let bases = property_bases(f);
-            (f.ics.iter().enumerate())
-                .filter(|(k, _)| !bases.contains(k))
-                .filter_map(|(_, n)| by_name.get(&**n).copied())
-                .collect()
+            let (code, mut pc, mut acc, mut to) = (&f.code, 0, None, Vec::new());
+            regs.clear();
+            regs.resize(f.nregs as usize, None);
+            let reg = |at: usize| code[at] as usize;
+            let ic = |at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+            while let Some(op) = code.get(pc).and_then(|&b| Op::from_u8(b)) {
+                acc = match op {
+                    Op::LdaGlobal => Some((ic(pc + 1), false)),
+                    Op::GetNamed => Some((ic(pc + 2), true)),
+                    Op::Star => {
+                        if let Some(r) = regs.get_mut(reg(pc + 1)) {
+                            *r = acc;
+                        }
+                        acc
+                    }
+                    Op::Mov => {
+                        let v = regs.get(reg(pc + 1)).copied().flatten();
+                        if let Some(r) = regs.get_mut(reg(pc + 2)) {
+                            *r = v;
+                        }
+                        acc
+                    }
+                    Op::Call | Op::CallUndefined | Op::Construct | Op::CallApplyArguments => {
+                        if let Some((k, property)) = regs.get(reg(pc + 1)).copied().flatten() {
+                            let n = &*f.ics[k as usize];
+                            to.extend(by_name.get(n).copied());
+                            if property {
+                                to.extend(methods.get(n).copied().flatten());
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                pc += op.size();
+            }
+            to
         })
         .collect();
-    (0..fs.len())
-        .map(|start| {
-            let mut seen = vec![false; fs.len()];
-            let mut work = edges[start].clone();
-            while let Some(i) = work.pop() {
-                if i == start {
-                    return true;
+    // On a cycle: calling itself, or in a strongly connected component of
+    // more than one (Tarjan's, without recursion; a search from each
+    // function was quadratic: a bundle's thousands of methods calling
+    // each other).
+    let n = fs.len();
+    let mut recursive: Vec<bool> = (0..n).map(|i| edges[i].contains(&i)).collect();
+    let (mut index, mut low, mut on) = (vec![usize::MAX; n], vec![0; n], vec![false; n]);
+    let (mut next, mut stack, mut work) = (0, Vec::new(), Vec::new());
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
+        }
+        work.push((root, 0));
+        while let Some(&mut (v, ref mut k)) = work.last_mut() {
+            if *k == 0 {
+                (index[v], low[v], on[v]) = (next, next, true);
+                next += 1;
+                stack.push(v);
+            }
+            if let Some(&w) = edges[v].get(*k) {
+                *k += 1;
+                if index[w] == usize::MAX {
+                    work.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
                 }
-                if !std::mem::replace(&mut seen[i], true) {
-                    work.extend(&edges[i]);
+                continue;
+            }
+            work.pop();
+            if let Some(&(u, _)) = work.last() {
+                low[u] = low[u].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let at = stack.iter().rposition(|&w| w == v).unwrap();
+                let scc = stack.split_off(at);
+                for &w in &scc {
+                    on[w] = false;
+                    recursive[w] |= scc.len() > 1;
                 }
             }
-            false
-        })
-        .collect()
+        }
+    }
+    recursive
 }
 
 /// `Array(…)` and `new Array(…)`: `Array(n)` has length `n` (holes), any
@@ -11759,5 +11823,34 @@ before + "," + known(ta, P);
         for jit in [false, true] {
             assert_eq!(run_swapping("swapBack", jit).as_deref(), Ok("300300001"));
         }
+    }
+
+    /// What looks recursive: what a function calls by name, a
+    /// method's too (`<visit>`), and not the fields named as functions
+    /// (`a.P |= 1`, as minified code's), nor a global read for a
+    /// property (`C.parent`), nor a method named as others (`add`).
+    #[test]
+    fn recursive_functions_follow_calls_only() {
+        let m = crate::js::compile(
+            r#"
+function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+function isEven(n) { return n == 0 || isOdd(n - 1); }
+function isOdd(n) { return n != 0 && isEven(n - 1); }
+function P(a) { a.Q |= 1; }
+function Q(a) { a.P |= 1; return P(a); }
+function C(a) { C.parent.call(this, a); }
+var o = {};
+o.visit = function (n) { if (n) this.visit(n.next); };
+o.R = function (a) { return a.R; };
+function Bag() {}
+Bag.prototype.add = function (x) {};
+function Steps() {}
+Steps.prototype.add = function (x) { this.bag.add(x); };"#,
+        )
+        .unwrap();
+        let recursive = recursive_functions(&m);
+        let names: Vec<&str> =
+            (m.functions.iter().zip(recursive)).filter(|(_, r)| *r).map(|(f, _)| f.name.as_str()).collect();
+        assert_eq!(names, ["fib", "isEven", "isOdd", "<visit>"]);
     }
 }

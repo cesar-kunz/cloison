@@ -3067,6 +3067,8 @@ impl Vm {
             pinned: Cell::new(false),
             dictionary: false,
             proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
         });
         self.roots.insert(key, s);
         s
@@ -3100,6 +3102,8 @@ impl Vm {
             pinned: Cell::new(false),
             dictionary: false,
             proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
         })
     }
 
@@ -3157,6 +3161,8 @@ impl Vm {
             pinned: Cell::new(false),
             dictionary: false,
             proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
         });
         if !s.unique {
             self.shape_left_stable(s);
@@ -3214,9 +3220,15 @@ impl Vm {
             self.protect_prototype_indices(o);
         }
         let s = o.shape().live();
-        // The object leaves `s` (for a copy of its own).
+        // The object leaves `s` for a copy of its own, with the same slots,
+        // and is now a prototype, whose slots compiled code may fold: every
+        // store to one must go through `store_field`, which drops that
+        // code. Code that takes an object of at least `s` (`Ty::Ext`) not
+        // to be one stores into them unseen: dropped, and no code takes
+        // that again (`Shape::proto_lineage`).
         self.shape_left_stable(s);
         self.unique_left(s);
+        self.prototype_made_from(s);
         let u = Shape {
             class: s.class,
             proto: s.proto,
@@ -3239,6 +3251,8 @@ impl Vm {
             pinned: Cell::new(false),
             dictionary: false,
             proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
         };
         crate::object::set_shape(o.ptr(), self.add_shape(u));
         // What compiled code assumed of `o` before must hold of it as a
@@ -3253,6 +3267,21 @@ impl Vm {
         // making a prototype at each step.)
         if self.typed_lengths_relied == self.jit_proto_epoch.wrapping_add(1) && self.typed_prototypes.contains(&o) {
             crate::jit::rely_on_protos_in(self, object_value(o.ptr()));
+        }
+    }
+
+    /// An object of shape `s` became a prototype: `s` and the shapes it was
+    /// made from are marked (`Shape::proto_lineage`), and compiled code
+    /// that stored to an object of at least one of them, taking it for no
+    /// prototype, is dropped.
+    fn prototype_made_from(&mut self, s: &Shape) {
+        let mut p: *const Shape = s;
+        while !p.is_null() && !p.live().proto_lineage.replace(true) {
+            if p.live().ext_store_relied.replace(false) {
+                self.field_epoch = self.field_epoch.wrapping_add(1);
+                self.bump_code_epoch();
+            }
+            p = p.live().parent;
         }
     }
 
@@ -3906,6 +3935,8 @@ impl Vm {
             pinned: Cell::new(false),
             dictionary: false,
             proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
         });
         if !s.unique {
             self.shape_left_stable(s);
@@ -5324,6 +5355,8 @@ impl Vm {
                 pinned: Cell::new(false),
                 dictionary: false,
                 proto_relied: Cell::new(0),
+                proto_lineage: Cell::new(false),
+                ext_store_relied: Cell::new(false),
             };
             crate::object::set_shape(o.ptr(), self.add_shape(u));
             // A prototype's: code that relied on it is dropped. Another
@@ -5925,6 +5958,8 @@ impl Vm {
                 pinned: Cell::new(false),
                 dictionary: false,
                 proto_relied: Cell::new(0),
+                proto_lineage: Cell::new(false),
+                ext_store_relied: Cell::new(false),
             };
             let new = self.add_shape(u);
             crate::object::set_shape(o.ptr(), new);
@@ -6032,6 +6067,8 @@ impl Vm {
                 pinned: Cell::new(false),
                 dictionary: true,
                 proto_relied: Cell::new(0),
+                proto_lineage: Cell::new(false),
+                ext_store_relied: Cell::new(false),
             });
             crate::object::set_shape(o.ptr(), d);
         }
@@ -6128,6 +6165,8 @@ impl Vm {
                 pinned: Cell::new(false),
                 dictionary: false,
                 proto_relied: Cell::new(0),
+                proto_lineage: Cell::new(false),
+                ext_store_relied: Cell::new(false),
             });
             crate::object::set_shape(o.ptr(), u);
         }
@@ -7633,6 +7672,8 @@ impl Vm {
                 pinned: Cell::new(false),
                 dictionary: false,
                 proto_relied: Cell::new(0),
+                proto_lineage: Cell::new(false),
+                ext_store_relied: Cell::new(false),
             });
             // Out-of-line room for the slots past the object's capacity.
             let cap = new.live().capacity.get() as usize;
@@ -8178,6 +8219,8 @@ impl Vm {
             pinned: Cell::new(false),
             dictionary: false,
             proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
         };
         crate::object::set_shape(g.ptr(), self.add_shape(u));
         if g.flags() & PROTOTYPE != 0 {

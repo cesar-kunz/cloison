@@ -5949,6 +5949,19 @@ pub(crate) fn rely_on_protos_in(vm: &crate::vm::Vm, mut p: Value) {
     }
 }
 
+/// Whether compiled code may store straight into a slot of an object of
+/// type `reg`, of shape `s` or one made from it, as it does into an
+/// ordinary object's: exactly `s` (`Ty::Obj`), which no prototype has, or
+/// at least `s` while no object of it or of one made from it became a
+/// prototype (`Shape::proto_lineage`), which the code then relies on.
+fn ext_store_ok(reg: Ty, s: &Shape) -> bool {
+    reg == Ty::Obj(s as *const Shape as u64)
+        || !s.proto_lineage.get() && {
+            s.ext_store_relied.set(true);
+            true
+        }
+}
+
 /// Whether `p` (an object, or null) or an object on its prototype chain
 /// is a proxy.
 fn proxy_on_chain(vm: &crate::vm::Vm, mut p: Value) -> bool {
@@ -6563,7 +6576,7 @@ fn select_cached(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 if !load && shape.attrs()[slot as usize] & crate::object::READ_ONLY != 0 {
                     return bail(out);
                 }
-                if !load && (shape.unique || function && cell.is_constant()) {
+                if !load && (shape.unique || function && cell.is_constant() || !ext_store_ok(reg, shape)) {
                     return named_rt_store(out, reg, st.acc, fb.name(insn));
                 }
                 if !load && cell.is_constant() {
@@ -6687,7 +6700,8 @@ fn select_cached(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 true
             }
         };
-        let exact = reg == Ty::Obj(shape) || (reg == Ty::Ext(shape) && stable());
+        let exact = reg == Ty::Obj(shape)
+            || (reg == Ty::Ext(shape) && (load || ext_store_ok(reg, (shape as *const Shape).live())) && stable());
         if matches!(reg, Ty::Obj(_)) && !exact {
             return bail(out);
         }

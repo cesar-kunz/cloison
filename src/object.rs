@@ -841,6 +841,16 @@ pub struct Shape {
     /// carries it there ([`set_shape`]), whatever the change, so
     /// that the next one compiled code may see is still asked about.
     pub(crate) proto_relied: Cell<u32>,
+    /// An object of this shape, or of one made from it, became a prototype
+    /// (`Vm::make_prototype`), with a copy of its shape of its own: an
+    /// object typed as having at least this shape (`Ty::Ext`) may be a
+    /// prototype, whose slots compiled code may fold, so stores to one go
+    /// through the runtime (`Vm::store_field`), which drops that code.
+    pub(crate) proto_lineage: Cell<bool>,
+    /// Compiled code stores to an object typed as having at least this
+    /// shape straight into its slot, as no prototype has it
+    /// ([`Shape::proto_lineage`]): one getting it drops the code.
+    pub(crate) ext_store_relied: Cell<bool>,
 }
 
 /// Field cells per chunk of a [`CellSlab`].
@@ -1709,6 +1719,8 @@ mod tests {
             pinned: Cell::new(false),
             dictionary: false,
             proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
         };
         assert_eq!(s.location(0), 32);
         assert_eq!(s.location(1), 40);
@@ -1751,6 +1763,8 @@ mod tests {
                 pinned: Cell::new(false),
                 dictionary: false,
                 proto_relied: Cell::new(0),
+                proto_lineage: Cell::new(false),
+                ext_store_relied: Cell::new(false),
             };
             // The thread's first chunk in memory filled, `used` and all set,
             // as the allocator may give: given to the slab directly, not

@@ -182,6 +182,8 @@ impl Vm {
             pinned: Cell::new(false),
             dictionary: false,
             proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
         };
         crate::object::set_shape(o.ptr(), self.add_shape(u));
         if !is_proto {
@@ -243,6 +245,8 @@ impl Vm {
                     pinned: Cell::new(false),
                     dictionary: false,
                     proto_relied: Cell::new(0),
+                    proto_lineage: Cell::new(false),
+                    ext_store_relied: Cell::new(false),
                 });
                 self.add_transition(s, FIXED_KEY, level, t);
                 t
@@ -281,6 +285,8 @@ impl Vm {
             pinned: Cell::new(false),
             dictionary: false,
             proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
         })
     }
 
@@ -350,6 +356,8 @@ impl Vm {
             pinned: Cell::new(false),
             dictionary: false,
             proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
         };
         crate::object::set_shape(o.ptr(), self.add_shape(u));
         if is_proto {
@@ -1312,6 +1320,8 @@ impl Vm {
                 pinned: Cell::new(false),
                 dictionary: false,
                 proto_relied: Cell::new(0),
+                proto_lineage: Cell::new(false),
+                ext_store_relied: Cell::new(false),
             };
             crate::object::set_shape(o.ptr(), self.add_shape(u));
             // Lookups through `o` find others now: if it is a prototype,

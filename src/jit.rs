@@ -19406,8 +19406,9 @@ pub(crate) fn forget_dead_root_funcs(vm: &crate::vm::Vm, live: &dyn Fn(usize) ->
 /// lowering's instructions, properties and cases, its versions' entry
 /// types and those they widened to; per compiled version its return type
 /// and its snapshot's, whatever version still refers to it (a call site
-/// bound to it, the retired): scalar-replaced objects, call sites (`this`
-/// shapes, claimed types, dispatch tables), `instanceof` caches. And the
+/// bound to it, the retired, a frame running it): scalar-replaced
+/// objects, call sites (`this` shapes, claimed types, dispatch tables),
+/// `instanceof` caches. And the
 /// cells it compares or reads by address that it doesn't keep
 /// (`instanceof` caches' prototypes, `VmState::root_func`, the prototype
 /// slots and inlined functions' upvalue cells its lowering loads from),
@@ -19552,8 +19553,8 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
         code: &'a mut dyn FnMut(&JitCode),
     }
     impl Walk<'_> {
-        fn code(&mut self, c: &Rc<JitCode>) {
-            if !self.seen.insert(Rc::as_ptr(c) as usize) {
+        fn code(&mut self, c: &JitCode) {
+            if !self.seen.insert(c as *const JitCode as usize) {
                 return;
             }
             (self.code)(c);
@@ -19656,6 +19657,18 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
     for r in &vm.jit_caches.retired {
         w.code(r);
     }
+    // And the versions no longer listed that a frame still runs, held by
+    // its `Rc` alone: dropped from their function's versions while running
+    // (a lowering refreshed, an exit widening, a tier-up, a bad result),
+    // their snapshot's `instanceof` caches and call sites still compared
+    // with (a dead receiver's shape freed, the next one made at its
+    // address passed for it). (`ALIVE` is the thread's: another VM's
+    // versions give words this one neither holds nor pins.)
+    ALIVE.with(|a| {
+        for &c in &a.borrow().1 {
+            w.code(unsafe { &*c });
+        }
+    });
     true
 }
 

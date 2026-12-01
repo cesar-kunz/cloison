@@ -2272,8 +2272,11 @@ impl<'a> Parser<'_, 'a, '_> {
     /// An arrow function after its parameters, at its `=>`: a block body,
     /// or an expression returned.
     fn arrow(&mut self, single: Option<Name>, pos: Pos) -> R<usize> {
-        // (Its parameters' frame: keyed by the token before them.)
-        let vars_key = self.i - 1;
+        // (Its parameters' frame: keyed by the token before them, the
+        // first pass's function by the one it starts at, `async`'s for an
+        // async arrow.)
+        let vars_key = self.i - 1 - usize::from(self.pending_async);
+        debug_assert_eq!(self.toks[vars_key].pos, pos);
         self.push_vars(vars_key);
         let r = self.arrow_rest(single, pos);
         self.frames.pop();

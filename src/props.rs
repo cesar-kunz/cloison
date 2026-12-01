@@ -301,7 +301,12 @@ impl Vm {
         }
         let s = o.shape().live();
         let root = self.array_shape.live();
-        if s.keys().is_empty() && s.proto == root.proto && s.capacity.get() == root.capacity.get() {
+        // (A prototype keeps a shape of its own: see `Vm::make_prototype`.)
+        if s.keys().is_empty()
+            && s.proto == root.proto
+            && s.capacity.get() == root.capacity.get()
+            && o.flags() & crate::object::PROTOTYPE == 0
+        {
             let t = if elems == FieldType::None {
                 self.array_shape
             } else {

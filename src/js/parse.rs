@@ -32,6 +32,16 @@ struct UsingNames {
     thrown: Name,
 }
 
+/// What a name is checked against (see `Parser::check_word`): whether
+/// the code is strict, and the grammar's [Yield] and [Await] parameters
+/// there (`await_` also in a module or a class static block).
+#[derive(Clone, Copy)]
+struct WordCx {
+    strict: bool,
+    yield_: bool,
+    await_: bool,
+}
+
 /// Tokens `toks` of source code `src` (see [`super::lex::lex_source`]).
 pub fn parse<'a>(src: &Source, toks: &mut [Token], arena: &'a Arenas<'a>) -> Result<Program<'a>, Error> {
     parse_with(src, toks, arena, false)
@@ -177,7 +187,6 @@ fn parse_pass<'a>(
         using_scopes: Vec::new(),
         param_refs: Vec::new(),
         static_blocks: Vec::new(),
-        naming_function: None,
         formals: None,
         param_names: Vec::new(),
         home_uses: 0,
@@ -492,12 +501,6 @@ struct Parser<'t, 'a, 'p> {
     /// The functions that are class static blocks, where `await` is no
     /// identifier.
     static_blocks: Vec<usize>,
-    /// Reading a function expression's name: whether that function is a
-    /// generator and whether it is async, which say if `yield` and `await`
-    /// may name it (ECMA-262 15.2, 15.5, 15.6, 15.8: the expression's
-    /// BindingIdentifier takes its own [Yield] and [Await], a declaration's
-    /// those of the code around it).
-    naming_function: Option<(bool, bool)>,
     /// The formal parameters being parsed, if any: see [`Formals`].
     formals: Option<Formals>,
     /// A redeclaration found (an early error, reported once parsed).
@@ -712,7 +715,7 @@ impl<'a> Parser<'_, 'a, '_> {
         match self.peek() {
             Tok::Ident(_) => match self.bump() {
                 Tok::Ident(s) => {
-                    self.strict_word(&s)?;
+                    self.check_reference(&s)?;
                     Ok(s)
                 }
                 _ => unreachable!(),
@@ -721,42 +724,106 @@ impl<'a> Parser<'_, 'a, '_> {
         }
     }
 
-    /// A declaration's name: not `eval` or `arguments` in strict code.
+    /// A BindingIdentifier (a declaration's name, just read) here.
     fn binding_ident(&mut self) -> R<Name> {
-        let n = self.ident()?;
-        if self.strict() && matches!(&*n, "eval" | "arguments") {
-            return Err(Error::new(self.toks[self.i - 1].pos as usize, format!("`{n}` declared in strict mode")));
+        match self.peek() {
+            Tok::Ident(_) => match self.bump() {
+                Tok::Ident(s) => {
+                    self.check_word(&s, true, |p| p.word_cx())?;
+                    Ok(s)
+                }
+                _ => unreachable!(),
+            },
+            _ => self.err("expected an identifier"),
         }
-        Ok(n)
     }
 
-    /// An error for a word strict code reserves (just read), if it is one.
-    fn strict_word(&self, s: &str) -> R<()> {
-        if self.strict()
+    /// An error for an IdentifierReference or LabelIdentifier `s` here
+    /// (just read), if it can't be one.
+    #[inline(always)]
+    fn check_reference(&self, s: &str) -> R<()> {
+        self.check_word(s, false, |p| p.word_cx())
+    }
+
+    /// The early errors of an IdentifierReference, a LabelIdentifier (or,
+    /// `binding`, a BindingIdentifier) `s`, just read (an error is at its
+    /// token), in code of `cx` (ECMA-262 13.1.1): never a ReservedWord,
+    /// even escaped (the lexer makes only unescaped ones keywords, but
+    /// `enum`); in strict code, not `implements`, `interface`, `let`,
+    /// `package`, `private`, `protected`, `public`, `static` or `yield`
+    /// (12.7.2), nor a binding of `eval` or `arguments`; `yield` not with
+    /// [Yield], `await` not with [Await], in a module or a class static
+    /// block. Every name written as one of these is checked here. (Inline,
+    /// most names cost only `may_be_restricted`'s test of their length,
+    /// first and last byte; `cx` is asked of the others alone.)
+    #[inline(always)]
+    fn check_word(&self, s: &str, binding: bool, cx: impl FnOnce(&Self) -> WordCx) -> R<()> {
+        if may_be_restricted(s) {
+            self.check_restricted(s, binding, cx(self))
+        } else {
+            debug_assert!(!is_reserved_word(s));
+            Ok(())
+        }
+    }
+
+    /// `check_word`'s checks of a word `may_be_restricted`.
+    fn check_restricted(&self, s: &str, binding: bool, cx: WordCx) -> R<()> {
+        let pos = self.toks[self.i - 1].pos as usize;
+        let error = |what: &str| Err(Error::new(pos, format!("`{s}` {what}")));
+        if is_reserved_word(s) {
+            // (Only `enum` reaches here unescaped.)
+            return error(if s == "enum" { "is a reserved word" } else { "(escaped) is a reserved word" });
+        }
+        if cx.strict
             && matches!(
                 s,
                 "implements" | "interface" | "let" | "package" | "private" | "protected" | "public" | "static"
             )
         {
-            return Err(Error::new(self.toks[self.i - 1].pos as usize, format!("`{s}` is reserved in strict mode")));
+            return error("is reserved in strict mode");
         }
-        // (Escaped, these reach here as identifiers.)
-        if self.toks[self.i - 1].escaped && is_reserved_word(s) {
-            return Err(Error::new(self.toks[self.i - 1].pos as usize, format!("`{s}` (escaped) is a reserved word")));
+        if s == "yield" && (cx.strict || cx.yield_) || s == "await" && cx.await_ {
+            return error("as an identifier here");
         }
-        let (yield_, await_) = match self.naming_function {
-            Some(kind) => kind,
-            None => (self.yield_context(), self.await_context()),
-        };
-        self.contextual_word(s, yield_, await_)
+        if binding && cx.strict && matches!(s, "eval" | "arguments") {
+            return error("declared in strict mode");
+        }
+        Ok(())
     }
 
-    /// An error for `yield` or `await` (just read) as an identifier where
-    /// the grammar has [Yield] (or strict code) or [Await] (or a module):
-    /// ECMA-262 13.1.1.
-    fn contextual_word(&self, s: &str, yield_: bool, await_: bool) -> R<()> {
-        if s == "yield" && (self.strict() || yield_) || s == "await" && (await_ || self.module.is_some()) {
-            return Err(Error::new(self.toks[self.i - 1].pos as usize, format!("`{s}` as an identifier here")));
+    /// The code being parsed's grammar parameters for `check_word`:
+    /// strictness, [Yield] and [Await] (see `yield_context`,
+    /// `await_context`: an arrow's formal parameters take the code's
+    /// around it), `await` reserved in a module too.
+    fn word_cx(&self) -> WordCx {
+        WordCx {
+            strict: self.strict(),
+            yield_: self.yield_context(),
+            await_: self.await_context() || self.module.is_some(),
+        }
+    }
+
+    /// A function's name and simple parameters `names`, read before a
+    /// `"use strict"` in its body made them strict code (11.2.2): checked
+    /// again as such (here, at its body).
+    fn check_strict_names<'n>(&self, names: impl Iterator<Item = &'n Name>) -> R<()> {
+        let cx = WordCx { strict: true, yield_: false, await_: false };
+        names.filter(|n| !n.starts_with('%')).try_for_each(|n| self.check_word(n, true, |_| cx))
+    }
+
+    /// A simple assignment target's name, `e` if it is one: not `eval` or
+    /// `arguments` in strict code (AssignmentTargetType, 13.1.1), whether
+    /// assigned (`=`, `+=`, a pattern's, a `for`-`in`/`of` head's) or
+    /// updated (`++`).
+    fn check_target_name(&self, e: &Expr) -> R<()> {
+        if let ExprKind::Ident(n) = &e.kind
+            && self.strict()
+        {
+            // (Renamed apart if declared in a block, in sloppy code.)
+            let n = self.lexicals.get(n).map_or(&**n, |l| &*l.original);
+            if matches!(n, "eval" | "arguments") {
+                return Err(Error::new(e.pos as usize, format!("assignment to `{n}` in strict mode")));
+            }
         }
         Ok(())
     }
@@ -900,7 +967,7 @@ impl<'a> Parser<'_, 'a, '_> {
             }
             Tok::Keyword("class") => {
                 self.advance();
-                let name = self.ident()?;
+                let name = self.class_name()?;
                 let c = self.class(Some(name.clone()), pos)?;
                 let end = self.pos();
                 self.check_not_param(&name)?;
@@ -1091,7 +1158,7 @@ impl<'a> Parser<'_, 'a, '_> {
                             body.insert(0, Stmt { kind: StmtKind::Lexical(false, decls), pos });
                             return Ok((e, body));
                         }
-                        let name = self.ident()?;
+                        let name = self.binding_ident()?;
                         let name = self.declare(&name, CATCH, 0);
                         self.expect(")")?;
                         self.expect("{")?;
@@ -1128,7 +1195,7 @@ impl<'a> Parser<'_, 'a, '_> {
             }
             Tok::Ident(name) if self.peek_at(1) == &Tok::Punct(":") => {
                 self.advance();
-                self.strict_word(&name)?;
+                self.check_reference(&name)?;
                 if self.labels.iter().any(|(f, l)| *f == self.current && *l == name) {
                     return self.err(format!("label `{name}` inside a statement of the same label"));
                 }
@@ -1625,6 +1692,9 @@ impl<'a> Parser<'_, 'a, '_> {
                 && !self.toks[self.i].escaped
                 && matches!(self.peek_at(1), Tok::Ident(n) if &**n == "of");
             let e = self.expression(true)?;
+            if self.is_of() || self.is("in") {
+                self.check_target_name(&e)?;
+            }
             if async_of && matches!(e.kind, ExprKind::Ident(_)) && self.is_of() {
                 return self.err("`for (async of`");
             }
@@ -1876,7 +1946,7 @@ impl<'a> Parser<'_, 'a, '_> {
             let mut rest = None;
             while !self.eat("}") {
                 if self.eat("...") {
-                    let n = self.ident()?;
+                    let n = self.binding_ident()?;
                     names.push(n.clone());
                     rest = Some(Box::new(Pattern::Name(n)));
                     self.eat(",");
@@ -1886,7 +1956,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 let shorthand =
                     matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Punct("," | "}" | "="));
                 let (key, p) = if shorthand {
-                    let n = self.ident()?;
+                    let n = self.binding_ident()?;
                     names.push(n.clone());
                     (PatKey::Name(n.clone()), Pattern::Name(n))
                 } else {
@@ -1905,7 +1975,7 @@ impl<'a> Parser<'_, 'a, '_> {
             }
             return Ok(Pattern::Object(props, rest));
         }
-        let n = self.ident()?;
+        let n = self.binding_ident()?;
         names.push(n.clone());
         Ok(Pattern::Name(n))
     }
@@ -1960,7 +2030,10 @@ impl<'a> Parser<'_, 'a, '_> {
         };
         Ok(match &e.kind {
             _ if self.simple_target(e) => match &e.kind {
-                ExprKind::Ident(n) => Pattern::Name(n.clone()),
+                ExprKind::Ident(n) => {
+                    self.check_target_name(e)?;
+                    Pattern::Name(n.clone())
+                }
                 _ => Pattern::Target(e),
             },
             ExprKind::Array(es) => {
@@ -2089,12 +2162,17 @@ impl<'a> Parser<'_, 'a, '_> {
         let generator = self.eat("*") || std::mem::take(&mut self.pending_generator);
         let is_async = std::mem::take(&mut self.pending_async);
         let name = match self.peek() {
-            Tok::Ident(_) => {
-                let outer =
-                    std::mem::replace(&mut self.naming_function, (!declaration).then_some((generator, is_async)));
-                let n = self.ident();
-                self.naming_function = outer;
-                Some(n?)
+            Tok::Ident(n) => {
+                let n = n.clone();
+                self.advance();
+                // A declaration's name is in the enclosing code's [Yield,
+                // Await], an expression's in its own (15.2, 15.5, 15.6,
+                // 15.8: `function* g() { (function yield() {}); }`).
+                self.check_word(&n, true, |p| match declaration {
+                    true => p.word_cx(),
+                    false => WordCx { strict: p.strict(), yield_: generator, await_: is_async || p.module.is_some() },
+                })?;
+                Some(n)
             }
             _ if declaration => return self.err("expected the function's name"),
             _ => None,
@@ -2192,20 +2270,14 @@ impl<'a> Parser<'_, 'a, '_> {
             self.functions[index].strict = true;
         }
         if self.functions[index].strict {
-            // (Its own name too, though written before it was known strict.)
-            if let Some(n) = self.functions[index].name.as_deref()
-                && matches!(n, "eval" | "arguments")
-            {
-                return self.err(format!("`{n}` as a function name in strict mode"));
-            }
             for (k, p) in params.iter().enumerate() {
                 if params[..k].contains(p) {
                     return self.err(format!("duplicate parameter `{p}` in strict mode"));
                 }
-                if matches!(&**p, "eval" | "arguments") {
-                    return self.err(format!("`{p}` as a parameter name in strict mode"));
-                }
             }
+            // (Its own name too, though written before it was known strict.)
+            let name = self.functions[index].name.clone();
+            self.check_strict_names(name.iter().chain(&params))?;
         }
         // (Not inside a `with`: the function must see its object.)
         // (Nor in a parameter list: its references must be known, see
@@ -2325,7 +2397,7 @@ impl<'a> Parser<'_, 'a, '_> {
             };
             let p = match &pattern {
                 Some(_) => format!("%param{}", params.len()).into(),
-                None => self.ident()?,
+                None => self.binding_ident()?,
             };
             if rest {
                 length.get_or_insert(params.len());
@@ -2441,12 +2513,17 @@ impl<'a> Parser<'_, 'a, '_> {
 
     fn arrow_rest(&mut self, single: Option<Name>, pos: Pos) -> R<usize> {
         // (Its parameters' [Yield] and [Await]: the code's around it, and
-        // [+Await] if async; see `Formals`.)
+        // [+Await] if async; see `Formals`. A single one, just read, is a
+        // BindingIdentifier there: AsyncArrowBindingIdentifier is one with
+        // [+Await], 15.9.)
         let is_async = std::mem::take(&mut self.pending_async);
-        let (yield_, await_) = (self.yield_context(), self.await_context() || is_async);
         if let Some(n) = &single {
-            self.contextual_word(n, yield_, await_)?;
+            self.check_word(n, true, |p| WordCx {
+                await_: p.await_context() || is_async || p.module.is_some(),
+                ..p.word_cx()
+            })?;
         }
+        let (yield_, await_) = (self.yield_context(), self.await_context() || is_async);
         let index = self.functions.len();
         self.functions.push(Function {
             name: None,
@@ -2521,6 +2598,10 @@ impl<'a> Parser<'_, 'a, '_> {
                     return self.err("\"use strict\" in a function with non-simple parameters");
                 }
                 self.functions[index].strict = true;
+                if let Err(e) = self.check_strict_names(params.iter()) {
+                    self.current = outer;
+                    return Err(e);
+                }
             }
             if !prologue.is_empty() {
                 if self.collect {
@@ -2854,12 +2935,7 @@ impl<'a> Parser<'_, 'a, '_> {
             if !self.simple_target(&target) {
                 return self.err("invalid assignment target");
             }
-            if let ExprKind::Ident(n) = &target.kind
-                && self.strict()
-                && matches!(&**n, "eval" | "arguments")
-            {
-                return self.err(format!("assignment to `{n}` in strict mode"));
-            }
+            self.check_target_name(&target)?;
             let pos = self.pos();
             self.advance();
             let value = self.assignment(no_in)?;
@@ -2894,12 +2970,7 @@ impl<'a> Parser<'_, 'a, '_> {
         if !self.simple_target(&target) && !self.call_target(&target) {
             return self.err("invalid assignment target");
         }
-        if let ExprKind::Ident(n) = &target.kind
-            && self.strict()
-            && matches!(&**n, "eval" | "arguments")
-        {
-            return self.err(format!("assignment to `{n}` in strict mode"));
-        }
+        self.check_target_name(&target)?;
         self.advance();
         let value = self.assignment(no_in)?;
         if op.is_none() {
@@ -3063,6 +3134,7 @@ impl<'a> Parser<'_, 'a, '_> {
     }
 
     fn check_update_target(&self, e: &Expr) -> R<()> {
+        self.check_target_name(e)?;
         if self.simple_target(e) || self.call_target(e) {
             return Ok(());
         }
@@ -3416,7 +3488,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 ExprKind::Ident(self.private_ref(s)?)
             }
             Tok::Ident(s) => {
-                self.strict_word(&s)?;
+                self.check_reference(&s)?;
                 self.reference(s)
             }
             Tok::Template(part) => {
@@ -3443,7 +3515,7 @@ impl<'a> Parser<'_, 'a, '_> {
             Tok::Keyword("this") => ExprKind::This,
             Tok::Keyword("class") => {
                 let name = match self.peek() {
-                    Tok::Ident(_) => Some(self.ident()?),
+                    Tok::Ident(_) => Some(self.class_name()?),
                     _ => None,
                 };
                 ExprKind::Class(Box::new(self.class(name, pos)?))
@@ -3523,15 +3595,16 @@ impl<'a> Parser<'_, 'a, '_> {
                         }
                         continue;
                     }
-                    // `get k() {…}` / `set k(v) {…}`.
+                    // `get k() {…}` / `set k(v) {…}`. (Not escaped, as no
+                    // contextual keyword is: 12.7.1.1, 13.2.5.)
                     let accessor = match self.peek() {
-                        Tok::Ident(n) if matches!(&**n, "get" | "set") => {
+                        Tok::Ident(n) if matches!(&**n, "get" | "set") && !self.toks[self.i].escaped => {
                             let set = &**n == "set";
                             (!matches!(self.peek_at(1), Tok::Punct(":" | "(" | "," | "}" | "="))).then_some(set)
                         }
                         _ => None,
                     };
-                    if matches!(self.peek(), Tok::Ident(n) if &**n == "async")
+                    if self.is_word("async")
                         && !self.toks[self.i + 1].newline_before
                         && !matches!(self.peek_at(1), Tok::Punct("(" | ":" | "," | "}" | "="))
                     {
@@ -3579,7 +3652,7 @@ impl<'a> Parser<'_, 'a, '_> {
                         };
                         if let Some(n) = shorthand {
                             self.advance();
-                            self.strict_word(&n)?;
+                            self.check_reference(&n)?;
                             let kind = self.reference(n.clone());
                             let mut v = Expr { kind, pos: ppos };
                             // `{a = 1}`: only as a pattern (see `to_pattern`).
@@ -3657,6 +3730,84 @@ impl<'a> Parser<'_, 'a, '_> {
             self.arrow_end = self.i;
         }
         Ok(Expr { kind, pos })
+    }
+}
+
+/// Whether `s` may be a name `Parser::check_word` rejects somewhere: a
+/// private name, or of the length, first and last letter of a reserved
+/// word, a strict mode one, `yield`, `await`, `eval` or `arguments` (a
+/// cheap filter, its masks made of `RESTRICTED`).
+#[inline]
+fn may_be_restricted(s: &str) -> bool {
+    const RESTRICTED: &[&str] = &[
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "export",
+        "extends",
+        "false",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "import",
+        "in",
+        "instanceof",
+        "new",
+        "null",
+        "return",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "true",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "implements",
+        "interface",
+        "let",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "static",
+        "yield",
+        "await",
+        "eval",
+        "arguments",
+    ];
+    // (Of the words of n bytes, bit k of FIRST[n] (LAST[n]): one whose
+    // first (last) byte is the k-th letter.)
+    const MASKS: ([u32; 11], [u32; 11]) = {
+        let (mut first, mut last, mut k) = ([0; 11], [0; 11], 0);
+        while k < RESTRICTED.len() {
+            let w = RESTRICTED[k].as_bytes();
+            first[w.len()] |= 1 << (w[0] - b'a');
+            last[w.len()] |= 1 << (w[w.len() - 1] - b'a');
+            k += 1;
+        }
+        (first, last)
+    };
+    let (first, last) = &MASKS;
+    match *s.as_bytes() {
+        [b'#', ..] => true,
+        [f @ b'a'..=b'z', .., l @ b'a'..=b'z'] if s.len() < 11 => {
+            first[s.len()] >> (f - b'a') & last[s.len()] >> (l - b'a') & 1 != 0
+        }
+        _ => false,
     }
 }
 
@@ -4357,6 +4508,15 @@ impl<'a> Parser<'_, 'a, '_> {
         Ok(f)
     }
 
+    /// After `class`: its name, a BindingIdentifier in strict code, as
+    /// all of a class is (11.2.2: `class let {}`, `class yield {}`).
+    fn class_name(&mut self) -> R<Name> {
+        let strict = std::mem::replace(&mut self.functions[self.current].strict, true);
+        let n = self.binding_ident();
+        self.functions[self.current].strict = strict;
+        n
+    }
+
     /// After `class` and its name (if any): the class. Its code is strict.
     fn class(&mut self, name: Option<Name>, pos: Pos) -> R<Class<'a>> {
         // (A heritage is a left-hand-side expression, which a class may
@@ -4409,18 +4569,18 @@ impl<'a> Parser<'_, 'a, '_> {
                 continue;
             }
             // `static { … }`
-            if matches!(self.peek(), Tok::Ident(n) if &**n == "static") && self.peek_at(1) == &Tok::Punct("{") {
+            // (Its words not escaped, as no contextual keyword is.)
+            if self.is_word("static") && self.peek_at(1) == &Tok::Punct("{") {
                 let f = self.static_block(&home_static)?;
                 statics.push(f);
                 continue;
             }
-            let is_static = matches!(self.peek(), Tok::Ident(n) if &**n == "static")
-                && !matches!(self.peek_at(1), Tok::Punct("(" | "=" | ";" | "}"));
+            let is_static = self.is_word("static") && !matches!(self.peek_at(1), Tok::Punct("(" | "=" | ";" | "}"));
             if is_static {
                 self.advance();
             }
             let mpos = self.pos();
-            let is_async = matches!(self.peek(), Tok::Ident(n) if &**n == "async")
+            let is_async = self.is_word("async")
                 && !self.toks[self.i + 1].newline_before
                 && !matches!(self.peek_at(1), Tok::Punct("(" | "=" | ";" | "}"));
             if is_async {
@@ -4430,6 +4590,7 @@ impl<'a> Parser<'_, 'a, '_> {
             let kind = match self.peek() {
                 Tok::Ident(n)
                     if matches!(&**n, "get" | "set")
+                        && !self.toks[self.i].escaped
                         && !matches!(self.peek_at(1), Tok::Punct("(" | "=" | ";" | "}" | "*")) =>
                 {
                     let k = if &**n == "get" { 1 } else { 2 };
@@ -5036,7 +5197,7 @@ impl<'a> Parser<'_, 'a, '_> {
     /// Identifier `n` (just read) as a binding: not a reserved word (in
     /// strict code), `eval` or `arguments`.
     fn check_binding(&self, n: &Name) -> R<()> {
-        self.strict_word(n)?;
+        self.check_reference(n)?;
         if is_reserved_word(n) || matches!(&**n, "eval" | "arguments") {
             return Err(Error::new(self.toks[self.i - 1].pos as usize, format!("`{n}` as a binding")));
         }
@@ -5207,7 +5368,7 @@ impl<'a> Parser<'_, 'a, '_> {
         }
         if self.eat("class") {
             let name = match self.peek() {
-                Tok::Ident(_) => Some(self.ident()?),
+                Tok::Ident(_) => Some(self.class_name()?),
                 _ => None,
             };
             let c = self.class(name.clone(), start)?;

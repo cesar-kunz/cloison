@@ -6954,6 +6954,49 @@ fn module_early_errors() {
     assert!(compile_error("import.meta").contains("module"));
 }
 
+/// An exported declaration's name is a BindingIdentifier of strict code
+/// (a module's), whatever the export's form: `eval` and `arguments` are
+/// early errors (ECMA-262 13.1.1), `export default class eval {}` too.
+#[test]
+fn exported_declarations_names_are_strict_bindings() {
+    let arena = cloison::js::ast::Arenas::default();
+    let parse = |s: &str| cloison::js::parse::parse_module(s, &arena, 0).map(|_| ());
+    for name in ["eval", "arguments"] {
+        for form in [
+            "export default class N {}",
+            "export default class N extends Object {}",
+            "export class N {}",
+            "export default function N() {}",
+            "export function N() {}",
+            "export default function* N() {}",
+            "export function* N() {}",
+            "export default async function N() {}",
+            "export async function N() {}",
+            "export default async function* N() {}",
+            "export async function* N() {}",
+            "export let N = 1;",
+            "export const N = 1;",
+            "export var N;",
+        ] {
+            let src = form.replace('N', name);
+            assert!(parse(&src).is_err(), "{src}");
+        }
+    }
+    for src in [
+        "export default class Eval {}",
+        "export default class {}",
+        "export default class extends Object {}",
+        "export default function () {}",
+        "export default async function () {}",
+        "export default function* () {}",
+        "export default class arguments_ {}",
+        "export class C {}",
+        "export function f() {}",
+    ] {
+        assert!(parse(src).is_ok(), "{src}");
+    }
+}
+
 /// `SharedArrayBuffer`, `Atomics` and `Atomics.waitAsync` on one agent.
 #[test]
 fn shared_buffers_and_atomics() {

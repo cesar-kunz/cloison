@@ -6341,13 +6341,17 @@ impl<'a> Gen<'a> {
 
     /// Whether a store to `name` in strict code, its reference resolved
     /// before the value runs, may find the reference unresolvable when
-    /// the value has made it resolvable: a global property, but for the
+    /// the value has made it resolvable (`--strict-global-check`, see
+    /// `js::set_global_store_check`): a global property, but for the
     /// global scope's `let`s, `const`s and classes, which no code deletes.
     /// (A `var`'s or function's property may be configurable, so deleted:
     /// an `eval`'s, or a script's `var` over a configurable property that
     /// existed before, which CreateGlobalVarBinding leaves as it was.)
     fn may_be_unresolvable(&self, name: &str, pos: Pos) -> bool {
-        self.f.strict && !global_lexical(self.p, name) && matches!(self.resolve(name, pos), Ok(Var::Global))
+        super::global_store_check()
+            && self.f.strict
+            && !global_lexical(self.p, name)
+            && matches!(self.resolve(name, pos), Ok(Var::Global))
     }
 
     /// Global `name` resolved (ResolveBinding, before the value to store

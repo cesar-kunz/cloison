@@ -13,6 +13,31 @@ pub mod parse;
 
 use crate::asm::{Checked, LazyFn, Module};
 use lex::Source;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static GLOBAL_STORE_CHECK: AtomicBool = AtomicBool::new(false);
+
+/// Whether code compiled from now on, in every VM, checks that strict
+/// code's store to an undeclared global resolves before the value it
+/// stores runs (`--strict-global-check`, which test262's runs use).
+///
+/// ECMA-262 13.15.2 evaluates the assignment's reference first, so
+/// `"use strict"; x = (globalThis.x = 1)` throws a ReferenceError if `x`
+/// didn't exist before: PutValue of a reference unresolvable when it was
+/// made. No engine does: V8, SpiderMonkey and JavaScriptCore look the
+/// global up again when they store (SpiderMonkey's bug 605515, open since
+/// 2010; WebKit's bug 247493, closed WONTFIX in 2022 since the spec is to
+/// change). ecma262 PR #2205 ("Re-resolve unresolvable references on the
+/// global in PutValue", <https://github.com/tc39/ecma262/pull/2205>, open,
+/// needing consensus) would make that the spec. Off, the default, cloison
+/// does as they do.
+pub fn set_global_store_check(on: bool) {
+    GLOBAL_STORE_CHECK.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn global_store_check() -> bool {
+    GLOBAL_STORE_CHECK.load(Ordering::Relaxed)
+}
 
 /// An error at a byte offset of the source.
 #[derive(Debug)]

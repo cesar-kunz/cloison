@@ -1645,7 +1645,10 @@ handlers! {
         }
         let (l, n) = (int32_of(a), int32_of(acc) as u32 & 31);
         let r = (l as u32) >> n;
-        next!(any, Op::ShiftRightLogical.size(), Value::number(r as f64))
+        if let Ok(r) = i32::try_from(r) {
+            next_int!(Op::ShiftRightLogical.size(), r)
+        }
+        next!(any, Op::ShiftRightLogical.size(), Value::from_f64(r as f64))
     }
 
     fn op_to_number(pc, acc, regs, tag) {
@@ -4394,10 +4397,17 @@ pub(crate) fn to_string_units(v: Value) -> Vec<u16> {
 
 /// ToNumber: a string is parsed (StringToNumber), an object goes through
 /// its primitive.
+#[inline]
 pub(crate) fn to_number(v: Value) -> f64 {
     if !v.is_cell() {
         return v.to_number();
     }
+    cell_to_number(v)
+}
+
+/// [`to_number`] of a cell.
+#[inline(never)]
+fn cell_to_number(v: Value) -> f64 {
     if crate::symbol::is_symbol(v) {
         symbol_conversion("number");
         return f64::NAN;

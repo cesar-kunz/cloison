@@ -48,7 +48,7 @@ js::codegen::names::stmt | js::codegen::names::stmt::{closure} [90dd3f5f]	# the 
 js::codegen::num_const_within [d7605d49]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
 js::codegen::pattern_name | js::codegen::pattern_name::{closure} | js::codegen::pattern_name::{closure}::{closure} [1f1d1272]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
 js::codegen::returns::jumps [113dada2]	# the walks over a function's AST: codegen::check_depth checks its depth against the stack first (the parser's chains nest deeper than it recursed)
-js::parse::Parser::<'_, 'a, '_>::to_pattern [d3139396]	# into array and object literals, which the parser nested by recursing, checking the stack
+js::parse::Parser::<'_, 'a, '_>::to_pattern | js::parse::Parser::<'_, 'a, '_>::to_pattern::{closure} [e69095ab]	# into array and object literals, which the parser nested by recursing, checking the stack
 js::parse::declared_in | js::parse::declared_in::{closure} [862e4f4b]	# statements nest as the parser recursed, checking the stack, with larger frames
 js::parse::rename_pattern | js::parse::rename_pattern::{closure} [a7c0979c]	# patterns nest as the parser recursed, checking the stack, with larger frames
 normalize::decompose [7ef67023]	# Unicode's decompositions: a few levels

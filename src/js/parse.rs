@@ -167,6 +167,7 @@ fn parse_pass<'a>(
         super_fns: Vec::new(),
         initializers: Vec::new(),
         covers: Default::default(),
+        parenthesized: Default::default(),
         binary_top: 0,
         eval_supers: Vec::new(),
         redeclared: None,
@@ -445,6 +446,16 @@ struct Parser<'t, 'a, 'p> {
     /// twice, 13.2.5.1): each one's position, and its error's. Those that
     /// `to_pattern` doesn't make patterns are reported at the end.
     covers: std::cell::RefCell<Vec<(Pos, Pos, &'static str)>>,
+    /// The positions of the names, object and array literals and
+    /// assignments in parentheses, which the cover grammar's refinement
+    /// tells apart (see `to_pattern`): ECMA-262 8.6.4, a
+    /// ParenthesizedExpression's AssignmentTargetType is its
+    /// expression's, but a literal in it is no pattern, nor an
+    /// assignment in it an element with a default; and a name in it is
+    /// no IdentifierRef (no NamedEvaluation, 13.15.2). With them the
+    /// spreads followed by a comma (13.15.5: no comma after a rest
+    /// element).
+    parenthesized: crate::jit::HashSet<Pos>,
     /// What made the expression the last `binary` returned, not in
     /// parentheses: `&&` or `||` (1), `??` (2), else 0.
     binary_top: u8,
@@ -1562,12 +1573,7 @@ impl<'a> Parser<'_, 'a, '_> {
             if async_of && matches!(e.kind, ExprKind::Ident(_)) && self.is_of() {
                 return self.err("`for (async of`");
             }
-            if (matches!(
-                e.kind,
-                ExprKind::Ident(_) | ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..)
-            ) || self.call_target(&e))
-                && self.is_of()
-            {
+            if (self.simple_target(&e) || self.call_target(&e)) && self.is_of() {
                 return self.for_of_rest(0, e.kind, Vec::new());
             }
             if matches!(e.kind, ExprKind::Array(_) | ExprKind::Object(..)) && self.is_of() {
@@ -1575,8 +1581,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 let p = self.to_pattern(e)?;
                 return self.for_of_pattern(0, p, Vec::new());
             }
-            if (matches!(e.kind, ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..))
-                || self.call_target(&e))
+            if (self.simple_target(&e) && !matches!(e.kind, ExprKind::Ident(_)) || self.call_target(&e))
                 && self.eat("in")
             {
                 return self.for_in_target(ForInTarget::Expr(e), Vec::new());
@@ -1587,6 +1592,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 return self.for_in_target(ForInTarget::Pattern(p, None, Vec::new()), Vec::new());
             }
             if let ExprKind::Ident(name) = &e.kind
+                && self.simple_target(&e)
                 && self.eat("in")
             {
                 let name = name.clone();
@@ -1862,21 +1868,59 @@ impl<'a> Parser<'_, 'a, '_> {
         Ok(Some(expr(self.arena, e)))
     }
 
-    /// An array or object literal (or a target) as an assignment pattern.
+    /// Whether `e`'s AssignmentTargetType is simple (ECMA-262 8.6.4): a
+    /// name or a property reference, in parentheses or not (`(a) = 1`:
+    /// they leave no trace). Not `new.target` (13.3.12.1) nor another
+    /// name the parser makes (`%…`); not a call (see `call_target`), a
+    /// tagged template or an optional chain.
+    fn simple_target(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Ident(n) => !n.starts_with('%'),
+            ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..) => true,
+            _ => false,
+        }
+    }
+
+    /// An array or object literal (or a target) as an assignment pattern:
+    /// 13.15.1's refinement of the cover grammar, each element's
+    /// DestructuringAssignmentTarget (13.15.5.1) a literal refined in
+    /// turn, not in parentheses, or else a simple target.
     fn to_pattern(&self, e: &'a Expr<'a>) -> R<Pattern<'a>> {
         let bad = || Err(Error::new(e.pos as usize, "invalid destructuring target".into()));
+        if matches!(e.kind, ExprKind::Array(_) | ExprKind::Object(..)) && self.parenthesized.contains(&e.pos) {
+            return bad();
+        }
+        // An element with its default: `x = d` (`[x = 1]`, `{a: x = 1}`,
+        // `{x = 1}`), or a literal already made a pattern with one (`[{}
+        // = 1]`); not in parentheses (`[(x = 1)]`).
+        let with_default = |x: &'a Expr<'a>| -> R<Option<(Pattern<'a>, Option<&'a Expr<'a>>)>> {
+            if self.parenthesized.contains(&x.pos) {
+                return Ok(None);
+            }
+            Ok(match &x.kind {
+                ExprKind::Assign(None, t, d) => Some((self.to_pattern(t)?, Some(*d))),
+                ExprKind::Destructure(p, d, 0) => Some(((**p).clone(), Some(*d))),
+                _ => None,
+            })
+        };
         Ok(match &e.kind {
-            ExprKind::Ident(n) => Pattern::Name(n.clone()),
-            ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..) => Pattern::Target(e),
+            _ if self.simple_target(e) => match &e.kind {
+                ExprKind::Ident(n) => Pattern::Name(n.clone()),
+                _ => Pattern::Target(e),
+            },
             ExprKind::Array(es) => {
                 let mut elems = Vec::new();
                 let mut rest = None;
                 for (k, x) in es.iter().enumerate() {
                     match &x.kind {
                         ExprKind::Hole => elems.push(None),
-                        ExprKind::Spread(t) if k + 1 == es.len() => rest = Some(Box::new(self.to_pattern(t)?)),
-                        ExprKind::Assign(None, t, d) => elems.push(Some((self.to_pattern(t)?, Some(*d)))),
-                        _ => elems.push(Some((self.to_pattern(x)?, None))),
+                        ExprKind::Spread(t) if k + 1 == es.len() && !self.parenthesized.contains(&x.pos) => {
+                            rest = Some(Box::new(self.to_pattern(t)?))
+                        }
+                        _ => match with_default(x)? {
+                            Some(d) => elems.push(Some(d)),
+                            None => elems.push(Some((self.to_pattern(x)?, None))),
+                        },
                     }
                 }
                 Pattern::Array(elems, rest)
@@ -1890,15 +1934,9 @@ impl<'a> Parser<'_, 'a, '_> {
                 let mut rest = None;
                 for (i, (k, v)) in ps.iter().enumerate() {
                     if let ExprKind::Spread(t) = &v.kind {
-                        if i + 1 < ps.len()
-                            || !matches!(
-                                t.kind,
-                                ExprKind::Ident(_)
-                                    | ExprKind::Member(..)
-                                    | ExprKind::Index(..)
-                                    | ExprKind::SuperMember(..)
-                            )
-                        {
+                        // (A rest property's target is no literal:
+                        // 13.15.5.1.)
+                        if i + 1 < ps.len() || self.parenthesized.contains(&v.pos) || !self.simple_target(t) {
                             return bad();
                         }
                         rest = Some(Box::new(self.to_pattern(t)?));
@@ -1908,12 +1946,9 @@ impl<'a> Parser<'_, 'a, '_> {
                         PropKey::Name(n) => PatKey::Name(n.clone()),
                         PropKey::Computed(e) => PatKey::Computed(e),
                     };
-                    match &v.kind {
-                        ExprKind::Assign(None, t, d) => props.push((key, self.to_pattern(t)?, Some(*d))),
-                        ExprKind::Accessor(..) | ExprKind::Function(_) if !matches!(v.kind, ExprKind::Function(_)) => {
-                            return bad();
-                        }
-                        _ => props.push((key, self.to_pattern(v)?, None)),
+                    match with_default(v)? {
+                        Some((p, d)) => props.push((key, p, d)),
+                        None => props.push((key, self.to_pattern(v)?, None)),
                     }
                 }
                 Pattern::Object(props, rest)
@@ -2745,10 +2780,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 "||=" => 1,
                 _ => 2,
             };
-            if !matches!(
-                target.kind,
-                ExprKind::Ident(_) | ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..)
-            ) {
+            if !self.simple_target(&target) {
                 return self.err("invalid assignment target");
             }
             if let ExprKind::Ident(n) = &target.kind
@@ -2760,7 +2792,9 @@ impl<'a> Parser<'_, 'a, '_> {
             let pos = self.pos();
             self.advance();
             let value = self.assignment(no_in)?;
-            if let ExprKind::Ident(n) = &target.kind {
+            if let ExprKind::Ident(n) = &target.kind
+                && !self.parenthesized.contains(&target.pos)
+            {
                 let n = n.clone();
                 self.infer_name(&value, &n);
             }
@@ -2786,11 +2820,7 @@ impl<'a> Parser<'_, 'a, '_> {
             return Ok(Expr { kind: ExprKind::Destructure(Box::new(p), expr(self.arena, value), 0), pos });
         }
         // (A call too in sloppy code, Annex B: a `ReferenceError` when run.)
-        if !matches!(
-            target.kind,
-            ExprKind::Ident(_) | ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..)
-        ) && !self.call_target(&target)
-        {
+        if !self.simple_target(&target) && !self.call_target(&target) {
             return self.err("invalid assignment target");
         }
         if let ExprKind::Ident(n) = &target.kind
@@ -2803,7 +2833,8 @@ impl<'a> Parser<'_, 'a, '_> {
         let value = self.assignment(no_in)?;
         if op.is_none() {
             match &target.kind {
-                ExprKind::Ident(n) => {
+                // (Not `(n) = function () {}`: 13.15.2, step 1.c.)
+                ExprKind::Ident(n) if !self.parenthesized.contains(&target.pos) => {
                     let n = n.clone();
                     self.infer_name(&value, &n)
                 }
@@ -2923,23 +2954,41 @@ impl<'a> Parser<'_, 'a, '_> {
         {
             return self.err("deleting a private member");
         }
+        if op == UnOp::Delete
+            && let ExprKind::Ident(n) = &e.kind
+        {
+            // `delete x` in strict code, `x` in parentheses or not
+            // (13.5.1.1).
+            if !n.starts_with('%') && self.strict() {
+                return Err(Error::new(e.pos as usize, "deleting a name in strict mode".into()));
+            }
+            // `delete new.target`: no reference, so `true` once evaluated
+            // (13.5.1.2, step 2); not a binding's deletion.
+            if n.starts_with('%') && !self.is("**") {
+                let t = expr(self.arena, Expr { kind: ExprKind::Bool(true), pos });
+                return Ok(Expr { kind: ExprKind::Comma(expr(self.arena, e), t), pos });
+            }
+        }
         if self.is("**") {
             return self.err("parenthesize a unary operand of `**`");
         }
         Ok(Expr { kind: ExprKind::Unary(op, expr(self.arena, e)), pos })
     }
 
-    /// Whether `e` is a call sloppy code may assign to (Annex B).
+    /// Whether `e` is a call sloppy code may assign to (Annex B,
+    /// "Runtime Errors for Function Call Assignment Targets": web-compat
+    /// for `f()` and `f()()`, not for a tagged template, `f```).
     fn call_target(&self, e: &Expr) -> bool {
-        matches!(e.kind, ExprKind::Call(..)) && !self.strict()
+        matches!(&e.kind, ExprKind::Call(_, args)
+            if !matches!(args.first(), Some(Expr { kind: ExprKind::TemplateObject(_), .. })))
+            && !self.strict()
     }
 
     fn check_update_target(&self, e: &Expr) -> R<()> {
-        match e.kind {
-            ExprKind::Ident(_) | ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..) => Ok(()),
-            _ if self.call_target(e) => Ok(()),
-            _ => Err(Error::new(e.pos as usize, "invalid increment target".into())),
+        if self.simple_target(e) || self.call_target(e) {
+            return Ok(());
         }
+        Err(Error::new(e.pos as usize, "invalid increment target".into()))
     }
 
     fn postfix(&mut self) -> R<Expr<'a>> {
@@ -3119,6 +3168,11 @@ impl<'a> Parser<'_, 'a, '_> {
         let pos = self.pos();
         self.expect("new")?;
         if self.is(".") && matches!(self.peek_at(1), Tok::Ident(n) if &**n == "target") {
+            // (A terminal of the grammar, not to be spelled with escapes:
+            // 12.7.2.)
+            if self.toks[self.i + 1].escaped {
+                return Err(Error::new(self.toks[self.i + 1].pos as usize, "`new.target` with an escape".into()));
+            }
             self.advance();
             self.advance();
             let k = self.non_arrow();
@@ -3332,6 +3386,17 @@ impl<'a> Parser<'_, 'a, '_> {
             Tok::Punct("(") => {
                 let e = self.expression(false)?;
                 self.expect(")")?;
+                // (See `parenthesized`.)
+                if matches!(
+                    e.kind,
+                    ExprKind::Ident(_)
+                        | ExprKind::Array(_)
+                        | ExprKind::Object(..)
+                        | ExprKind::Assign(..)
+                        | ExprKind::Destructure(..)
+                ) {
+                    self.parenthesized.insert(e.pos);
+                }
                 return Ok(e);
             }
             Tok::Punct("[") => {
@@ -3344,6 +3409,10 @@ impl<'a> Parser<'_, 'a, '_> {
                     }
                     let e = if self.eat("...") {
                         let x = self.assignment(false)?;
+                        // (`[...x,]`: no rest element, see `to_pattern`.)
+                        if self.is(",") {
+                            self.parenthesized.insert(p);
+                        }
                         Expr { kind: ExprKind::Spread(expr(self.arena, x)), pos: p }
                     } else {
                         self.assignment(false)?
@@ -3367,6 +3436,10 @@ impl<'a> Parser<'_, 'a, '_> {
                         let v = self.assignment(false)?;
                         let v = Expr { kind: ExprKind::Spread(expr(self.arena, v)), pos: ppos };
                         props.push((PropKey::Name("...".into()), v));
+                        // (`{...x,}`: no rest property, see `to_pattern`.)
+                        if self.is(",") {
+                            self.parenthesized.insert(ppos);
+                        }
                         if !self.is("}") {
                             self.expect(",")?;
                         }

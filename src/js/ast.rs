@@ -602,7 +602,7 @@ pub struct ClassMember<'a> {
 }
 
 /// A destructuring pattern.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Pattern<'a> {
     Name(Name),
     /// An assignment pattern's member target (`o.x`, `o[k]`).
@@ -614,7 +614,7 @@ pub enum Pattern<'a> {
     Object(Vec<(PatKey<'a>, Pattern<'a>, Option<&'a Expr<'a>>)>, Option<Box<Pattern<'a>>>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PatKey<'a> {
     Name(Name),
     Computed(&'a Expr<'a>),

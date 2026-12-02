@@ -177,7 +177,8 @@ fn parse_pass<'a>(
         using_scopes: Vec::new(),
         param_refs: Vec::new(),
         static_blocks: Vec::new(),
-        naming_function: false,
+        naming_function: None,
+        formals: None,
         param_names: Vec::new(),
         home_uses: 0,
         pending_home: None,
@@ -491,8 +492,14 @@ struct Parser<'t, 'a, 'p> {
     /// The functions that are class static blocks, where `await` is no
     /// identifier.
     static_blocks: Vec<usize>,
-    /// Whether the identifier being read is a function expression's name.
-    naming_function: bool,
+    /// Reading a function expression's name: whether that function is a
+    /// generator and whether it is async, which say if `yield` and `await`
+    /// may name it (ECMA-262 15.2, 15.5, 15.6, 15.8: the expression's
+    /// BindingIdentifier takes its own [Yield] and [Await], a declaration's
+    /// those of the code around it).
+    naming_function: Option<(bool, bool)>,
+    /// The formal parameters being parsed, if any: see [`Formals`].
+    formals: Option<Formals>,
     /// A redeclaration found (an early error, reported once parsed).
     redeclared: Option<(Pos, String)>,
     /// `super` property references so far.
@@ -531,6 +538,21 @@ struct Parser<'t, 'a, 'p> {
     exported: Vec<String>,
     /// The labels of the statements being parsed, each with its function.
     labels: Vec<(usize, Name)>,
+}
+
+/// Formal parameters being parsed: their function's, with their [Yield]
+/// and [Await] grammar parameters. In them, a YieldExpression or an
+/// AwaitExpression is an early error (ECMA-262 15.2.1, 15.3.1, 15.4.1,
+/// 15.5.1, 15.6.1, 15.8.1, 15.9.1: "FormalParameters Contains
+/// YieldExpression/AwaitExpression"), and so is `yield` or `await` as an
+/// identifier where the parameter is set (13.1.1). A function's are its
+/// own kind's; an arrow's are the code's around it ([?Yield, ?Await]),
+/// with [+Await] for an async arrow.
+#[derive(Clone, Copy)]
+struct Formals {
+    function: usize,
+    yield_: bool,
+    await_: bool,
 }
 
 /// A function being skimmed (see [`Parser::skim_body`]): the names it
@@ -722,13 +744,46 @@ impl<'a> Parser<'_, 'a, '_> {
         if self.toks[self.i - 1].escaped && is_reserved_word(s) {
             return Err(Error::new(self.toks[self.i - 1].pos as usize, format!("`{s}` (escaped) is a reserved word")));
         }
-        let f = &self.functions[self.current];
-        if s == "yield" && (self.strict() || f.generator)
-            || s == "await" && (f.is_async || self.in_static_block() || self.module.is_some())
-        {
+        let (yield_, await_) = match self.naming_function {
+            Some(kind) => kind,
+            None => (self.yield_context(), self.await_context()),
+        };
+        self.contextual_word(s, yield_, await_)
+    }
+
+    /// An error for `yield` or `await` (just read) as an identifier where
+    /// the grammar has [Yield] (or strict code) or [Await] (or a module):
+    /// ECMA-262 13.1.1.
+    fn contextual_word(&self, s: &str, yield_: bool, await_: bool) -> R<()> {
+        if s == "yield" && (self.strict() || yield_) || s == "await" && (await_ || self.module.is_some()) {
             return Err(Error::new(self.toks[self.i - 1].pos as usize, format!("`{s}` as an identifier here")));
         }
         Ok(())
+    }
+
+    /// The formal parameters being parsed, if the code being parsed is in
+    /// them (not in a function's body inside them).
+    fn in_formals(&self) -> Option<Formals> {
+        self.formals.filter(|f| f.function == self.current)
+    }
+
+    /// Whether the grammar has [Yield] here: in a generator's body, or in
+    /// formal parameters that have it.
+    fn yield_context(&self) -> bool {
+        match self.in_formals() {
+            Some(f) => f.yield_,
+            None => self.functions[self.current].generator,
+        }
+    }
+
+    /// Whether the grammar has [Await] here: in an async function's body
+    /// or a class static block's (ECMA-262 15.7: ClassStaticBlockStatementList
+    /// is [+Await]), or in formal parameters that have it.
+    fn await_context(&self) -> bool {
+        match self.in_formals() {
+            Some(f) => f.await_,
+            None => self.functions[self.current].is_async || self.static_blocks.contains(&self.current),
+        }
     }
 
     /// A property name after `.`, where reserved words are allowed.
@@ -2035,7 +2090,8 @@ impl<'a> Parser<'_, 'a, '_> {
         let is_async = std::mem::take(&mut self.pending_async);
         let name = match self.peek() {
             Tok::Ident(_) => {
-                let outer = std::mem::replace(&mut self.naming_function, !declaration);
+                let outer =
+                    std::mem::replace(&mut self.naming_function, (!declaration).then_some((generator, is_async)));
                 let n = self.ident();
                 self.naming_function = outer;
                 Some(n?)
@@ -2107,7 +2163,8 @@ impl<'a> Parser<'_, 'a, '_> {
     #[allow(clippy::type_complexity)]
     fn function_rest(&mut self, index: usize, paren: bool) -> R<(Vec<Name>, Option<Vec<Stmt<'a>>>)> {
         let outer = std::mem::replace(&mut self.current, index);
-        let params = self.params();
+        let f = &self.functions[index];
+        let params = self.params(f.generator, f.is_async);
         self.current = outer;
         let (params, prologue) = params?;
         // (Known while its body is parsed: see `block_function`.)
@@ -2205,10 +2262,14 @@ impl<'a> Parser<'_, 'a, '_> {
     /// `)`, and the statements giving them their values, each parameter's
     /// in turn: its default (`if (p === void 0) p = e;`), then its
     /// pattern's names. Sets the function's `length`, `rest`, `param_ends`
-    /// and `tdz_params`; it's the current one.
-    fn params(&mut self) -> R<(Vec<Name>, Vec<Stmt<'a>>)> {
+    /// and `tdz_params`; it's the current one. `yield_` and `await_` are
+    /// the parameters' [Yield] and [Await] (see [`Formals`]).
+    fn params(&mut self, yield_: bool, await_: bool) -> R<(Vec<Name>, Vec<Stmt<'a>>)> {
         self.param_refs.push(Vec::new());
+        let formals = Formals { function: self.current, yield_, await_ };
+        let outer = self.formals.replace(formals);
         let r = self.params_inner();
+        self.formals = outer;
         let refs = self.param_refs.pop().unwrap_or_default();
         let (params, prologue, bound, ends) = r?;
         // The names a default or a pattern's may read before their
@@ -2379,6 +2440,13 @@ impl<'a> Parser<'_, 'a, '_> {
     }
 
     fn arrow_rest(&mut self, single: Option<Name>, pos: Pos) -> R<usize> {
+        // (Its parameters' [Yield] and [Await]: the code's around it, and
+        // [+Await] if async; see `Formals`.)
+        let is_async = std::mem::take(&mut self.pending_async);
+        let (yield_, await_) = (self.yield_context(), self.await_context() || is_async);
+        if let Some(n) = &single {
+            self.contextual_word(n, yield_, await_)?;
+        }
         let index = self.functions.len();
         self.functions.push(Function {
             name: None,
@@ -2408,7 +2476,7 @@ impl<'a> Parser<'_, 'a, '_> {
             class_kind: 0,
             has_eval: false,
             generator: false,
-            is_async: std::mem::take(&mut self.pending_async),
+            is_async,
             uses_new_target: false,
             hidden: Vec::new(),
             text: None,
@@ -2424,7 +2492,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 self.functions[index].length = 1;
                 Ok((vec![n], Vec::new()))
             }
-            None => self.params(),
+            None => self.params(yield_, await_),
         };
         let (params, prologue) = match params.and_then(|p| self.expect("=>").map(|_| p)) {
             Ok(p) => p,
@@ -2754,10 +2822,13 @@ impl<'a> Parser<'_, 'a, '_> {
 
     fn assignment(&mut self, no_in: bool) -> R<Expr<'a>> {
         self.deep()?;
-        if self.functions[self.current].generator
-            && matches!(self.peek(), Tok::Ident(n) if &**n == "yield")
-            && !self.toks[self.i].escaped
+        if matches!(self.peek(), Tok::Ident(n) if &**n == "yield") && !self.toks[self.i].escaped && self.yield_context()
         {
+            // (ECMA-262 15.5.1, 15.6.1, 15.3.1: no YieldExpression in formal
+            // parameters, a generator's own or an arrow's in one.)
+            if self.in_formals().is_some() {
+                return self.err("`yield` in formal parameters");
+            }
             let pos = self.pos();
             self.advance();
             let delegate = !self.toks[self.i].newline_before && self.eat("*");
@@ -2920,10 +2991,17 @@ impl<'a> Parser<'_, 'a, '_> {
     fn unary(&mut self) -> R<Expr<'a>> {
         self.deep()?;
         let pos = self.pos();
-        if self.functions[self.current].is_async
-            && matches!(self.peek(), Tok::Ident(n) if &**n == "await")
-            && !self.toks[self.i].escaped
+        if matches!(self.peek(), Tok::Ident(n) if &**n == "await") && !self.toks[self.i].escaped && self.await_context()
         {
+            // (ECMA-262 15.8.1, 15.6.1, 15.9.1: no AwaitExpression in formal
+            // parameters; 15.7.1: nor in a class static block, where
+            // `await` is no identifier either.)
+            if self.in_formals().is_some() {
+                return self.err("`await` in formal parameters");
+            }
+            if !self.functions[self.current].is_async {
+                return self.err("`await` as an identifier here");
+            }
             self.advance();
             self.note_await();
             let e = self.unary()?;
@@ -5188,10 +5266,6 @@ impl<'a> Parser<'_, 'a, '_> {
             }
         }
         Ok(())
-    }
-
-    fn in_static_block(&self) -> bool {
-        !self.naming_function && self.static_blocks.contains(&self.current)
     }
 
     fn static_block(&mut self, home_static: &Name) -> R<usize> {

@@ -178,8 +178,28 @@ pub fn compile_strict_eval_source(src: &Source) -> Result<Module, String> {
 /// scopes `chain` (see `parse::parse_pass`): its names looked up in their
 /// objects (see `intrinsics::direct_eval`). Or, with `bound`
 /// (`ast::Program::eval_upvalues`), also in the caller's bindings, its
-/// upvalues (see `intrinsics::direct_eval_bound`).
+/// upvalues (see `intrinsics::direct_eval_bound`). `privates`: the private
+/// names (`#x`) its code may use, its caller's classes' (see
+/// `parse::EVAL_PRIVATES`).
 pub fn compile_direct_eval_source(
+    src: &Source,
+    strict: bool,
+    new_target: bool,
+    home: bool,
+    live_this: bool,
+    field: bool,
+    chain: &str,
+    global: bool,
+    bound: &[(ast::Name, u8, ast::Name, usize)],
+    privates: &[ast::Name],
+) -> Result<Module, String> {
+    parse::EVAL_PRIVATES.set(privates.to_vec());
+    let r = compile_direct_eval_inner(src, strict, new_target, home, live_this, field, chain, global, bound);
+    parse::EVAL_PRIVATES.with_borrow_mut(Vec::clear);
+    r
+}
+
+fn compile_direct_eval_inner(
     src: &Source,
     strict: bool,
     new_target: bool,
@@ -256,6 +276,7 @@ pub fn compile_direct_eval(
         chain,
         global,
         bound,
+        &[],
     )
 }
 

@@ -3668,7 +3668,8 @@ impl<'a> Gen<'a> {
 
     /// `GetNamed`/`SetNamed` of property `name` of a member expression
     /// (`o.name`): a private name's (see `Parser::private_ref`) through
-    /// the runtime, with its variable's symbol.
+    /// the runtime, with its variable's symbol (in a direct `eval`'s code,
+    /// its caller's found as its names are: see `parse::EVAL_PRIVATES`).
     fn member(&mut self, op: Op, obj: u8, name: &str) -> R<()> {
         if !name.starts_with('#') {
             self.named(op, obj, name);
@@ -3682,12 +3683,12 @@ impl<'a> Gen<'a> {
             let v = self.alloc(pos)?;
             self.star(v);
             self.mov(obj, o);
-            self.load_var(name, pos)?;
+            self.value_inner(&Expr { kind: ExprKind::Ident(name.into()), pos })?;
             self.star(k);
             self.intrinsic("private_set", o, 3);
         } else {
             self.mov(obj, o);
-            self.load_var(name, pos)?;
+            self.value_inner(&Expr { kind: ExprKind::Ident(name.into()), pos })?;
             self.star(k);
             self.intrinsic("private_get", o, 2);
         }
@@ -6693,7 +6694,14 @@ impl<'a> Gen<'a> {
                 } else {
                     0
                 }
-                | if self.p.initializers.contains(&k) || (k == 0 && self.p.eval_field) { EVAL_FIELD } else { 0 };
+                | if self.p.initializers.contains(&k) || (k == 0 && self.p.eval_field) { EVAL_FIELD } else { 0 }
+                | if self.p.eval_privates
+                    || visible.chunks(3).any(|t| matches!(&t[0].kind, ExprKind::Str(n) if n.starts_with('#')))
+                {
+                    EVAL_PRIVATE
+                } else {
+                    0
+                };
             self.emit(Op::LdaSmi, &[Arg::Imm(flags as i32)]);
             self.star(strict);
             let params = self.alloc(pos)?;

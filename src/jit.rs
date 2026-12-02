@@ -16621,7 +16621,12 @@ impl Lowering<'_> {
         let shapes: Vec<u64> =
             (by_callee.iter()).map(|ss| if ss.len() == 1 && ss[0] & FAMILY == 0 { ss[0] } else { 0 }).collect();
         let mut fused = None;
+        // (Not with a case whose receiver is a primitive's cell, a string's,
+        // that its sloppy callee sees boxed: its `guard_this` leaves at the
+        // call, which would call what the unwritten register held before.)
+        let boxed = (0..fos.len()).any(|k| shapes[k] != 0 && primitive_cell(shapes[k]) && self.boxes_this(i, fos[k]));
         if dead
+            && !boxed
             && let Some((get, star)) = load
             && self.out.insns[star + 1..].iter().all(|j| !may_exit_between(j))
             && shapes.iter().all(|&s| s != 0)

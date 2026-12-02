@@ -98,6 +98,13 @@ pub fn parse_source_code<'a>(src: &Source, arena: &'a Arenas<'a>, skim: bool) ->
 thread_local! {
     /// Scripts parsed are strict code (see `js::compile_strict_eval`).
     pub(crate) static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The private names a direct `eval`'s code parsed sees, its caller's
+    /// classes' (see `js::compile_direct_eval_source`): PerformEval's
+    /// privateIdentifiers (ECMA-262 19.2.1.1), the only ones
+    /// its code may name outside its own classes (its
+    /// AllPrivateIdentifiersValid). Its code finds each, `#x`, among the
+    /// bindings around it by that name (see `intrinsics::eval_privates`).
+    pub(crate) static EVAL_PRIVATES: std::cell::RefCell<Vec<Name>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// [`parse_source_code`]; `eval`: as direct `eval`'s code (strict or not, in
@@ -169,6 +176,7 @@ fn parse_pass<'a>(
         pending_generator: false,
         pending_async: false,
         arrow_end: usize::MAX,
+        assign_at: usize::MAX,
         pending_head: Vec::new(),
         sub: Sub::No,
         pending_pattern: None,
@@ -186,7 +194,6 @@ fn parse_pass<'a>(
         field_eval: eval.is_some_and(|(.., field)| field),
         using_scopes: Vec::new(),
         param_refs: Vec::new(),
-        static_blocks: Vec::new(),
         formals: None,
         param_names: Vec::new(),
         home_uses: 0,
@@ -235,6 +242,7 @@ fn parse_pass<'a>(
         annex_b: false,
         annex_var: None,
         class_kind: 0,
+        static_block: false,
         has_eval: false,
         generator: false,
         is_async: false,
@@ -254,6 +262,13 @@ fn parse_pass<'a>(
         // home object, the binding `EVAL_HOME_BINDING` it sees.)
         if home {
             p.functions[0].home = Some(EVAL_HOME_BINDING.into());
+        }
+        // (In a class, its private names: each `#x` the binding `#x` of
+        // the scopes around it.)
+        let privates: Vec<(Name, Name)> =
+            EVAL_PRIVATES.with_borrow(|ns| ns.iter().map(|n| (n.clone(), n.clone())).collect());
+        if !privates.is_empty() {
+            p.privates.push(privates);
         }
         // The scopes around the call, outermost first, as `with`s would
         // give (see `Gen::call`): for each of `chain`, `w` the object of
@@ -321,6 +336,7 @@ fn parse_pass<'a>(
             eval_new_target: eval.is_some_and(|(.., new_target, _, _, _)| new_target),
             eval_live_this: eval.is_some_and(|(.., live, _)| live),
             eval_field: eval.is_some_and(|(.., field)| field),
+            eval_privates: eval.is_some() && EVAL_PRIVATES.with_borrow(|ns| !ns.is_empty()),
             own_names: Vec::new(),
             initializers: std::mem::take(&mut p.initializers),
             names_used: std::cell::OnceCell::new(),
@@ -437,6 +453,10 @@ struct Parser<'t, 'a, 'p> {
     /// AssignmentExpression, so no call, member, update or operator may
     /// continue it there (`() => {}()` is a SyntaxError).
     arrow_end: usize,
+    /// The token the AssignmentExpression parsed last began at: an arrow
+    /// function begins one there, nowhere else (not as an operand, nor
+    /// as a class's heritage, `class extends () => {} {}`).
+    assign_at: usize,
     /// A `for` head pattern's names (see `head_tdz`).
     pending_head: Vec<Name>,
     /// Whose body the statement about to be parsed is.
@@ -498,9 +518,6 @@ struct Parser<'t, 'a, 'p> {
     /// The parameter lists being parsed (innermost last): the names each
     /// refers to, and where (see `Function::tdz_params`).
     param_refs: Vec<Vec<(Name, Pos)>>,
-    /// The functions that are class static blocks, where `await` is no
-    /// identifier.
-    static_blocks: Vec<usize>,
     /// The formal parameters being parsed, if any: see [`Formals`].
     formals: Option<Formals>,
     /// A redeclaration found (an early error, reported once parsed).
@@ -774,6 +791,12 @@ impl<'a> Parser<'_, 'a, '_> {
             // (Only `enum` reaches here unescaped.)
             return error(if s == "enum" { "is a reserved word" } else { "(escaped) is a reserved word" });
         }
+        // (A private name is no identifier: a PrivateIdentifier only
+        // names a class element, a member after `.`, or is the left
+        // operand of `in`, ECMA-262 15.7, 13.3, 13.10.)
+        if s.starts_with('#') {
+            return Err(Error::new(pos, format!("private name `{s}` out of place")));
+        }
         if cx.strict
             && matches!(
                 s,
@@ -849,7 +872,7 @@ impl<'a> Parser<'_, 'a, '_> {
     fn await_context(&self) -> bool {
         match self.in_formals() {
             Some(f) => f.await_,
-            None => self.functions[self.current].is_async || self.static_blocks.contains(&self.current),
+            None => self.functions[self.current].is_async || self.functions[self.current].static_block,
         }
     }
 
@@ -1087,6 +1110,11 @@ impl<'a> Parser<'_, 'a, '_> {
                 self.advance();
                 if self.current == 0 || self.module_top() {
                     return Err(Error::new(pos as usize, "`return` outside a function".into()));
+                }
+                // (ECMA-262 15.7.1: a ClassStaticBlockStatementList
+                // contains no `return`.)
+                if self.functions[self.current].static_block {
+                    return Err(Error::new(pos as usize, "`return` in a class's static block".into()));
                 }
                 let e = if self.is(";") || self.is("}") || *self.peek() == Tok::Eof || self.toks[self.i].newline_before
                 {
@@ -2206,6 +2234,7 @@ impl<'a> Parser<'_, 'a, '_> {
             annex_b: false,
             annex_var: None,
             class_kind: 0,
+            static_block: false,
             has_eval: false,
             generator: false,
             is_async: false,
@@ -2551,6 +2580,7 @@ impl<'a> Parser<'_, 'a, '_> {
             annex_b: false,
             annex_var: None,
             class_kind: 0,
+            static_block: false,
             has_eval: false,
             generator: false,
             is_async,
@@ -2925,6 +2955,7 @@ impl<'a> Parser<'_, 'a, '_> {
             };
             return Ok(Expr { kind: ExprKind::Yield(arg, delegate), pos });
         }
+        self.assign_at = self.i;
         let target = self.conditional(no_in)?;
         if let Tok::Punct(p @ ("&&=" | "||=" | "??=")) = self.peek() {
             let kind = match *p {
@@ -3010,7 +3041,23 @@ impl<'a> Parser<'_, 'a, '_> {
 
     /// Binary operators binding tighter than `min`.
     fn binary(&mut self, min: u8, no_in: bool) -> R<Expr<'a>> {
-        let mut l = self.unary()?;
+        // `#x in o`: a private name is the left operand of an `in` this
+        // level parses, of no other operator (ECMA-262 13.10,
+        // RelationalExpression : PrivateIdentifier `in` ShiftExpression):
+        // not `1 + #x in o`, `#x in #y in o`, nor in `for (#x in o)`.
+        let private_in = matches!(self.peek(), Tok::Ident(n) if n.starts_with('#'))
+            && *self.peek_at(1) == Tok::Keyword("in")
+            && !no_in
+            && binary_op(&Tok::Keyword("in")).is_some_and(|(prec, _)| prec > min);
+        let mut l = if private_in {
+            // (`unary`'s check of the stack, which this path skips.)
+            self.deep()?;
+            let pos = self.pos();
+            let Tok::Ident(n) = self.bump() else { unreachable!() };
+            Expr { kind: ExprKind::Ident(self.private_ref(n)?), pos }
+        } else {
+            self.unary()?
+        };
         // (What made `l` here, not in parentheses: `&&` or `||` (1), `??`
         // (2), another operator or none (0); as `binary_top` tells of a
         // call's.)
@@ -3229,6 +3276,24 @@ impl<'a> Parser<'_, 'a, '_> {
                             Expr { kind: ExprKind::Num(EVAL_CONST as f64), pos },
                         ]);
                     }
+                    // (In a class, its private names too, innermost first,
+                    // each by its name `#x`: PerformEval's
+                    // privateIdentifiers, see `EVAL_PRIVATES`. Not an
+                    // `eval`'s code's own, `#x` already, which its code
+                    // finds in the scopes around it.)
+                    let mut seen: Vec<&Name> = Vec::new();
+                    for (n, v) in self.privates.iter().rev().flatten() {
+                        if !seen.contains(&n) {
+                            seen.push(n);
+                            if v != n {
+                                visible.extend([
+                                    Expr { kind: ExprKind::Str(n.to_string()), pos },
+                                    Expr { kind: ExprKind::Ident(v.clone()), pos },
+                                    Expr { kind: ExprKind::Num(EVAL_CONST as f64), pos },
+                                ]);
+                            }
+                        }
+                    }
                     // (In a derived class's constructor, or an arrow in
                     // one, its `this` binding too, which `super()` may
                     // bind after the call: see `ast::EVAL_LIVE_THIS`.)
@@ -3413,6 +3478,7 @@ impl<'a> Parser<'_, 'a, '_> {
     fn primary(&mut self) -> R<Expr<'a>> {
         let pos = self.pos();
         let start = self.i;
+        let whole = self.assign_at == start;
         let kind = match self.bump() {
             Tok::Num(v) => ExprKind::Num(v),
             Tok::BigInt(d) => ExprKind::Intrinsic("bigint", vec![Expr { kind: ExprKind::Str(d.into()), pos }]),
@@ -3479,13 +3545,10 @@ impl<'a> Parser<'_, 'a, '_> {
                     ExprKind::Function(self.arrow(Some(n), pos)?)
                 }
             }
-            // `#x in o` (see `binary`).
+            // (`#x in o` is `binary`'s.)
             Tok::Ident(s) if s.starts_with('#') => {
-                if !self.is("in") {
-                    self.i = start;
-                    return self.unexpected();
-                }
-                ExprKind::Ident(self.private_ref(s)?)
+                self.i = start;
+                return self.unexpected();
             }
             Tok::Ident(s) => {
                 self.check_reference(&s)?;
@@ -3727,6 +3790,12 @@ impl<'a> Parser<'_, 'a, '_> {
         if let ExprKind::Function(f) = kind
             && self.functions[f].arrow
         {
+            // (An ArrowFunction is an AssignmentExpression, ECMA-262 13.15:
+            // not an operand, `a in () => {}`, nor a ClassHeritage, a
+            // LeftHandSideExpression.)
+            if !whole {
+                return Err(Error::new(pos as usize, "an arrow function as an operand".into()));
+            }
             self.arrow_end = self.i;
         }
         Ok(Expr { kind, pos })
@@ -3889,7 +3958,7 @@ impl<'a> Parser<'_, 'a, '_> {
             }
             // (None in a class field's initializer or a static block, and
             // in a direct `eval`'s code in one.)
-            let initializer = self.initializers.contains(&k) || self.static_blocks.contains(&k);
+            let initializer = self.initializers.contains(&k) || self.functions[k].static_block;
             if (initializer || k == 0 && self.field_eval) && self.redeclared.is_none() {
                 let pos = self.toks[self.i.saturating_sub(1)].pos;
                 self.redeclared = Some((pos, "`arguments` in a class field's initializer or a static block".into()));
@@ -4463,11 +4532,22 @@ impl<'a> Parser<'_, 'a, '_> {
         }
     }
 
-    /// An object literal's (or a class's) property key: a name, a string,
+    /// An object literal's or a pattern's property key: a name, a string,
     /// a number, or `[e]`.
     fn prop_key(&mut self) -> R<PropKey<'a>> {
+        self.element_name(false)
+    }
+
+    /// A PropertyName, or with `class` a ClassElementName, which may be a
+    /// private name too (ECMA-262 15.7: an object literal's or a
+    /// pattern's PropertyName never is one).
+    fn element_name(&mut self, class: bool) -> R<PropKey<'a>> {
         let start = self.i;
         Ok(PropKey::Name(match self.bump() {
+            Tok::Ident(s) if s.starts_with('#') && !class => {
+                self.i = start;
+                return self.err(format!("private name `{s}` as a property name outside a class"));
+            }
             Tok::Ident(s) => s,
             Tok::Str(s) => s.into(),
             Tok::Keyword(k) => k.into(),
@@ -4495,6 +4575,20 @@ impl<'a> Parser<'_, 'a, '_> {
         // (A method's parameters are never duplicates.)
         if self.param_names.iter().rev().find(|(g, _)| *g == f).is_some_and(|(_, ns)| has_duplicate(ns)) {
             return self.err("duplicate parameter names");
+        }
+        // (A getter has no parameters, a setter one, not a rest one:
+        // ECMA-262 15.4, `get ClassElementName ( )` and
+        // PropertySetParameterList, a single FormalParameter.)
+        let func = &self.functions[f];
+        let at = func.params_pos as usize;
+        match prefix {
+            Some("get") if !func.params.is_empty() => {
+                return Err(Error::new(at, "a getter with parameters".into()));
+            }
+            Some("set") if func.params.len() != 1 || func.rest => {
+                return Err(Error::new(at, "a setter without exactly one parameter".into()));
+            }
+            _ => {}
         }
         let func = &mut self.functions[f];
         func.method = true;
@@ -4550,6 +4644,9 @@ impl<'a> Parser<'_, 'a, '_> {
             self.private_names().into_iter().map(|n| (format!("{n}%p{k}").into(), n)).collect();
         for (v, _) in &privates {
             self.hidden_var(v.clone());
+            // (Inside the scopes around it: in a direct `eval`'s code, not
+            // shadowed by its caller's `#x`, see `EVAL_PRIVATES`.)
+            self.lexicals.get_mut(v).unwrap().withs = self.withs.len();
         }
         self.privates.push(privates.iter().map(|(v, n)| (n.clone(), v.clone())).collect());
         self.advance();
@@ -4599,7 +4696,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 }
                 _ => 0,
             };
-            let key = self.prop_key()?;
+            let key = self.element_name(true)?;
             let private = match &key {
                 PropKey::Name(n) if n.starts_with('#') => {
                     if &**n == "#constructor" {
@@ -4874,6 +4971,7 @@ impl<'a> Parser<'_, 'a, '_> {
             annex_b: false,
             annex_var: None,
             class_kind: 0,
+            static_block: false,
             has_eval: false,
             generator: false,
             is_async: false,
@@ -4928,6 +5026,7 @@ impl<'a> Parser<'_, 'a, '_> {
             annex_b: false,
             annex_var: None,
             class_kind: 0,
+            static_block: false,
             has_eval: false,
             // (A generator once parsed: `yield` is no expression in it.
             // Async while parsed: `await` is one at its top level.)
@@ -5432,7 +5531,7 @@ impl<'a> Parser<'_, 'a, '_> {
     fn static_block(&mut self, home_static: &Name) -> R<usize> {
         let key = self.i;
         let f = self.synthetic_method(home_static, self.pos());
-        self.static_blocks.push(f);
+        self.functions[f].static_block = true;
         self.advance();
         self.expect("{")?;
         self.push_vars(key);
@@ -5543,6 +5642,7 @@ impl<'a> Parser<'_, 'a, '_> {
             annex_b: false,
             annex_var: None,
             class_kind,
+            static_block: false,
             has_eval: false,
             generator: false,
             is_async: false,
@@ -5591,6 +5691,11 @@ impl<'a> Parser<'_, 'a, '_> {
         self.home_uses += 1;
         let key = if self.eat(".") {
             let n = self.property_name()?;
+            // (No `super.#x`: SuperProperty is `super . IdentifierName`,
+            // ECMA-262 13.3.7.)
+            if n.starts_with('#') {
+                return self.err(format!("`super.{n}`"));
+            }
             Expr { kind: ExprKind::Str(n.to_string()), pos }
         } else if self.eat("[") {
             let e = self.expression(false)?;
@@ -5767,6 +5872,7 @@ enum Bin {
 }
 
 /// A binary operator token's precedence (higher binds tighter) and meaning.
+#[inline(always)]
 fn binary_op(t: &Tok) -> Option<(u8, Bin)> {
     use BinOp::*;
     let s = match t {

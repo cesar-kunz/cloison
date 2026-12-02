@@ -7,7 +7,7 @@ use crate::brand::{Args, Fresh, Scope};
 use crate::interp::to_string_units;
 use crate::js::ast::{
     EVAL_ARGS, EVAL_BLOCK_SCOPED, EVAL_BOXED, EVAL_CATCH, EVAL_CONST, EVAL_FIELD, EVAL_HOME, EVAL_IMPORT,
-    EVAL_LIVE_THIS, EVAL_NAME, EVAL_NEW_TARGET, EVAL_STRICT, EVAL_THIS,
+    EVAL_LIVE_THIS, EVAL_NAME, EVAL_NEW_TARGET, EVAL_PRIVATE, EVAL_STRICT, EVAL_THIS,
 };
 use crate::object::{Class, Obj, as_object, object_value};
 use crate::props::Desc;
@@ -1063,18 +1063,20 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
         ControlFlow::Break(r) => return Ok(r),
         ControlFlow::Continue(src) => src,
     };
+    // (The scopes around it, outermost first.)
+    let scopes = a.get(eval_withs(flags)..).unwrap_or(&[]);
+    let privates = eval_privates(vm, flags, chain, scopes, &[]);
     let Some(u) = crate::vm::string_units(src) else {
         return Ok(src);
     };
-    // (The scopes around it, outermost first.)
-    let scopes = a.get(eval_withs(flags)..).unwrap_or(&[]);
     // (A script's: the global object its function's scope object, whose
     // properties its code finds as globals, after the global scope's
     // block-scoped bindings, not as a `with`'s: see `parse_pass`.)
     let decl = a[6];
     let global = decl == object_value(vm.global);
     let place = crate::vm::EvalPlace::Direct { strict, new_target, chain, global, home, live_this, field };
-    let hash = Vm::eval_hash(u, place);
+    // (Not kept with private names, which the place doesn't tell.)
+    let hash = Vm::eval_hash(u, place).filter(|_| privates.is_empty());
     // (`kept`: its caches stay when it has run.)
     let (code, own_strict, declared, annex_b, kept) = match vm.cached_eval(u, place, hash) {
         Some(e) => (e.code, e.own_strict, e.declared.clone(), e.annex_b.clone(), true),
@@ -1091,6 +1093,7 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
                 &chain.text(),
                 global,
                 &[],
+                &privates,
             )
             .map_err(eval_error)?;
             let annex_b: std::rc::Rc<[crate::object::Atom]> =
@@ -1196,6 +1199,45 @@ fn inner_scopes(chain: crate::vm::EvalChain, scopes: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// The private names a direct `eval`'s code may use (PerformEval's
+/// privateIdentifiers, ECMA-262 19.2.1.1), with `EVAL_PRIVATE`
+/// in `flags`: those of the caller's classes, the bindings `#x` of its
+/// scope objects of bindings among `scopes` (`chain`'s `s`, an enclosing
+/// `eval`'s code's too) and of `bound` (see `Parser::eval_visible`'s
+/// caller). No property of JS's own has such a name: none is an
+/// identifier.
+fn eval_privates(
+    vm: &mut Vm,
+    flags: u8,
+    chain: crate::vm::EvalChain,
+    scopes: &[Value],
+    bound: &[(crate::js::ast::Name, u8, crate::js::ast::Name, usize)],
+) -> Vec<crate::js::ast::Name> {
+    let mut out: Vec<crate::js::ast::Name> = Vec::new();
+    if flags & EVAL_PRIVATE == 0 {
+        return out;
+    }
+    let mut add = |n: &str| {
+        if n.starts_with('#') && !out.iter().any(|o| &**o == n) {
+            out.push(n.into());
+        }
+    };
+    for (n, ..) in bound {
+        add(n);
+    }
+    for (i, &o) in scopes.iter().enumerate().take(chain.len as usize) {
+        if chain.kind(i) != 's' || !crate::props::is_object(o) {
+            continue;
+        }
+        for (key, _) in vm.own_keys(Obj::of(o)) {
+            if let Key::Name(atom) = key {
+                add(vm.atom_name(atom));
+            }
+        }
+    }
+    out
+}
+
 /// A direct `eval(source)` whose code sees the bindings around it as its
 /// own upvalues: `direct_eval`'s arguments, then the site's bindings
 /// function, its description (see `Gen::call`: the block-scoped count,
@@ -1242,6 +1284,8 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
                     None => ("%none".into(), 0, "".into(), 0),
                 })
                 .collect();
+            // (Its private names the site's, its own: kept by the site.)
+            let privates = eval_privates(vm, flags, chain, scopes, &bound);
             let mut module = crate::js::compile_direct_eval_source(
                 &text,
                 strict,
@@ -1252,6 +1296,7 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
                 &chain.text(),
                 false,
                 &bound,
+                &privates,
             )
             .map_err(eval_error)?;
             let own_strict = module.functions.get(module.script).is_some_and(|f| f.strict);

@@ -64,6 +64,10 @@ pub struct Program<'a> {
     /// Direct `eval`'s code in a class field's initializer (see
     /// `ast::EVAL_FIELD`).
     pub eval_field: bool,
+    /// Direct `eval`'s code seeing its caller's private names (see
+    /// `parse::EVAL_PRIVATES`; `ast::EVAL_PRIVATE`), which an `eval` in it
+    /// passes on.
+    pub eval_privates: bool,
     /// A lazily compiled function's: the upvalues that are an enclosing
     /// named function expression's own name (`asm::LazyFn::own_names`),
     /// parameters of the wrapper `js::compile_lazy` makes, but immutable.
@@ -288,6 +292,9 @@ pub struct Function<'a> {
     /// A class's constructor: 2 (a base class's), 3 (a derived class's);
     /// 0 otherwise.
     pub class_kind: u8,
+    /// A class static block's code (ECMA-262 15.7.1: [+Await], no
+    /// `return`, no `arguments`).
+    pub static_block: bool,
     /// It reads `new.target` (`%newtarget`, a variable it sets at entry;
     /// an arrow's is the enclosing function's).
     pub uses_new_target: bool,
@@ -382,6 +389,10 @@ pub const EVAL_LIVE_THIS: u8 = 32;
 /// (And the caller is a class field's initializer, or an arrow in one, or
 /// such code: no `arguments` in its code, PerformEval step 11.h.)
 pub const EVAL_FIELD: u8 = 64;
+/// (And the caller sees private names, a class's: its scope objects have
+/// a property for each, by its name `#x`, holding its symbol, the names
+/// the code may use, PerformEval's privateIdentifiers.)
+pub const EVAL_PRIVATE: u8 = 128;
 /// The binding a direct `eval` in a method sees the method's home object
 /// by (see `Parser::super_expr`).
 pub const EVAL_HOME_BINDING: &str = "%home";

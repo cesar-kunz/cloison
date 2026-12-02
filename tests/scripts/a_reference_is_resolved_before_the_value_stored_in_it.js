@@ -5,9 +5,11 @@
 // targets inside `with`, before the property's Get or the iterator's
 // step, and after a computed key's conversion (KeyedBindingInitialization,
 // IteratorBindingInitialization, and the assignment forms), and strict
-// code's store to a global that didn't exist before the value made it: a
-// ReferenceError, as one deleted meanwhile (SetMutableBinding).
-// expect: 2 global|2 global|3 global|3 global|{"a":4} global|6 global 5|7 1|key,x,get|ReferenceError number|ReferenceError
+// code's store to a global deleted meanwhile is a ReferenceError
+// (SetMutableBinding). Not one to a global that didn't exist before the
+// value made it, as in V8, SpiderMonkey and JSC: that check is
+// `--strict-global-check`'s (tests/cli.rs).
+// expect: 2 global|2 global|3 global|3 global|{"a":4} global|6 global 5|7 1|key,x,get|no error|ReferenceError
 
 var out = [];
 var x = "global";

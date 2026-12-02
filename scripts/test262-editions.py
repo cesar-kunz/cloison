@@ -7,7 +7,9 @@ tests must fail in their phase with their error, `async` ones must print
 `Test262:AsyncTestComplete`, `CanBlockIsFalse` ones run with `--no-block`.
 A module test runs as a module (`--module`),
 the harness a script before it (`--prelude`); every test's file is
-written next to it, where its fixtures are.
+written next to it, where its fixtures are. Every run passes
+`--strict-global-check` (see src/bin/cloison.rs), and the tests are read
+and written with their line terminators as they are (a CR is a test's).
 
 A test's edition is the latest of its features' (ES5 for one with none:
 test262 tags features from ES2015 on, mostly); a feature not in a
@@ -100,11 +102,11 @@ def harness(n):
 
 def run_once(src, strict, neg, is_async, test_dir, module=None, flags=()):
     n = os.path.join(test_dir, f'__t262_{uuid.uuid4().hex}.js')
-    with open(n, 'w') as f:
+    with open(n, 'w', newline='') as f:
         f.write(('"use strict";\n' if strict else '') + src)
     try:
         nb = ['--no-block'] if 'CanBlockIsFalse' in flags else []
-        cmd = [CLOISON] + nb + (['--prelude', n, '--module', module] if module else [n])
+        cmd = [CLOISON, '--strict-global-check'] + nb + (['--prelude', n, '--module', module] if module else [n])
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         out = (r.stderr or '') + (r.stdout or '')
         if r.returncode < 0:
@@ -130,7 +132,7 @@ def run_once(src, strict, neg, is_async, test_dir, module=None, flags=()):
         os.unlink(n)
 
 def run(p):
-    s = open(p, encoding='utf8', errors='replace').read()
+    s = open(p, encoding='utf8', errors='replace', newline='').read()
     ft, fl, inc, neg = meta(s)
     ed = edition(ft)
     is_async = 'async' in fl

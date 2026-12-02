@@ -11,6 +11,11 @@
 //! `--no-block`: `Atomics.wait` throws rather than block the main agent
 //! (test262's `CanBlockIsFalse`).
 //!
+//! `--strict-global-check`: strict code's store to an undeclared global
+//! throws if the global didn't exist before the value stored ran, as
+//! ECMA-262 says and no engine does (see `js::set_global_store_check`);
+//! test262's runs pass it.
+//!
 //! `CLOISON_TIME` set: also prints, to stderr, the milliseconds from compiling
 //! to completion (wall clock; process startup excluded, as V8's in-process
 //! timings exclude Node's: see `scripts/tiers.sh`).
@@ -109,6 +114,10 @@ fn main() -> ExitCode {
                 no_block = true;
                 args.remove(0);
             }
+            "--strict-global-check" => {
+                cloison::js::set_global_store_check(true);
+                args.remove(0);
+            }
             "--array-density" if args.len() > 2 => {
                 let Some(d) = cloison::far::Density::parse(&args[1]) else {
                     eprintln!("--array-density: D[,D'[,W[,P]]], fractions (1/8, 0.125) and bytes (64k, 1m, inf)");
@@ -125,7 +134,7 @@ fn main() -> ExitCode {
         [flag, p] if flag == "--dump" => (true, p),
         _ => {
             eprintln!(
-                "usage: cloison [--dump] FILE.js|FILE.asm\n       cloison [--prelude SCRIPT] [--module] [--no-block] [--array-density D[,D'[,W[,P]]]] FILE"
+                "usage: cloison [--dump] FILE.js|FILE.asm\n       cloison [--prelude SCRIPT] [--module] [--no-block] [--strict-global-check] [--array-density D[,D'[,W[,P]]]] FILE"
             );
             return ExitCode::from(2);
         }

@@ -288,6 +288,122 @@ fn prints_in_both_modes(test: &str, src: &str, env: &[(&str, &str)], expected: &
     }
 }
 
+/// `--strict-global-check`: strict code's store to a global that didn't
+/// exist before the value stored made it is a ReferenceError (ECMA-262
+/// 13.15.2, PutValue of a reference unresolvable when made; test262's
+/// `identifier-resolution/assign-to-global-undefined.js`), compiled or
+/// not; without it the store succeeds, as in V8, SpiderMonkey and JSC.
+/// A script's `var` over a configurable property that existed before is
+/// checked too (deleted, it's gone), and so are a destructuring's targets,
+/// resolved before the getter, step or default that makes them (13.15.5.5,
+/// 13.15.5.6, 14.3.3.3: the reference first).
+#[test]
+fn the_strict_global_check_resolves_before_the_value() {
+    let plain = r#"
+        var out = [];
+        for (var i = 0; i < 3; i++) {
+          try {
+            (0, eval)('"use strict"; undeclared' + i + ' = (this.undeclared' + i + ' = 5);');
+            out.push("no error");
+          } catch (e) {
+            out.push(e.name + " " + typeof globalThis["undeclared" + i]);
+          }
+        }
+        globalThis.declared = 0;
+        (0, eval)('"use strict"; function f(v) { declared = v + 0; } f(1); f(2);');
+        print(out.join("|") + " " + declared);
+    "#;
+    // (Each script run in the realm of the one before; `name: error value`.)
+    let scripts = r#"
+        var out = [];
+        function t(name, g, src) {
+          try {
+            $262.evalScript('"use strict"; ' + src);
+            out.push(name + ": none " + globalThis[g]);
+          } catch (e) {
+            out.push(name + ": " + e.name + " " + globalThis[g]);
+          }
+        }
+        var it = "{ [Symbol.iterator]() { return { next() { globalThis.NAME = 1; return { value: 2, done: false }; }, return() { return {}; } }; } }";
+        globalThis.v0 = 0;
+        globalThis.v1 = 0;
+        globalThis.v2 = 0;
+        globalThis.v3 = 0;
+        t("var", "v0", 'var v0; delete globalThis.v0; v0 = (globalThis.v0 = 1);');
+        t("var init", "v1", 'delete globalThis.v1; var v1 = (globalThis.v1 = 1);');
+        t("var pattern", "v2", 'delete globalThis.v2; var { p: v2 } = { get p() { globalThis.v2 = 1; return 2; } };');
+        t("for var pattern", "v3", 'delete globalThis.v3; for (var [v3] of [' + it.replace("NAME", "v3") + ']) {}');
+        t("object", "m1", '({ p: m1 } = { get p() { globalThis.m1 = 1; return 2; } });');
+        t("default", "m2", '({ p: m2 = (globalThis.m2 = 1, 2) } = {});');
+        t("shorthand", "m3", '({ m3 = (globalThis.m3 = 1, 2) } = {});');
+        t("object rest", "m4", '({ ...m4 } = new Proxy({}, { ownKeys() { globalThis.m4 = 1; return []; } }));');
+        t("array", "m5", '[m5] = ' + it.replace("NAME", "m5") + ';');
+        t("array default", "m6", '[m6 = (globalThis.m6 = 1, 2)] = [];');
+        t("array rest", "m7", '[...m7] = { [Symbol.iterator]() { return { next() { globalThis.m7 = 1; return { done: true }; } }; } };');
+        t("nested", "m8", '({ a: [{ b: m8 }] } = { a: [{ get b() { globalThis.m8 = 1; return 2; } }] });');
+        t("for of", "m9", 'for ({ p: m9 } of [{ get p() { globalThis.m9 = 1; return 2; } }]) {}');
+        t("for in", "m10", 'Object.defineProperty(String.prototype, "p", { get() { globalThis.m10 = 1; return 2; }, configurable: true }); try { for ({ p: m10 } in { a: 0 }) {} } finally { delete String.prototype.p; }');
+        $262.evalScript('"use strict"; let l = 0; var w; ({ p: w } = { p: 4 }); [w, l] = [5, 6];');
+        print(out.join("|") + "|declared " + w);
+    "#;
+    let on = |n: &str| format!("{n}: ReferenceError 1");
+    let off = |n: &str, v: &str| format!("{n}: none {v}");
+    let names = [
+        "var",
+        "var init",
+        "var pattern",
+        "for var pattern",
+        "object",
+        "default",
+        "shorthand",
+        "object rest",
+        "array",
+        "array default",
+        "array rest",
+        "nested",
+        "for of",
+        "for in",
+    ];
+    let checked = names.iter().map(|n| on(n)).collect::<Vec<_>>().join("|") + "|declared 5";
+    let unchecked = names
+        .iter()
+        .map(|&n| match n {
+            "var" | "var init" => off(n, "1"),
+            "object rest" => off(n, "[object Object]"),
+            "array rest" => off(n, ""),
+            _ => off(n, "2"),
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+        + "|declared 5";
+    for (src, flag, expected) in [
+        (plain, true, "ReferenceError number|ReferenceError number|ReferenceError number 2".to_string()),
+        (plain, false, "no error|no error|no error 2".to_string()),
+        (scripts, true, checked),
+        (scripts, false, unchecked),
+    ] {
+        for no_jit in [false, true] {
+            let path = std::env::temp_dir().join(format!("cloison-cli-strict-global-{}.js", std::process::id()));
+            std::fs::write(&path, src).unwrap();
+            let mut c = Command::new(env!("CARGO_BIN_EXE_cloison"));
+            if flag {
+                c.arg("--strict-global-check");
+            }
+            c.arg(&path);
+            if no_jit {
+                c.env("CLOISON_NO_JIT", "1");
+            }
+            let out = c.output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("{expected}\nundefined\n"),
+                "flag {flag}, no JIT {no_jit}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
 /// A view's constructor reads its buffer's length seq-cst: once it has
 /// seen another agent's grow of `sab2`, that agent's grow of `sab1` before
 /// reaches `sab1`'s views too, an element past the old length included

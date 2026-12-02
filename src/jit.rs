@@ -11707,6 +11707,11 @@ pub(crate) struct CallSite {
     /// entered from it only if it reads no other at entry (see
     /// [`CallSite::dispatched`]).
     sets: RegSet,
+    /// The call's receiver is an object at the call: proven, or guarded
+    /// for the callee bound (see [`Lowering::guard_this`]). Another callee
+    /// that would box it is entered only then (see
+    /// [`CallSite::dispatched`]).
+    this_object: bool,
 }
 
 /// A direct call site whose callee varies (gbemu's `OPCODE[op](this)`,
@@ -11928,8 +11933,13 @@ impl CallSite {
         let live = unsafe { (*self.vm).jit_caches.entry_live(callee) };
         let nparams = callee.live().nparams as usize;
         let strict = |c: *const crate::vm::Code| c.live().strict;
+        // (Nor a sloppy callee reading `this` that would get a primitive
+        // receiver unboxed: the site's receiver was only guarded to be an
+        // object if the callee bound boxed it.)
+        let reads_this = live.first() == Some(&true);
         if live.iter().enumerate().any(|(r, &l)| l && (!rs_has(&self.sets, r) || (r > nparams && r <= self.argc)))
-            || (self.op == Op::CallUndefined && live.first() == Some(&true) && strict(callee) != strict(self.callee))
+            || (self.op == Op::CallUndefined && reads_this && strict(callee) != strict(self.callee))
+            || (self.op == Op::Call && reads_this && !strict(callee) && !self.this_object)
         {
             return self;
         }
@@ -15485,6 +15495,7 @@ impl Lowering<'_> {
             dispatch: None,
             wait_hot: false,
             sets: [0; 4],
+            this_object: false,
         }
     }
 
@@ -15535,12 +15546,14 @@ impl Lowering<'_> {
         let mut direct = self.direct_target(&i, fo, &mut site) && i.imm as u32 <= site.nparams;
         // (Through the runtime, which boxes it, once a primitive `this` has
         // left at the guard too often.)
-        if direct && self.boxes_this(&i, fo) && !self.receiver_is_object(frame, &i) {
+        site.this_object = self.receiver_is_object(frame, &i);
+        if direct && self.boxes_this(&i, fo) && !site.this_object {
             let code = self.out.frames[frame].code;
             if (self.state.callee_exits.get(&(code as usize, i.pc))).is_some_and(|&n| n >= MAX_PROPERTY_EXITS) {
                 direct = false;
             } else {
                 self.guard_this(frame, &i, fo);
+                site.this_object = true;
             }
         }
         let proven = direct && (guarded || self.proven_callee(frame, i.reg, fo));

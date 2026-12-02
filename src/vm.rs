@@ -6391,7 +6391,22 @@ impl Vm {
                             Value::UNDEFINED
                         });
                     }
-                    c if c.no_elements() => return Ok(Value::UNDEFINED),
+                    Class::Proxy => return Ok(Value::UNDEFINED),
+                    // (Their `elems` word is theirs: an index key is a
+                    // named property, `SPARSE`; see `Vm::own_property`.)
+                    c if c.no_elements() => {
+                        if o.flags() & crate::object::SPARSE != 0
+                            && let Some(v) = self.sparse_get(o, i, obj)?
+                        {
+                            return Ok(v);
+                        }
+                        let proto = o.shape().live().proto;
+                        if !proto.is_cell() {
+                            return Ok(Value::UNDEFINED);
+                        }
+                        o = Obj::of(proto);
+                        continue;
+                    }
                     _ => {}
                 }
                 if i < o.elems_len() && o.class() != Class::String {
@@ -6534,7 +6549,6 @@ impl Vm {
                     self.store_failed = true;
                     return Ok(());
                 }
-                c if c.no_elements() => return Ok(()),
                 Class::TypedArray => {
                     // (An immutable buffer's element can't be set.)
                     if crate::typed::is_immutable_view(o) {
@@ -6564,7 +6578,9 @@ impl Vm {
             }
             // Far past the elements of an object that isn't an array (a
             // map keyed by numbers): a named property, not as many holes.
-            if o.class() != Class::Array && self.sparse_key(o, i) {
+            // (So is any index key of an object whose `elems` word is its
+            // own: see `Vm::own_property`.)
+            if o.class() != Class::Array && (o.class().no_elements() || self.sparse_key(o, i)) {
                 o.set_flags(o.flags() | crate::object::SPARSE);
                 let a = self.intern_name(&i.to_string());
                 return self.set(obj, a, value);

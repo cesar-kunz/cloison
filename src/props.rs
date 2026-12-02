@@ -438,7 +438,16 @@ impl Vm {
                                 Desc::data(kind.load(o.elems().cast(), i as usize), mutable, true, mutable)
                             });
                         }
-                        c if c.no_elements() => return None,
+                        // (Their `elems` word is theirs: an index key is a
+                        // named property, `SPARSE`, kept as an ordinary
+                        // object's is, §10.1.)
+                        c if c.no_elements() => {
+                            if flags & SPARSE == 0 {
+                                return None;
+                            }
+                            let a = self.intern_name(&i.to_string());
+                            return self.own_named(o, a);
+                        }
                         _ => {}
                     }
                     if Self::has_element(o, i) {
@@ -949,7 +958,18 @@ impl Vm {
                     }
                     match class {
                         Class::String => return Ok(false),
-                        c if c.no_elements() => return Ok(false),
+                        // (A named property: see `own_property`.)
+                        c if c.no_elements() => {
+                            if o.flags() & crate::object::PROTOTYPE != 0
+                                && (full.is_accessor() || full.writable == Some(false))
+                            {
+                                self.protect_indices();
+                            }
+                            o.set_flags(o.flags() | SPARSE);
+                            let a = self.intern_name(&i.to_string());
+                            self.store_named(o, a, full);
+                            return Ok(true);
+                        }
                         // (An immutable buffer's element: what validating it
                         // against its current one let through changes nothing.)
                         Class::TypedArray if crate::typed::is_immutable_view(o) => {
@@ -1212,7 +1232,14 @@ impl Vm {
                     Class::TypedArray => {
                         return i as usize >= crate::typed::ta_length(o).unwrap_or(0);
                     }
-                    c if c.no_elements() => return true,
+                    // (A named property: see `own_property`.)
+                    c if c.no_elements() => {
+                        if o.flags() & SPARSE == 0 {
+                            return true;
+                        }
+                        let a = self.intern_name(&i.to_string());
+                        return self.delete_named(o, a);
+                    }
                     _ => {}
                 }
                 if i < o.elems_len() && Self::has_element(o, i) {

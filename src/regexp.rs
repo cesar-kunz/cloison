@@ -1395,20 +1395,22 @@ fn group_name_at(c: &[char], mut i: usize) -> Option<(String, usize)> {
 
 /// Whether `c` has Unicode property `name` (one of `unicode_props`').
 fn has_property(name: &str, c: char) -> bool {
+    property_set(name).is_some_and(|set| in_set(set, c))
+}
+
+/// The code points of Unicode property `name` (one of `unicode_props`'),
+/// as sorted inclusive ranges.
+pub(crate) fn property_set(name: &str) -> Option<&'static [(u32, u32)]> {
     let names = &crate::unicode_props::NAMES;
-    let Ok(k) = names.binary_search_by(|(n, _)| (*n).cmp(name)) else { return false };
-    let set = crate::unicode_props::SETS[names[k].1 as usize];
+    let k = names.binary_search_by(|(n, _)| (*n).cmp(name)).ok()?;
+    Some(crate::unicode_props::SETS[names[k].1 as usize])
+}
+
+/// Whether `c` is in `set`, sorted inclusive ranges.
+pub(crate) fn in_set(set: &[(u32, u32)], c: char) -> bool {
     let c = c as u32;
-    set.binary_search_by(|&(lo, hi)| {
-        if hi < c {
-            std::cmp::Ordering::Less
-        } else if lo > c {
-            std::cmp::Ordering::Greater
-        } else {
-            std::cmp::Ordering::Equal
-        }
-    })
-    .is_ok()
+    let k = set.partition_point(|&(_, hi)| hi < c);
+    set.get(k).is_some_and(|&(lo, _)| lo <= c)
 }
 
 /// Whether pattern `c` has a modifier group that sets or clears `i`

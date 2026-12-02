@@ -346,6 +346,17 @@ fn pack(s: &[u8]) -> u128 {
     s.iter().enumerate().fold(0, |v, (k, &c)| v | (c as u128) << (8 * k))
 }
 
+/// Punctuator `p` [`pack`]ed, as [`puncts`] has it (a constant).
+const fn packed(p: &str) -> u32 {
+    let b = p.as_bytes();
+    let (mut v, mut k) = (0, 0);
+    while k < b.len() {
+        v |= (b[k] as u32) << (8 * k);
+        k += 1;
+    }
+    v
+}
+
 /// The punctuators beginning with byte `c`, longest first (as in
 /// [`PUNCTS`]): each [`pack`]ed, with the mask of its bytes.
 fn puncts(c: u8) -> &'static [(u32, u32, &'static str)] {
@@ -562,7 +573,7 @@ pub fn lex_source(src: &Source, module: bool) -> Result<Vec<Token>, Error> {
                 let w: &str = word.leak();
                 Tok::Ident(names.entry(w).or_insert_with(|| w.into()).clone())
             }
-        } else if let Some(&(_, _, p)) = {
+        } else if let Some(&(v, _, p)) = {
             let next = match b.get(i..i + 4) {
                 Some(w) => u32::from_le_bytes(w.try_into().unwrap()),
                 None => pack(&b[i..]) as u32,
@@ -570,9 +581,14 @@ pub fn lex_source(src: &Source, module: bool) -> Result<Vec<Token>, Error> {
             puncts(c).iter().find(|&&(v, mask, _)| next & mask == v)
         } {
             // (`a?.5:b` is a conditional.)
-            let p = if p == "?." && b.get(i + 2).is_some_and(u8::is_ascii_digit) { "?" } else { p };
+            // (Told apart by their packed bytes `v`: no string compares.)
+            let (v, p) = if v == packed("?.") && b.get(i + 2).is_some_and(u8::is_ascii_digit) {
+                (packed("?"), "?")
+            } else {
+                (v, p)
+            };
             i += p.len();
-            if p == "{" {
+            if v == packed("{") {
                 let expression = match toks.last().map(|t: &Token| &t.tok) {
                     None => false,
                     // A function expression's body (`(function () {}) / 1`).
@@ -597,13 +613,13 @@ pub fn lex_source(src: &Source, module: bool) -> Result<Vec<Token>, Error> {
                     _ => false,
                 };
                 braces.push(expression as u8);
-            } else if p == "}" {
+            } else if v == packed("}") {
                 closed_expression = braces.pop() == Some(1);
-            } else if p == "(" {
+            } else if v == packed("(") {
                 parens.push(toks.len());
-            } else if p == ")" {
+            } else if v == packed(")") {
                 closed_paren = parens.pop().unwrap_or(usize::MAX);
-            } else if p == "=>"
+            } else if v == packed("=>")
                 && !newline
                 && toks.last().is_some_and(|t: &Token| t.tok == Tok::Punct(")"))
                 && closed_paren != usize::MAX
@@ -794,22 +810,28 @@ fn keyword(b: &[u8], i: usize, n: usize) -> Option<&'static str> {
     first.iter().find(|&&(len, v, _)| len == n && v == w).map(|&(.., k)| k)
 }
 
+/// The code points of Unicode's ID_Start and ID_Continue (the tables
+/// regexp property escapes use, `\p{ID_Start}`).
+static ID_START: std::sync::LazyLock<&[(u32, u32)]> =
+    std::sync::LazyLock::new(|| crate::regexp::property_set("ID_Start").expect("ID_Start is generated"));
+static ID_CONTINUE: std::sync::LazyLock<&[(u32, u32)]> =
+    std::sync::LazyLock::new(|| crate::regexp::property_set("ID_Continue").expect("ID_Continue is generated"));
+
+/// IdentifierStartChar (§12.7):UnicodeIDStart (the code points of
+/// Unicode's ID_Start), `$` or `_`. ASCII is decided here; the rest by
+/// the Unicode Character Database's table, so that a Pattern_Syntax
+/// letter (U+2E2F) is left out and every ID_Start one is in.
+#[inline(never)]
 fn is_ident_start(c: char) -> bool {
-    c.is_alphabetic() || c == '_' || c == '$' || is_other_id_start(c)
+    if c.is_ascii() { c.is_ascii_alphabetic() || c == '_' || c == '$' } else { is_unicode_id_start(c) }
 }
 
-/// Unicode's Other_ID_Start and Other_ID_Continue characters, which
-/// `char::is_alphanumeric` leaves out.
-fn is_other_id_start(c: char) -> bool {
-    matches!(c, '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}')
-}
-
-fn is_other_id_continue(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00B7}' | '\u{0387}' | '\u{1369}'
-            ..='\u{1371}' | '\u{19DA}' | '\u{200C}' | '\u{200D}' | '\u{30FB}' | '\u{FF65}'
-    ) || matches!(unicode_general_category(c), Some("Mn" | "Mc" | "Nd" | "Pc"))
+/// A non-ASCII `c`'s [`is_ident_start`], kept out of the lexer's loop
+/// (ASCII never looks the tables up).
+#[cold]
+#[inline(never)]
+fn is_unicode_id_start(c: char) -> bool {
+    crate::regexp::in_set(&ID_START, c)
 }
 
 /// Whether `c` is Unicode whitespace as JavaScript has it (`Zs`, tab,
@@ -820,26 +842,6 @@ fn is_space_char(c: char) -> bool {
         '\t' | '\u{0B}' | '\u{0C}' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
             ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}'
     )
-}
-
-/// A rough general category for the combining marks and connectors
-/// identifiers may continue with (the ranges `char` doesn't classify).
-fn unicode_general_category(c: char) -> Option<&'static str> {
-    let u = c as u32;
-    if matches!(u, 0x0300..=0x036F | 0x0483..=0x0487 | 0x0591..=0x05BD | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20F0 | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F)
-    {
-        return Some("Mn");
-    }
-    if matches!(u, 0x0903 | 0x093B | 0x093E..=0x0940 | 0x0949..=0x094C | 0x094E | 0x094F) {
-        return Some("Mc");
-    }
-    if matches!(u, 0x203F | 0x2040 | 0x2054 | 0xFE33 | 0xFE34 | 0xFE4D..=0xFE4F | 0xFF3F) {
-        return Some("Pc");
-    }
-    if c.is_ascii_digit() {
-        return Some("Nd");
-    }
-    None
 }
 
 /// An identifier with `\uXXXX` or `\u{X…}` escapes at the start of `s`:
@@ -888,8 +890,18 @@ fn is_ascii_ident_part(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
 }
 
+/// IdentifierPartChar (§12.7): UnicodeIDContinue (the code points of
+/// Unicode's ID_Continue), `$`, ZWNJ or ZWJ (`_` is ID_Continue).
+#[inline(never)]
 fn is_ident_part(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$' || is_other_id_start(c) || is_other_id_continue(c)
+    if c.is_ascii() { is_ascii_ident_part(c as u8) } else { is_unicode_id_part(c) }
+}
+
+/// A non-ASCII `c`'s [`is_ident_part`], kept out of the lexer's loop.
+#[cold]
+#[inline(never)]
+fn is_unicode_id_part(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}') || crate::regexp::in_set(&ID_CONTINUE, c)
 }
 
 /// A numeric literal at the start of `s`: its value and length.

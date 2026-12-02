@@ -381,7 +381,9 @@ pub(crate) fn intrinsic<T>(vm: &mut Vm, r: u32, f: impl FnOnce(&Vm) -> T) -> T {
 /// GetFunctionRealm(f): the realm of function `f` (a bound function's,
 /// a proxy's target's); the current one for anything else.
 pub(crate) fn function_realm(vm: &mut Vm, f: Value) -> Result<u32> {
-    if vm.realms.is_empty() {
+    // (One realm: the walk only for a revoked proxy's TypeError, step
+    // 4.a.)
+    if vm.realms.is_empty() && !vm.proxies_exist {
         return Ok(vm.realm);
     }
     // (A loop down a chain of bound functions and proxies, as long as
@@ -444,7 +446,7 @@ pub(crate) fn default_proto(vm: &mut Vm, c: Value, default: Value) -> Result<Fre
 }
 
 fn default_proto_raw(vm: &mut Vm, c: Value, default: Value) -> Result<Value> {
-    if vm.realms.is_empty() {
+    if vm.realms.is_empty() && !vm.proxies_exist {
         return Ok(default);
     }
     let r = function_realm(vm, c)?;
@@ -457,6 +459,13 @@ pub(crate) fn host_create_realm(vm: &mut Vm, _: Value, _: Args<'_>) -> Result<Va
     let a = vm.intern_name("$262");
     let g = intrinsic(vm, r, |vm| vm.global);
     vm.get(object_value(g), a)
+}
+
+/// Whether `o` is some realm's `%Object.prototype%`, an immutable
+/// prototype exotic object (§10.4.7).
+pub(crate) fn is_object_prototype(vm: &Vm, o: *mut crate::object::Object) -> bool {
+    o == vm.object_prototype
+        || vm.realms.iter().enumerate().any(|(i, r)| i != vm.realm as usize && r.object_prototype == o)
 }
 
 #[cfg(test)]

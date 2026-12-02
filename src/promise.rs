@@ -106,6 +106,13 @@ pub(crate) fn install(vm: &mut Vm) {
     let aep = vm.mu().new_plain(ep).raw_obj();
     let ac = vm.define_native(g, "AggregateError", aggregate_error_ctor, 2, any, true);
     link_constructor(vm, ac, aep.v());
+    // (Its prototype is `Error`, as the other kinds', §20.5.7.2.)
+    let a_constructor = vm.intern_name("constructor");
+    if let Some(error) =
+        vm.own_property(vm.error_prototypes[0], crate::vm::Key::Name(a_constructor)).and_then(|d| d.value)
+    {
+        vm.set_prototype_of(ac, error);
+    }
     let (a_name, a_message) = (vm.intern_name("name"), vm.intern_name("message"));
     let name = string(vm, "AggregateError");
     vm.add_property_with(aep.v(), a_name, name, DONT_ENUM);

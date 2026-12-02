@@ -979,6 +979,11 @@ fn walk_prototype_raw(vm: &mut Vm, o: Obj, hops: &mut u32) -> Result<Value> {
 /// `o.[[SetPrototypeOf]](proto)`: whether it was set.
 pub(crate) fn set_prototype_of(vm: &mut Vm, o: Obj, proto: Value) -> Result<bool> {
     if !is_proxy(vm, o) {
+        // §10.4.7.1: `%Object.prototype%`'s [[SetPrototypeOf]] is
+        // SetImmutablePrototype, true only for the value it has (null).
+        if !proto.is_null() && o.shape().live().proto.is_null() && crate::realm::is_object_prototype(vm, o.ptr()) {
+            return Ok(false);
+        }
         return Ok(vm.set_prototype_of(o, proto));
     }
     let (t, h, f) = trap_of(vm, o, "setPrototypeOf")?;

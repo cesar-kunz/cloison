@@ -334,10 +334,12 @@ define_ops! {
     /// inline-cache slot names (a script's top-level `let`, `const` or
     /// class) to `acc`.
     InitGlobal(Ic),
-    /// The `var` of Annex B's function in a block of a script or `eval`
-    /// (B.3.2.2, B.3.2.3): its value at the start of the code, `undefined`
-    /// unless a global of the name exists (`LdaGlobalInsideTypeof` then
-    /// `StaGlobal`), but nothing if the global scope has a block-scoped
+    /// A script's `var`, or that of Annex B's function in a block of a
+    /// script or `eval` (B.3.2.2, B.3.2.3): its value at the start of the
+    /// code, `undefined` unless a global of the name exists
+    /// (`LdaGlobalInsideTypeof` then `StaGlobal`, but a read-only one's
+    /// store failing silently, in strict code too: CreateGlobalVarBinding,
+    /// ES2026 9.1.1.4.17), and nothing if the global scope has a block-scoped
     /// binding of the name, or the global object can't take it: then no
     /// such `var` was made (see `Vm::annex_b_skipped`), nor do the
     /// function's stores (see `intrinsics::annex_b_skipped`).

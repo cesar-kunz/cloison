@@ -65,6 +65,7 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("with_has", with_has),
     ("with_has_again", with_has_again),
     ("throw_not_defined", throw_not_defined),
+    ("global_resolvable", global_resolvable),
     ("scope_delete", scope_delete),
     ("map_arguments_to_scope", map_arguments_to_scope),
     ("scope_var", scope_var),
@@ -1113,9 +1114,11 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
             (code, own_strict, declared, annex_b, kept)
         }
     };
-    // (In parameters' defaults, a `var arguments` is an error.)
-    if a.get(5) == Some(&Value::TRUE) && !own_strict && declared.iter().any(|&n| vm.atom_name(n) == "arguments") {
-        return Err(Error("SyntaxError: 'arguments' declared by eval in a parameter expression".into(), None, 0));
+    // (In parameter expressions, a `var` by a parameter's name, or
+    // `arguments`, is an error.)
+    let params = eval_param_names(vm, a[5]);
+    if !own_strict {
+        param_clash(vm, &params, declared.iter().copied().filter(|n| !annex_b.contains(n)))?;
     }
     let sc_local = Scope::new(vm);
     let local = vm.mu().new_plain(Value::NULL).root(&sc_local);
@@ -1127,8 +1130,11 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
     // B's of a function in a block, not made then: see `eval_annex_b`.)
     let inner: Vec<Value> =
         if target == decl && !declared.is_empty() { inner_scopes(chain, scopes) } else { Vec::new() };
-    let blocked: Vec<_> =
-        annex_b.iter().copied().filter(|&n| inner.iter().any(|&s| annex_b_blocked(vm, s, Key::Name(n)))).collect();
+    let blocked: Vec<_> = annex_b
+        .iter()
+        .copied()
+        .filter(|&n| params.contains(&n) || inner.iter().any(|&s| annex_b_blocked(vm, s, Key::Name(n))))
+        .collect();
     for &n in declared.iter().filter(|n| !annex_b.contains(n)) {
         for &s in &inner {
             let kind = binding_kind(vm, s, Key::Name(n)).unwrap_or(0);
@@ -1167,7 +1173,53 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
     }
     let fenv = if crate::props::is_object(decl) { decl } else { local.v() };
     let envs = [Value::UNDEFINED, local.v(), fenv].into_iter().chain(scopes.iter().copied());
-    vm.with_eval_envs(envs, |vm| crate::interp::run_script_with(vm, code, this, kept, std::ptr::null_mut()))
+    // (Strict code's `var`s its own varEnv's, inside the parameters':
+    // none blocked for its nested `eval`s.)
+    let blocked = if own_strict { Vec::new() } else { params };
+    let outer = std::mem::replace(&mut vm.eval_params_blocked, blocked);
+    let r = vm.with_eval_envs(envs, |vm| crate::interp::run_script_with(vm, code, this, kept, std::ptr::null_mut()));
+    vm.eval_params_blocked = outer;
+    r
+}
+
+/// The names a sloppy direct `eval`'s code in parameter expressions may
+/// not declare a `var` by (`a[5]` of [`direct_eval`], separated by
+/// spaces, see `Gen::call`): its function's parameters', and its
+/// `arguments`, bound in an environment between the code's and its
+/// varEnv (ES2026 10.2.11 FunctionDeclarationInstantiation, with
+/// parameter expressions). In an `eval`'s code outside its functions
+/// (`true`), that `eval`'s, [`Vm::eval_params_blocked`] while its code
+/// runs: a nested `eval`'s varEnv is the same, past the same parameters
+/// (ES2026 19.2.1.3 step 3.d). None elsewhere (`false`).
+fn eval_param_names(vm: &mut Vm, names: Value) -> Vec<crate::object::Atom> {
+    if names == Value::TRUE {
+        return vm.eval_params_blocked.clone();
+    }
+    let Some(u) = crate::vm::string_units(names) else {
+        return Vec::new();
+    };
+    let names = String::from_utf16_lossy(u);
+    names.split(' ').filter(|n| !n.is_empty()).map(|n| vm.intern_name(n)).collect()
+}
+
+/// A SyntaxError if one of `declared`, the `var`s (and functions) of a
+/// direct `eval`'s code, is one of `params` ([`eval_param_names`]): a
+/// binding between the code and its varEnv has the name (ES2026
+/// 19.2.1.3 EvalDeclarationInstantiation step 3.d).
+fn param_clash(
+    vm: &mut Vm,
+    params: &[crate::object::Atom],
+    mut declared: impl Iterator<Item = crate::object::Atom>,
+) -> Result<()> {
+    match declared.find(|n| params.contains(n)) {
+        Some(n) if vm.atom_name(n) == "arguments" => {
+            Err(Error("SyntaxError: 'arguments' declared by eval in a parameter expression".into(), None, 0))
+        }
+        Some(n) => {
+            Err(Error(format!("SyntaxError: Identifier '{}' has already been declared", vm.atom_name(n)), None, 0))
+        }
+        None => Ok(()),
+    }
 }
 
 /// The scopes a direct `eval`'s `shape` (`a[2]`, see [`direct_eval`])
@@ -1262,7 +1314,7 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
         return eval_through_scope(vm, a, carrier, site);
     }
     let chain = eval_shape(a[2])?;
-    let params = a.get(5) == Some(&Value::TRUE);
+    let params = a[5] != Value::FALSE;
     let site_number = number.as_number().unwrap_or(0.0) as u64;
     let place = crate::vm::EvalPlace::Bound { strict, chain, site: site_number, params };
     let hash = Vm::eval_hash(u, place);
@@ -1272,6 +1324,8 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
             let source: Box<[u16]> = u.into();
             let text = crate::js::lex::Source::from_units(u);
             let (_, nups, bindings) = site_bindings(site);
+            let in_params: Vec<String> =
+                eval_param_names(vm, a[5]).iter().map(|&n| vm.atom_name(n).to_string()).collect();
             let bound: Vec<(crate::js::ast::Name, u8, crate::js::ast::Name, usize)> = (0..nups)
                 .map(|k| match bindings.iter().find(|b| b.2 == Some(k)) {
                     Some((name, kind, _, key, at)) => (name.as_str().into(), *kind as u8, key.as_str().into(), *at),
@@ -1295,29 +1349,28 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
             .map_err(eval_error)?;
             let own_strict = module.functions.get(module.script).is_some_and(|f| f.strict);
             // (Not Annex B's `var` of a function in a block by a
-            // block-scoped binding's name, but a catch parameter's: see
+            // block-scoped binding's name, but a catch parameter's, nor
+            // by a parameter's in parameter expressions: see
             // `eval_annex_b`.)
             let blocked = |n: &str| {
                 module.annex_b.iter().any(|b| b == n)
-                    && bindings.iter().any(|(b, kind, ..)| {
-                        b == n && kind & EVAL_BLOCK_SCOPED as i32 != 0 && kind & EVAL_CATCH as i32 == 0
-                    })
+                    && (in_params.iter().any(|p| p == n)
+                        || bindings.iter().any(|(b, kind, ..)| {
+                            b == n && kind & EVAL_BLOCK_SCOPED as i32 != 0 && kind & EVAL_CATCH as i32 == 0
+                        }))
             };
             let declared: std::rc::Rc<[crate::object::Atom]> =
                 module.declared.iter().filter(|n| !blocked(n)).map(|n| vm.intern_name(n)).collect();
             module.declared.clear();
-            // (In parameters' defaults, a `var arguments` is an error; a
-            // `var` by a block-scoped binding's name, but a catch
-            // parameter's, is: not Annex B's.)
+            // (In parameter expressions, a `var` by a parameter's name, or
+            // `arguments`, is an error; a `var` by a block-scoped
+            // binding's name, but a catch parameter's, is: not Annex B's.)
+            if !own_strict {
+                let params = eval_param_names(vm, a[5]);
+                param_clash(vm, &params, declared.iter().copied())?;
+            }
             for &n in declared.iter().filter(|_| !own_strict) {
                 let name = vm.atom_name(n);
-                if params && name == "arguments" {
-                    return Err(Error(
-                        "SyntaxError: 'arguments' declared by eval in a parameter expression".into(),
-                        None,
-                        0,
-                    ));
-                }
                 if !module.annex_b.iter().any(|b| *b == name)
                     && bindings.iter().any(|(b, kind, ..)| {
                         b == name && kind & EVAL_BLOCK_SCOPED as i32 != 0 && kind & EVAL_CATCH as i32 == 0
@@ -1358,7 +1411,11 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     }
     let fenv = if crate::props::is_object(decl) { decl } else { local };
     let envs = [Value::UNDEFINED, local, fenv].into_iter().chain(scopes.iter().copied());
-    vm.with_eval_envs(envs, |vm| crate::interp::run_script_with(vm, code, this, kept, Obj::of(carrier).ptr()))
+    let params = if own_strict { Vec::new() } else { eval_param_names(vm, a[5]) };
+    let outer = std::mem::replace(&mut vm.eval_params_blocked, params);
+    let r = vm.with_eval_envs(envs, |vm| crate::interp::run_script_with(vm, code, this, kept, Obj::of(carrier).ptr()));
+    vm.eval_params_blocked = outer;
+    r
 }
 
 /// A direct `eval` site's binding (see [`site_bindings`]): its name, kind,
@@ -1787,6 +1844,16 @@ fn delegate_done(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     let a_done = vm.intern_name("done");
     let d = vm.get_atom_b(a[0], a_done)?;
     Ok(Value::from_bool(crate::interp::to_boolean(d.peek())))
+}
+
+/// Whether global `[name]` is resolvable: a binding of the global
+/// scope's, or a property of the global object (HasBinding of the global
+/// Environment Record, which a proxy on its chain sees).
+fn global_resolvable(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+    let Key::Name(name) = to_property_key(vm, a[0])? else {
+        return Ok(Value::FALSE);
+    };
+    Ok(Value::from_bool(vm.global_lexical_slot(name).is_some() || vm.has_global(name)?))
 }
 
 /// Strict code's failed `delete`.
@@ -2363,11 +2430,17 @@ fn annex_b_blocked(vm: &mut Vm, scope: Value, key: Key) -> bool {
 /// which step 11 passes over), and `kind` that of the site's binding by
 /// the name, of code compiled for them (see `direct_eval_bound`). Not
 /// made where a block-scoped binding not a catch parameter has the name
-/// (`annex_b_blocked`); else the function's `var` set, in its scope
+/// (`annex_b_blocked`), nor in parameter expressions by a parameter's
+/// (`Vm::eval_params_blocked`); else the function's `var` set, in its scope
 /// object, not a catch parameter by the name nor a `with`'s object's
 /// property (B.3.2.3: the VariableEnvironment's SetMutableBinding).
 fn eval_annex_b(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     let key = to_property_key(vm, a[1])?;
+    if let Key::Name(n) = key
+        && vm.eval_params_blocked.contains(&n)
+    {
+        return Ok(Value::TRUE);
+    }
     let mut kinds = vec![a[3].as_number().unwrap_or(0.0) as i32];
     for &s in a[4..].iter().filter(|&&s| crate::props::is_object(s)) {
         kinds.push(binding_kind(vm, s, key).unwrap_or(0));

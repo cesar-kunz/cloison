@@ -238,6 +238,7 @@ fn parse_pass<'a>(
         param_stmts: 0,
         param_ends: Vec::new(),
         tdz_params: Vec::new(),
+        param_bound: Vec::new(),
         binding: None,
         annex_b: false,
         annex_var: None,
@@ -2230,6 +2231,7 @@ impl<'a> Parser<'_, 'a, '_> {
             param_stmts: 0,
             param_ends: Vec::new(),
             tdz_params: Vec::new(),
+            param_bound: Vec::new(),
             binding: None,
             annex_b: false,
             annex_var: None,
@@ -2288,6 +2290,9 @@ impl<'a> Parser<'_, 'a, '_> {
             return self.err("duplicate parameter names");
         }
         self.param_names.push((index, bound.clone()));
+        if !prologue.is_empty() {
+            self.functions[index].param_bound = bound.iter().filter(|n| !n.starts_with('%')).cloned().collect();
+        }
         let body_vars = if prologue.is_empty() { None } else { self.push_body_vars(index, &bound) };
         let body_pos = self.pos();
         self.expect("{")?;
@@ -2576,6 +2581,7 @@ impl<'a> Parser<'_, 'a, '_> {
             param_stmts: 0,
             param_ends: Vec::new(),
             tdz_params: Vec::new(),
+            param_bound: Vec::new(),
             binding: None,
             annex_b: false,
             annex_var: None,
@@ -2616,6 +2622,9 @@ impl<'a> Parser<'_, 'a, '_> {
             return self.err("duplicate parameter names");
         }
         self.param_names.push((index, bound.clone()));
+        if !prologue.is_empty() {
+            self.functions[index].param_bound = bound.clone();
+        }
         // (Its body's `var`s renamed apart from its defaults' closures, as a
         // function's: see `function_rest`.)
         let mut copies = None;
@@ -4982,6 +4991,7 @@ impl<'a> Parser<'_, 'a, '_> {
             param_stmts: 0,
             param_ends: Vec::new(),
             tdz_params: Vec::new(),
+            param_bound: Vec::new(),
             binding: None,
             annex_b: false,
             annex_var: None,
@@ -5037,6 +5047,7 @@ impl<'a> Parser<'_, 'a, '_> {
             param_stmts: 0,
             param_ends: Vec::new(),
             tdz_params: Vec::new(),
+            param_bound: Vec::new(),
             binding: None,
             annex_b: false,
             annex_var: None,
@@ -5610,7 +5621,11 @@ impl<'a> Parser<'_, 'a, '_> {
     }
 
     /// A class's implicit constructor: `constructor() {}`, or a derived
-    /// class's `constructor(...args) { super(...args); }`.
+    /// class's `constructor(...args) { super(...args); }`, its rest
+    /// parameter [`DEFAULT_ARGS`], which the call passes as it is: no
+    /// iteration, which `Array.prototype[Symbol.iterator]` would see
+    /// (ECMA-262 15.7.14 ClassDefinitionEvaluation: the default
+    /// constructor's Construct(func, args, NewTarget)).
     fn default_constructor(
         &mut self,
         name: Option<Name>,
@@ -5622,7 +5637,7 @@ impl<'a> Parser<'_, 'a, '_> {
         let derived = class_kind == 3;
         let mut body = Vec::new();
         if derived {
-            let args = expr(self.arena, Expr { kind: ExprKind::Ident("args".into()), pos: end });
+            let args = expr(self.arena, Expr { kind: ExprKind::Ident(DEFAULT_ARGS.into()), pos: end });
             let spread = Expr { kind: ExprKind::Spread(args), pos: end };
             body.push(Stmt {
                 kind: StmtKind::Expr(Expr { kind: ExprKind::SuperCall(home_static.clone(), vec![spread]), pos: end }),
@@ -5632,7 +5647,7 @@ impl<'a> Parser<'_, 'a, '_> {
         let index = self.functions.len();
         self.functions.push(Function {
             name,
-            params: if derived { vec!["args".into()] } else { Vec::new() },
+            params: if derived { vec![DEFAULT_ARGS.into()] } else { Vec::new() },
             body,
             parent: Some(self.current),
             declaration: false,
@@ -5653,6 +5668,7 @@ impl<'a> Parser<'_, 'a, '_> {
             param_stmts: 0,
             param_ends: Vec::new(),
             tdz_params: Vec::new(),
+            param_bound: Vec::new(),
             binding: None,
             annex_b: false,
             annex_var: None,

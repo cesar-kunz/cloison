@@ -286,6 +286,10 @@ pub struct Function<'a> {
     /// uninitialized until their turn (a hole, read through `CheckHole`;
     /// see `codegen::Gen::param_tdz`).
     pub tdz_params: Vec<(Name, usize)>,
+    /// The names its parameters bind, patterns' too, when it has
+    /// parameter expressions (a direct `eval` in them may not declare a
+    /// `var` by one: see `codegen::Gen::call`).
+    pub param_bound: Vec<Name>,
     /// Its last parameter is a rest parameter (`...r`), which collects the
     /// arguments from its position on.
     pub rest: bool,
@@ -339,6 +343,11 @@ pub struct Function<'a> {
     /// least those they do), which stand for its references.
     pub free: Option<Vec<Name>>,
 }
+
+/// A derived class's implicit constructor's rest parameter, which its
+/// `super(...)` passes as the arguments list as it is (see
+/// `Parser::default_constructor`).
+pub const DEFAULT_ARGS: &str = "%args";
 
 /// The name of the function the parser makes for a direct `eval`'s
 /// bindings (see `Parser::eval_bindings`).

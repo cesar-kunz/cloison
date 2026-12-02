@@ -1138,7 +1138,10 @@ handlers! {
     fn op_init_global_annex_b(pc, acc, regs, tag) {
         let (_, name) = (*frame_code(regs)).ic(index_at(pc, 1));
         let vm = &mut *frame_vm(regs);
-        if vm.global_lexical_slot(name).is_some() || vm.annex_b_undefinable(name) {
+        // (CreateGlobalVarBinding, ES2026 9.1.1.4.17: nothing if the
+        // global object has its own property by the name, an accessor's
+        // or a read-only one's (`var NaN;`) too, no Get nor Set.)
+        if vm.global_lexical_slot(name).is_some() || vm.global_has_own(name) || vm.annex_b_undefinable(name) {
             next!(any, Op::InitGlobalAnnexB.size(), acc)
         }
         let r = with_top_acc(regs, acc, |vm, a| {
@@ -1146,7 +1149,11 @@ handlers! {
             let v = vm.get_global_typeof_miss(code, ic)?;
             // (`v`, maybe a getter's or a trap's only, held across the
             // store's traps: rooted.)
-            vm.rooted(&[v], |vm| vm.set_global_miss(code, ic, v)).map(|()| a.get())
+            let r = vm.rooted(&[v], |vm| vm.set_global_miss(code, ic, v)).map(|()| a.get());
+            // (Not a failed store's TypeError in strict code: an inherited
+            // read-only property's, past a proxy.)
+            vm.store_failed = false;
+            r
         });
         next_or_throw!(Op::InitGlobalAnnexB.size(), r)
     }

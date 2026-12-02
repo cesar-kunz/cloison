@@ -1055,6 +1055,11 @@ fn global_lexical(p: &Program, n: &str) -> bool {
     p.script && p.lexicals.get(n).is_some_and(|l| l.script_top)
 }
 
+/// Whether `e` is a literal: an expression that runs no code.
+fn literal(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Num(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null)
+}
+
 /// Where each of function `i`'s upvalues comes from, in its parent: a
 /// register of the parent's (`true`), or an upvalue of its own.
 fn upvalue_sources(p: &Program, decls: &[Decls], scopes: &Scopes, i: usize) -> R<Vec<(bool, u32)>> {
@@ -2623,6 +2628,12 @@ enum TargetRef {
     Named(u8, Name),
     Keyed(u8, u8),
     Super(u8),
+    /// An identifier inside `with` statements: the register
+    /// `Gen::with_ref` resolved it into.
+    With(u8, Name),
+    /// A global strict code stores to, checked: the registers
+    /// `Gen::global_ref` resolved it into.
+    Global(u8, Name),
 }
 
 /// Where a name refers to.
@@ -3260,16 +3271,13 @@ impl<'a> Gen<'a> {
             // of that name exists (`var performance = performance || {}`).
             // (Strict `eval` code's are its own: registers, `undefined`.)
             let vars = self.script_vars();
-            let plain = if vars.is_empty() { Vec::new() } else { declarations_with(self.p, 0, false) };
+            // (Annex B's alone: not if a block-scoped binding stopped it,
+            // see `Module::annex_b`. A `var`'s, whose binding exists, never
+            // a store that fails, of a read-only global's (`var NaN;`):
+            // CreateGlobalVarBinding leaves an existing one as it is,
+            // ES2026 9.1.1.4.17.)
             for name in vars.into_iter().filter(|_| !self.p.direct_eval && !self.p.eval_locals) {
-                // (Annex B's alone: not if a block-scoped binding stopped
-                // it, see `Module::annex_b`.)
-                if !plain.contains(&name) {
-                    self.global(Op::InitGlobalAnnexB, name);
-                    continue;
-                }
-                self.global(Op::LdaGlobalInsideTypeof, name);
-                self.global(Op::StaGlobal, name);
+                self.global(Op::InitGlobalAnnexB, name);
             }
             // (Which Annex B `var`s the declarations didn't make, for the
             // functions' stores to know: see `intrinsics::annex_b_start`.)
@@ -4894,6 +4902,19 @@ impl<'a> Gen<'a> {
     /// `v`, then the store there.
     fn with_assign(&mut self, name: &str, v: &Expr, pos: Pos) -> R<()> {
         let mark = self.temp;
+        let target = self.with_ref(name, pos)?;
+        let val = self.alloc(pos)?;
+        self.value(v)?;
+        self.star(val);
+        self.with_put(name, target, val, pos)?;
+        self.temp = mark;
+        Ok(())
+    }
+
+    /// Identifier `name`'s reference inside `with` statements, resolved
+    /// (ResolveBinding) into a new register: the object that has `name`,
+    /// or `HOLE` for its own binding (see [`Self::with_put`]).
+    fn with_ref(&mut self, name: &str, pos: Pos) -> R<u8> {
         let target = self.alloc(pos)?;
         let end = self.with_lookup(
             name,
@@ -4909,9 +4930,13 @@ impl<'a> Gen<'a> {
             },
         )?;
         self.bind(end);
-        let val = self.alloc(pos)?;
-        self.value(v)?;
-        self.star(val);
+        Ok(target)
+    }
+
+    /// PutValue of register `val` to the reference [`Self::with_ref`]
+    /// resolved into `target`; the accumulator the value.
+    fn with_put(&mut self, name: &str, target: u8, val: u8, pos: Pos) -> R<()> {
+        let mark = self.temp;
         let hole = self.alloc(pos)?;
         self.emit(Op::LdaHole, &[]);
         self.star(hole);
@@ -5721,7 +5746,14 @@ impl<'a> Gen<'a> {
                 self.load_super_var("%newtarget", "%newtarget", e.pos)?;
                 self.star(nt);
                 let a = self.alloc(e.pos)?;
-                self.args_array(args, a, e.pos)?;
+                match &args[..] {
+                    // (An implicit constructor's: its rest parameter's
+                    // array, not iterated.)
+                    [Expr { kind: Spread(x), .. }] if matches!(&x.kind, Ident(n) if &**n == DEFAULT_ARGS) => {
+                        self.into(x, a)?
+                    }
+                    _ => self.args_array(args, a, e.pos)?,
+                }
                 // (`this` the constructor's `%this`, an arrow's too. In an
                 // `eval`'s code, bound after the call, which checks it.)
                 let t = self.alloc(e.pos)?;
@@ -6187,6 +6219,20 @@ impl<'a> Gen<'a> {
         match &t.kind {
             ExprKind::Ident(n) if op.is_some() && self.in_with(n) => self.with_compound(n, op.unwrap(), v, pos),
             ExprKind::Ident(n) if self.in_with(n) => self.with_assign(n, v, pos),
+            ExprKind::Ident(n) if op.is_none() && !literal(v) && self.may_be_unresolvable(n, t.pos) => {
+                // (Strict code's store to a global: resolved before `v`
+                // runs, which may make it; unresolvable then, a
+                // ReferenceError after `v` (ECMA-262 13.15.2: the
+                // reference evaluated first; PutValue).)
+                let mark = self.temp;
+                let r = self.global_ref(n, pos)?;
+                self.value(v)?;
+                let val = self.alloc(pos)?;
+                self.star(val);
+                self.global_put(r, n, val, t.pos)?;
+                self.temp = mark;
+                Ok(())
+            }
             ExprKind::Ident(n) => {
                 match (op, self.resolve(n, t.pos)?) {
                     (None, _) => self.value(v)?,
@@ -6291,6 +6337,43 @@ impl<'a> Gen<'a> {
             ExprKind::Call(..) => self.invalid_target(t),
             _ => unreachable!("the parser checks assignment targets"),
         }
+    }
+
+    /// Whether a store to `name` in strict code, its reference resolved
+    /// before the value runs, may find the reference unresolvable when
+    /// the value has made it resolvable: a global property, but for the
+    /// global scope's `let`s, `const`s and classes, which no code deletes.
+    /// (A `var`'s or function's property may be configurable, so deleted:
+    /// an `eval`'s, or a script's `var` over a configurable property that
+    /// existed before, which CreateGlobalVarBinding leaves as it was.)
+    fn may_be_unresolvable(&self, name: &str, pos: Pos) -> bool {
+        self.f.strict && !global_lexical(self.p, name) && matches!(self.resolve(name, pos), Ok(Var::Global))
+    }
+
+    /// Global `name` resolved (ResolveBinding, before the value to store
+    /// runs: [`Self::may_be_unresolvable`]): its name and whether it was
+    /// resolvable, in two registers from the one returned.
+    fn global_ref(&mut self, name: &str, pos: Pos) -> R<u8> {
+        let k = self.alloc(pos)?;
+        self.string(original(name));
+        self.star(k);
+        let found = self.alloc(pos)?;
+        self.intrinsic("global_resolvable", k, 1);
+        self.star(found);
+        Ok(k)
+    }
+
+    /// PutValue of `v` into global `name` resolved in `r` by
+    /// [`Self::global_ref`]: a ReferenceError if it was unresolvable
+    /// then (`acc` the value).
+    fn global_put(&mut self, r: u8, name: &str, v: u8, pos: Pos) -> R<()> {
+        let ok = self.label();
+        self.ldar(r + 1);
+        self.jump_if(Jmp::True, ok);
+        self.intrinsic("throw_not_defined", r, 1);
+        self.bind(ok);
+        self.ldar(v);
+        self.store_var(name, pos)
     }
 
     /// `++t` or `--t` (`d` = ±1), leaving the new value in the accumulator.
@@ -6741,10 +6824,27 @@ impl<'a> Gen<'a> {
             self.emit(Op::LdaSmi, &[Arg::Imm(flags as i32)]);
             self.star(strict);
             let params = self.alloc(pos)?;
-            // (An arrow has no `arguments` of its own: unless a parameter
-            // has the name, the eval's may be declared.)
-            let restricted = self.in_params && (!self.f.arrow || self.f.params.iter().any(|p| &**p == "arguments"));
-            self.emit(if restricted { Op::LdaTrue } else { Op::LdaFalse }, &[]);
+            // In parameter expressions, the names the eval's code may not
+            // declare a `var` by: the parameters are bound in an
+            // environment of their own between it and its varEnv, with
+            // `arguments` (ES2026 10.2.11 FunctionDeclarationInstantiation;
+            // an arrow has no `arguments` of its own), so it
+            // is a SyntaxError (19.2.1.3 EvalDeclarationInstantiation step
+            // 3.d), and no Annex B `var` is made for a function by the
+            // name (B.3.2.3). In an `eval`'s code, outside its functions,
+            // `true`: that `eval`'s names, its own `var`s' varEnv the
+            // same (see `intrinsics::eval_param_names`). Else `false`.
+            if self.in_params {
+                let mut names: Vec<&str> = self.f.param_bound.iter().map(|n| &**n).collect();
+                if !self.f.arrow {
+                    names.push("arguments");
+                }
+                self.string(&names.join(" "));
+            } else if top {
+                self.emit(Op::LdaTrue, &[]);
+            } else {
+                self.emit(Op::LdaFalse, &[]);
+            }
             self.star(params);
             let decl = self.alloc(pos)?;
             if top {
@@ -7346,7 +7446,7 @@ impl<'a> Gen<'a> {
                 for e in es {
                     // (A target's object and key first, then the step.)
                     let target = match e {
-                        Some((Pattern::Target(t), _)) => Some(self.target_ref(t, pos)?),
+                        Some((p, _)) => self.pattern_ref(p, mode, pos)?,
                         _ => None,
                     };
                     let have = self.label();
@@ -7390,10 +7490,7 @@ impl<'a> Gen<'a> {
                     }
                 }
                 if let Some(rest) = rest {
-                    let target = match &**rest {
-                        Pattern::Target(t) => Some(self.target_ref(t, pos)?),
-                        _ => None,
-                    };
+                    let target = self.pattern_ref(rest, mode, pos)?;
                     if close {
                         self.pause_try();
                     }
@@ -7476,7 +7573,12 @@ impl<'a> Gen<'a> {
                             // reference, for a rest's list that converts it
                             // again; a literal's is one. Else the get's
                             // conversion is as soon, and costs no call.)
-                            let shows = keys.is_some() || matches!(p, Pattern::Target(_));
+                            let shows = keys.is_some()
+                                || match p {
+                                    Pattern::Target(_) => true,
+                                    Pattern::Name(n) => mode != 2 && self.in_with(n),
+                                    _ => false,
+                                };
                             if shows && !matches!(e.kind, ExprKind::Str(_) | ExprKind::Num(_)) {
                                 self.intrinsic("property_key", kr, 1);
                                 self.star(kr);
@@ -7488,10 +7590,7 @@ impl<'a> Gen<'a> {
                             Some(kr)
                         }
                     };
-                    let target = match p {
-                        Pattern::Target(t) => Some(self.target_ref(t, pos)?),
-                        _ => None,
-                    };
+                    let target = self.pattern_ref(p, mode, pos)?;
                     match (key, kr) {
                         (PatKey::Name(n), _) => {
                             // (An index key is an element's.)
@@ -7521,10 +7620,7 @@ impl<'a> Gen<'a> {
                 if let (Some(rest), Some(k)) = (rest, keys) {
                     let m = self.temp;
                     // (A target's object and key first: 13.15.5.4.)
-                    let target = match &**rest {
-                        Pattern::Target(t) => Some(self.target_ref(t, pos)?),
-                        _ => None,
-                    };
+                    let target = self.pattern_ref(rest, mode, pos)?;
                     let a = self.alloc(pos)?;
                     self.mov(src, a);
                     let b = self.alloc(pos)?;
@@ -7548,21 +7644,42 @@ impl<'a> Gen<'a> {
     /// [`Self::destructure`]) may throw: a default not a literal, a nested
     /// pattern, a target, an assignment to what isn't a local variable.
     fn may_throw(&self, p: &Pattern, d: Option<&Expr>, mode: u8) -> bool {
-        let literal =
-            |e: &Expr| matches!(e.kind, ExprKind::Num(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null);
         if d.is_some_and(|e| !literal(e)) {
             return true;
         }
         match p {
             Pattern::Name(n) => {
-                mode == 0
-                    && !(self.locals.contains_key(&**n)
-                        && !self.in_with(n)
-                        && !self.needs_check(n, 0)
-                        && !self.p.lexicals.get(&**n).is_some_and(|l| l.constant))
+                mode != 2 && (self.in_with(n) || self.may_be_unresolvable(n, 0))
+                    || mode == 0
+                        && !(self.locals.contains_key(&**n)
+                            && !self.in_with(n)
+                            && !self.needs_check(n, 0)
+                            && !self.p.lexicals.get(&**n).is_some_and(|l| l.constant))
             }
             _ => true,
         }
+    }
+
+    /// The reference of a pattern's element evaluated before its value,
+    /// if it has one: a target's object and key ([`Self::target_ref`]), or
+    /// an identifier resolved inside `with` statements or a global checked
+    /// ([`Self::may_be_unresolvable`]), not one `mode` 2 initializes, a
+    /// block-scoped binding or a parameter: ResolveBinding
+    /// before the value's Get or IteratorStep (ECMA-262
+    /// KeyedBindingInitialization, IteratorBindingInitialization's
+    /// SingleNameBinding, KeyedDestructuringAssignmentEvaluation and
+    /// IteratorDestructuringAssignmentEvaluation: the reference first).
+    fn pattern_ref(&mut self, p: &Pattern, mode: u8, pos: Pos) -> R<Option<TargetRef>> {
+        Ok(match p {
+            Pattern::Target(t) => Some(self.target_ref(t, pos)?),
+            Pattern::Name(n) if mode != 2 && self.in_with(n) => {
+                Some(TargetRef::With(self.with_ref(n, pos)?, n.clone()))
+            }
+            Pattern::Name(n) if mode != 2 && self.may_be_unresolvable(n, pos) => {
+                Some(TargetRef::Global(self.global_ref(n, pos)?, n.clone()))
+            }
+            _ => None,
+        })
     }
 
     /// An assignment target's object, and key if computed (`o.x`, `o[k]`),
@@ -7647,6 +7764,8 @@ impl<'a> Gen<'a> {
             }
             TargetRef::Named(ro, n) => self.member(Op::SetNamed, ro, &n),
             TargetRef::Super(h) => self.super_store(h, self.f.pos),
+            TargetRef::With(r, n) => self.with_put(&n, r, v, self.f.pos),
+            TargetRef::Global(r, n) => self.global_put(r, &n, v, self.f.pos),
         }
     }
 
@@ -8728,9 +8847,26 @@ impl<'a> Gen<'a> {
                 }
                 continue;
             }
-            if let Some(e) = init {
-                self.value(e)?;
-                self.store_var(name, e.pos)?;
+            // (Inside `with`, the reference resolved before the value, as
+            // an assignment's: VariableDeclaration's Evaluation, ECMA-262
+            // 14.3.2.1, ResolveBinding first.)
+            match init {
+                Some(e) if self.in_with(name) => self.with_assign(name, e, e.pos)?,
+                // (A global checked: see `may_be_unresolvable`.)
+                Some(e) if !literal(e) && self.may_be_unresolvable(name, e.pos) => {
+                    let mark = self.temp;
+                    let r = self.global_ref(name, e.pos)?;
+                    self.value(e)?;
+                    let val = self.alloc(e.pos)?;
+                    self.star(val);
+                    self.global_put(r, name, val, e.pos)?;
+                    self.temp = mark;
+                }
+                Some(e) => {
+                    self.value(e)?;
+                    self.store_var(name, e.pos)?;
+                }
+                None => {}
             }
         }
         Ok(())

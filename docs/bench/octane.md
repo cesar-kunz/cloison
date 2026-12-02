@@ -1,7 +1,8 @@
 # Octane against other engines
 
 Measured on one Linux x86-64 host (AMD EPYC 9454P, Zen 4, 96 cores,
-shared): cloison of 2026-11-27, the other engines on 2026-11-11. Made by `scripts/compare/octane.py`
+shared): cloison of 2026-11-27, KetteVM on 2026-12-02, the other engines on
+2026-11-11. Made by `scripts/compare/octane.py`
 (results in `bench/compare/octane.tsv`, tables by `scripts/compare/report.py`).
 
 The engines, each run directly (not through a wrapper shell):
@@ -13,7 +14,7 @@ The engines, each run directly (not through a wrapper shell):
 | JavaScriptCore | 323696 (GTK port) | default | `--useJIT=false` |
 | SpiderMonkey | 159.0b1 | default | `--no-blinterp --no-baseline --no-ion --no-native-regexp` |
 | QuickJS (Bellard's) | 2026-06-04 (19d6bd8) | — | interpreter only |
-| KetteVM | 8706d6f, `--features fast` | — | interpreter only |
+| KetteVM | 24aa9eb (2026-12-01), `--features fast` | — | interpreter only |
 | ARK (OpenHarmony, `ark_js_vm`) | ets_runtime 362b88477a, es2abc a7487a1105 | `--compiler-enable-jit=true` | its asm interpreter |
 
 Each benchmark is Octane's own harness and file (the `-score.js` scripts
@@ -23,8 +24,9 @@ the deterministic `-run.js` (the same work for every engine) under
 times do (the load was 2 to 20 during these runs). ARK compiles every
 script as strict mode code (`es2abc`), so it runs Octane with the harness's
 `alert` declared and only where a benchmark is strict-clean: six of the
-fifteen. KetteVM runs two (DeltaBlue and Splay; it doesn't yet parse
-regular expressions or `~`). A geomean over fewer benchmarks says how many.
+fifteen. KetteVM runs two (DeltaBlue and Splay): it doesn't yet compile
+`~`, regular expressions or some `finally` blocks, nor run typed arrays,
+and two more stop at a TypeError or a declaration error. A geomean over fewer benchmarks says how many.
 
 ## In short
 
@@ -65,12 +67,12 @@ regular expressions or `~`). A geomean over fewer benchmarks says how many.
 | | cloison | V8 `--jitless` | JSC no JIT | SpiderMonkey no JIT | QuickJS | ARK | KetteVM |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | richards | 3,082 | 2,060 | 1,931 | 471 | 1,140 | 1,837 | — |
-| deltablue | 2,860 | 1,990 | 1,541 | 492 | 1,006 | 2,232 | 1,194 |
+| deltablue | 2,860 | 1,990 | 1,541 | 492 | 1,006 | 2,232 | 1,164 |
 | crypto | 3,495 | 1,452 | 1,718 | 808 | 1,099 | — | — |
 | raytrace | 7,422 | 5,579 | 2,738 | 1,461 | 2,243 | 4,534 | — |
 | earley-boyer | 10,423 | 8,050 | 4,737 | 1,965 | 2,740 | — | — |
 | regexp | 3,490 | 3,844 | 750 | 921 | 467 | 707 | — |
-| splay | 13,953 | 11,358 | 12,117 | 3,940 | 6,532 | 9,358 | 2,462 |
+| splay | 13,953 | 11,358 | 12,117 | 3,940 | 6,532 | 9,358 | 2,814 |
 | navier-stokes | 5,087 | 2,270 | 2,748 | 797 | 2,174 | — | — |
 | pdfjs | 11,638 | 10,930 | 8,629 | 4,780 | 5,892 | — | — |
 | mandreel | 5,423 | 3,338 | 2,794 | 977 | 2,946 | — | — |
@@ -79,7 +81,7 @@ regular expressions or `~`). A geomean over fewer benchmarks says how many.
 | box2d | 9,868 | 5,847 | 6,287 | 2,316 | 4,578 | 5,929 | — |
 | zlib | 4,016 | 2,402 | 2,281 | 1,342 | 1,462 | — | — |
 | typescript | 29,735 | 26,575 | 18,288 | 8,192 | 14,866 | — | — |
-| **geomean** | **7,750** | **5,625** | **4,359** | **2,002** | **3,003** | **3,000** (6) | **1,715** (2) |
+| **geomean** | **7,750** | **5,625** | **4,359** | **2,002** | **3,003** | **3,000** (6) | **1,810** (2) |
 
 V8, JavaScriptCore and SpiderMonkey are ahead on CodeLoad, which measures
 loading code: cloison compiles an `eval`'s functions to bytecode at their
@@ -90,12 +92,12 @@ first calls, but skims every one's tokens up front. V8 is ahead on RegExp.
 | | cloison | V8 `--jitless` | JSC no JIT | SpiderMonkey no JIT | QuickJS | ARK | KetteVM |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | richards | 254 | 523 | 422 | 1,902 | 582 | 476 | — |
-| deltablue | 271 | 495 | 570 | 1,821 | 612 | 441 | 771 |
+| deltablue | 271 | 495 | 570 | 1,821 | 612 | 441 | 833 |
 | crypto | 319 | 1,157 | 614 | 1,690 | 1,133 | — | — |
 | raytrace | 155 | 253 | 300 | 869 | 499 | 258 | — |
 | earley-boyer | 268 | 382 | 424 | 1,443 | 824 | — | — |
 | regexp | 38.8 | 38.4 | 175 | 142 | 278 | 168 | — |
-| splay | 47.2 | 52.4 | 40.9 | 87.6 | 51.8 | 66.9 | 182 |
+| splay | 47.2 | 52.4 | 40.9 | 87.6 | 51.8 | 66.9 | 134 |
 | navier-stokes | 147 | 446 | 259 | 613 | 280 | — | — |
 | pdfjs | 31.1 | 36.5 | 32.0 | 66.5 | 53.3 | — | — |
 | mandreel | 166 | 325 | 287 | 827 | 309 | — | — |
@@ -104,7 +106,7 @@ first calls, but skims every one's tokens up front. V8 is ahead on RegExp.
 | box2d | 40.0 | 79.6 | 56.4 | 202 | 77.8 | 63.8 | — |
 | zlib | 410 | 1000 | 819 | 1,541 | 871 | — | — |
 | typescript | 40.5 | 61.0 | 69.6 | 191 | 78.0 | — | — |
-| **geomean** | **93.1** | **157** | **150** | **361** | **213** | **184** (6) | **375** (2) |
+| **geomean** | **93.1** | **157** | **150** | **361** | **213** | **184** (6) | **334** (2) |
 
 ## Fixed work with a JIT: G instructions (lower is better)
 

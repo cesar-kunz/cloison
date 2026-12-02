@@ -628,44 +628,6 @@ quickjs	zlib	cycles	291255383330
 quickjs	zlib	cpu_ms	78359.89
 quickjs	zlib	wall_s	78.50
 quickjs	zlib	rss_mb	133.5
-kette	richards	score	-
-kette	richards	run_failed	6605,,instructions:u,2544310,100.00,1.77,insn per cycle 3903803,,cycles:u,2544310,100.00,, 2.54,msec,task-clock,2544310,100.00,0.794,CPUs utilized Command exited with non-zero status 1 TIME 0.03 10752
-kette	deltablue	score	1194
-kette	deltablue	instructions	771385854797
-kette	deltablue	cycles	182554857794
-kette	deltablue	cpu_ms	48705.08
-kette	deltablue	wall_s	48.67
-kette	deltablue	rss_mb	12.0
-kette	crypto	score	-
-kette	crypto	run_failed	704,,instructions:u,4666662,100.00,2.14,insn per cycle 10616848,,cycles:u,4666662,100.00,, 4.67,msec,task-clock,4666662,100.00,0.875,CPUs utilized Command exited with non-zero status 1 TIME 0.01 12288
-kette	raytrace	score	-
-kette	raytrace	run_failed	 TypeError: value is not callable 18082643,,instructions:u,9301043,100.00,2.20,insn per cycle 8234438,,cycles:u,9301043,100.00,, 9.30,msec,task-clock,9301043,100.00,0.889,CPUs utilized TIME 0.02 11520
-kette	earley-boyer	score	-
-kette	earley-boyer	run_failed	,instructions:u,11977494,100.00,2.53,insn per cycle 32644048,,cycles:u,11977494,100.00,, 11.98,msec,task-clock,11977494,100.00,0.943,CPUs utilized Command exited with non-zero status 1 TIME 0.02 12288
-kette	regexp	score	-
-kette	regexp	run_failed	474,,instructions:u,4972022,100.00,2.51,insn per cycle 10378752,,cycles:u,4972022,100.00,, 4.97,msec,task-clock,4972022,100.00,0.906,CPUs utilized Command exited with non-zero status 1 TIME 0.01 12288
-kette	splay	score	2462
-kette	splay	instructions	181930984866
-kette	splay	cycles	62185242112
-kette	splay	cpu_ms	19241.07
-kette	splay	wall_s	18.92
-kette	splay	rss_mb	768.4
-kette	navier-stokes	score	-
-kette	navier-stokes	run_failed	1006,,instructions:u,2833201,100.00,1.88,insn per cycle 4823544,,cycles:u,2833201,100.00,, 2.83,msec,task-clock,2833201,100.00,0.885,CPUs utilized Command exited with non-zero status 1 TIME 0.01 12288
-kette	pdfjs	score	-
-kette	pdfjs	run_failed	structions:u,44846696,100.00,2.66,insn per cycle 110811340,,cycles:u,44846696,100.00,, 44.85,msec,task-clock,44846696,100.00,0.985,CPUs utilized Command exited with non-zero status 101 TIME 0.05 29952
-kette	mandreel	score	-
-kette	mandreel	run_failed	uctions:u,338045423,100.00,2.94,insn per cycle 988848783,,cycles:u,338045423,100.00,, 338.05,msec,task-clock,338045423,100.00,0.996,CPUs utilized Command exited with non-zero status 1 TIME 0.35 131328
-kette	gbemu	score	-
-kette	gbemu	run_failed	eboy: TypedArrayUnsupported 161202722,,instructions:u,23404678,100.00,2.64,insn per cycle 61150910,,cycles:u,23404678,100.00,, 23.40,msec,task-clock,23404678,100.00,0.978,CPUs utilized TIME 0.03 12288
-kette	code-load	score	-
-kette	code-load	run_failed	 TypeError: value is not callable 12665495,,instructions:u,3183911,100.00,2.07,insn per cycle 6115237,,cycles:u,3183911,100.00,, 3.18,msec,task-clock,3183911,100.00,0.874,CPUs utilized TIME 0.01 12288
-kette	box2d	score	-
-kette	box2d	run_failed	,instructions:u,22893648,100.00,2.83,insn per cycle 63763000,,cycles:u,22893648,100.00,, 22.89,msec,task-clock,22893648,100.00,0.965,CPUs utilized Command exited with non-zero status 1 TIME 0.03 12288
-kette	zlib	score	-
-kette	zlib	run_failed	 or conflicting declaration 191502161,,instructions:u,25786099,100.00,2.75,insn per cycle 69543364,,cycles:u,25786099,100.00,, 25.79,msec,task-clock,25786099,100.00,0.966,CPUs utilized TIME 0.03 16128
-kette	typescript	score	-
-kette	typescript	run_failed	instructions:u,42508515,100.00,2.46,insn per cycle 106784718,,cycles:u,42508515,100.00,, 42.51,msec,task-clock,42508515,100.00,0.979,CPUs utilized Command exited with non-zero status 1 TIME 0.06 26112
 ark	richards	score	1837
 ark	richards	instructions	476061376722
 ark	richards	cycles	116219763098
@@ -1944,3 +1906,41 @@ cloison-nojit	typescript	cycles	16217174000
 cloison-nojit	typescript	cpu_ms	4487.31
 cloison-nojit	typescript	wall_s	4.28
 cloison-nojit	typescript	rss_mb	194.9
+kette	richards	score	-
+kette	richards	run_failed	9601,,instructions:u,3635180,100.00,1.90,insn per cycle 5140149,,cycles:u,3635180,100.00,, 3.64,msec,task-clock,3635180,100.00,0.933,CPUs utilized Command exited with non-zero status 1 TIME 0.02 12288
+kette	deltablue	score	1164
+kette	deltablue	instructions	832881332089
+kette	deltablue	cycles	190341421508
+kette	deltablue	cpu_ms	51114.27
+kette	deltablue	wall_s	50.82
+kette	deltablue	rss_mb	16.5
+kette	crypto	score	-
+kette	crypto	run_failed	541,,instructions:u,5493762,100.00,2.17,insn per cycle 11771472,,cycles:u,5493762,100.00,, 5.49,msec,task-clock,5493762,100.00,0.960,CPUs utilized Command exited with non-zero status 1 TIME 0.01 12288
+kette	raytrace	score	-
+kette	raytrace	run_failed	 TypeError: value is not callable 20932794,,instructions:u,4766523,100.00,2.15,insn per cycle 9738754,,cycles:u,4766523,100.00,, 4.77,msec,task-clock,4766523,100.00,0.956,CPUs utilized TIME 0.01 12288
+kette	earley-boyer	score	-
+kette	earley-boyer	run_failed	,instructions:u,12589485,100.00,2.51,insn per cycle 33125693,,cycles:u,12589485,100.00,, 12.59,msec,task-clock,12589485,100.00,0.972,CPUs utilized Command exited with non-zero status 1 TIME 0.02 12288
+kette	regexp	score	-
+kette	regexp	run_failed	621,,instructions:u,5466091,100.00,2.58,insn per cycle 11130297,,cycles:u,5466091,100.00,, 5.47,msec,task-clock,5466091,100.00,0.920,CPUs utilized Command exited with non-zero status 1 TIME 0.01 11520
+kette	splay	score	2814
+kette	splay	instructions	133931485952
+kette	splay	cycles	43470314193
+kette	splay	cpu_ms	14792.8
+kette	splay	wall_s	13.62
+kette	splay	rss_mb	786.1
+kette	navier-stokes	score	-
+kette	navier-stokes	run_failed	6935,,instructions:u,6613532,100.00,2.05,insn per cycle 5741143,,cycles:u,6613532,100.00,, 6.61,msec,task-clock,6613532,100.00,0.881,CPUs utilized Command exited with non-zero status 1 TIME 0.01 12288
+kette	pdfjs	score	-
+kette	pdfjs	run_failed	structions:u,44051715,100.00,2.52,insn per cycle 105622611,,cycles:u,44051715,100.00,, 44.05,msec,task-clock,44051715,100.00,0.982,CPUs utilized Command exited with non-zero status 101 TIME 0.05 30096
+kette	mandreel	score	-
+kette	mandreel	run_failed	ctions:u,340298453,100.00,2.90,insn per cycle 1013136890,,cycles:u,340298453,100.00,, 340.30,msec,task-clock,340298453,100.00,0.993,CPUs utilized Command exited with non-zero status 1 TIME 0.35 131852
+kette	gbemu	score	-
+kette	gbemu	run_failed	eboy: TypedArrayUnsupported 163879540,,instructions:u,24073608,100.00,2.64,insn per cycle 62129127,,cycles:u,24073608,100.00,, 24.07,msec,task-clock,24073608,100.00,0.983,CPUs utilized TIME 0.05 13056
+kette	code-load	score	-
+kette	code-load	run_failed	 TypeError: value is not callable 15274977,,instructions:u,4001801,100.00,2.09,insn per cycle 7299162,,cycles:u,4001801,100.00,, 4.00,msec,task-clock,4001801,100.00,0.960,CPUs utilized TIME 0.01 12288
+kette	box2d	score	-
+kette	box2d	run_failed	,instructions:u,24116089,100.00,2.73,insn per cycle 67627570,,cycles:u,24116089,100.00,, 24.12,msec,task-clock,24116089,100.00,0.979,CPUs utilized Command exited with non-zero status 1 TIME 0.03 13056
+kette	zlib	score	-
+kette	zlib	run_failed	 or conflicting declaration 185788657,,instructions:u,25567332,100.00,2.73,insn per cycle 68116616,,cycles:u,25567332,100.00,, 25.57,msec,task-clock,25567332,100.00,0.985,CPUs utilized TIME 0.03 16896
+kette	typescript	score	-
+kette	typescript	run_failed	instructions:u,43683725,100.00,2.35,insn per cycle 111617341,,cycles:u,43683725,100.00,, 43.68,msec,task-clock,43683725,100.00,0.972,CPUs utilized Command exited with non-zero status 1 TIME 0.05 27284

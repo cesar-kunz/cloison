@@ -12,7 +12,7 @@ copy-and-patch JIT, in one small static binary.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/cesar-kunz/cloison/bench/chart-dark.svg">
-  <img alt="Bar charts, measured nightly: Octane's geomean score with JITs off (each engine's interpreter) and with JITs up to a like tier (V8's Sparkplug and Maglev, JavaScriptCore's Baseline and DFG, SpiderMonkey's Baseline; the full engines fainter), an empty script's RSS and Octane's peak RSS; cloison against V8, JavaScriptCore, SpiderMonkey and QuickJS. The tables below have the figures." src="https://raw.githubusercontent.com/cesar-kunz/cloison/bench/chart-light.svg">
+  <img alt="Bar charts, measured nightly: Octane's geomean score with JITs off (each engine's interpreter) and with JITs up to a like tier (V8's Sparkplug and Maglev, JavaScriptCore's Baseline and DFG, SpiderMonkey's Baseline; the full engines fainter), an empty script's RSS and Octane's peak RSS; cloison against V8, JavaScriptCore, SpiderMonkey, QuickJS and KetteVM (on the two Octane benchmarks it runs). The tables below have the figures." src="https://raw.githubusercontent.com/cesar-kunz/cloison/bench/chart-light.svg">
 </picture>
 
 - **Small**: one 6.5 MB static binary, no other files; an empty script runs

@@ -24,13 +24,14 @@ THEMES = {
 }
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
 INTERPRETERS = [("cloison-nojit", "cloison", "me"), ("v8-jitless", "V8 Ignition", "peer"),
-                ("jsc-nojit", "JSC LLInt", "peer"), ("sm-nojit", "SpiderMonkey", "peer"), ("quickjs", "QuickJS", "peer")]
+                ("jsc-nojit", "JSC LLInt", "peer"), ("sm-nojit", "SpiderMonkey", "peer"), ("quickjs", "QuickJS", "peer"),
+                ("kette", "KetteVM", "peer")]
 JITS = [("cloison", "cloison", "me"), ("v8-sparkplug", "V8 Sparkplug", "peer"), ("v8-maglev", "V8 Maglev", "peer"),
         ("jsc-baseline", "JSC Baseline", "peer"), ("jsc-dfg", "JSC DFG", "peer"),
         ("sm-baseline", "SpiderMonkey Baseline", "peer"), ("v8", "V8, all tiers", "context"),
         ("jsc", "JSC, all tiers", "context"), ("sm", "SpiderMonkey, all tiers", "context")]
 STARTUP = [("cloison", "cloison", "me"), ("v8", "V8", "peer"), ("jsc", "JavaScriptCore", "peer"),
-           ("sm", "SpiderMonkey", "peer"), ("quickjs", "QuickJS", "peer")]
+           ("sm", "SpiderMonkey", "peer"), ("quickjs", "QuickJS", "peer"), ("kette", "KetteVM", "peer")]
 
 
 def fmt(v):
@@ -47,6 +48,9 @@ def octane(data, rows, metric):
     for e, label, role in rows:
         xs = [d[e][b] for b in BENCHES if d[e].get(b, 0) > 0]
         if xs:
+            # (A geomean over fewer benchmarks than the others' says how many.)
+            if len(xs) < len(BENCHES):
+                label += f" ({len(xs)} of {len(BENCHES)})"
             out.append((label, role, math.exp(sum(map(math.log, xs)) / len(xs))))
     return out
 

@@ -13,7 +13,7 @@ console, CyberChef (Apache-2.0), PCjs (MIT) booting FreeDOS, TiddlyWiki
 a reference run.
 
 Measured on the host and engine builds of [octane.md](octane.md) (cloison
-of 2026-11-27, the other engines on 2026-11-11),
+of 2026-11-27, KetteVM on 2026-12-02, the other engines on 2026-11-11),
 by `scripts/compare/webapps.py` (results in `bench/compare/webapps.tsv`):
 one run per engine and app, the process's wall time from start to exit and
 its peak RSS. cloison's runs are at a load of 2 to 10 (Octane's runs
@@ -83,7 +83,9 @@ in a geomean, and a geomean over fewer apps says how many.
 | tiddlywiki | 30.1 | 16.9 | ≠ | 44.3 | ✗ | ✗ |
 | **geomean** | **60.7** | **66.9** | **89.6** (14) | **175** | **89.2** (10) | **92.1** (9) |
 
-KetteVM runs none of the apps yet (it doesn't parse regular expressions).
+KetteVM (of 2026-12-01) runs none of the apps yet: thirteen stop at their
+first regular expression, which it doesn't compile, and Excalidraw and
+Univer at a bytecode operand too large for its two bytes.
 
 ## Since the runs of 2026-11-11
 

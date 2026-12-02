@@ -320,66 +320,6 @@ quickjs	tiddlywiki	status	fail
 quickjs	tiddlywiki	why	exit status 1: FAILED:     at <anonymous> (bundles/tiddlywiki.js:59478:36) | at <anonymous> (bundles/tiddlywiki.js:24028:21) | at <anonymous> (bundles/tiddlywiki.js:23409:21) | at <anonymous> (bundles
 quickjs	tiddlywiki	wall_s	4.35
 quickjs	tiddlywiki	rss_mb	171.9
-kette	excalidraw	status	fail
-kette	excalidraw	why	exit status 101: thread 'main' (773541) panicked at bytecode/src/lib.rs:203:9: | operand 65536 does not fit in 2 byte(s) | note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
-kette	excalidraw	wall_s	0.35
-kette	excalidraw	rss_mb	144.4
-kette	pdfjs	status	fail
-kette	pdfjs	why	exit status 1: compile error: unsupported: regular expressions at 907..924
-kette	pdfjs	wall_s	0.30
-kette	pdfjs	rss_mb	134.1
-kette	typescript	status	fail
-kette	typescript	why	exit status 1: compile error: unsupported: regular expressions at 888..905
-kette	typescript	wall_s	0.48
-kette	typescript	rss_mb	157.0
-kette	jsnes	status	fail
-kette	jsnes	why	exit status 1: compile error: unsupported: regular expressions at 908..925
-kette	jsnes	wall_s	0.05
-kette	jsnes	rss_mb	24.8
-kette	sass	status	fail
-kette	sass	why	exit status 1: compile error: unsupported: regular expressions at 870..887
-kette	sass	wall_s	0.34
-kette	sass	rss_mb	116.3
-kette	sheetjs	status	fail
-kette	sheetjs	why	exit status 1: compile error: unsupported: regular expressions at 885..902
-kette	sheetjs	wall_s	0.11
-kette	sheetjs	rss_mb	65.9
-kette	echarts	status	fail
-kette	echarts	why	exit status 1: compile error: unsupported: regular expressions at 948..965
-kette	echarts	wall_s	0.27
-kette	echarts	rss_mb	88.3
-kette	mathjax	status	fail
-kette	mathjax	why	exit status 1: compile error: unsupported: regular expressions at 907..924
-kette	mathjax	wall_s	0.23
-kette	mathjax	rss_mb	54.9
-kette	snap	status	fail
-kette	snap	why	exit status 1: compile error: unsupported: regular expressions at 4147202..4147209
-kette	snap	wall_s	0.19
-kette	snap	rss_mb	66.8
-kette	cyberchef	status	fail
-kette	cyberchef	why	exit status 1: compile error: unsupported: regular expressions at 938..955
-kette	cyberchef	wall_s	2.08
-kette	cyberchef	rss_mb	306.7
-kette	beepbox	status	fail
-kette	beepbox	why	exit status 1: compile error: unsupported: regular expressions at 902..919
-kette	beepbox	wall_s	0.06
-kette	beepbox	rss_mb	25.5
-kette	pcjs	status	fail
-kette	pcjs	why	exit status 1: compile error: unsupported: regular expressions at 3431..3448
-kette	pcjs	wall_s	0.11
-kette	pcjs	rss_mb	41.7
-kette	univer	status	fail
-kette	univer	why	exit status 1: compile error: unsupported: regular expressions at 924..941
-kette	univer	wall_s	0.80
-kette	univer	rss_mb	265.3
-kette	siyuan	status	fail
-kette	siyuan	why	exit status 1: compile error: unsupported: regular expressions at 902..919
-kette	siyuan	wall_s	0.60
-kette	siyuan	rss_mb	152.4
-kette	tiddlywiki	status	fail
-kette	tiddlywiki	why	exit status 1: compile error: unsupported: regular expressions at 78595..78612
-kette	tiddlywiki	wall_s	0.16
-kette	tiddlywiki	rss_mb	77.2
 ark	excalidraw	status	work
 ark	excalidraw	why	did different work than the reference build in: export.canvas
 ark	excalidraw	wall_s	101.83
@@ -1035,3 +975,63 @@ cloison-nojit	siyuan	rss_mb	408.7
 cloison-nojit	tiddlywiki	status	ok
 cloison-nojit	tiddlywiki	wall_s	30.09
 cloison-nojit	tiddlywiki	rss_mb	775.0
+kette	excalidraw	status	fail
+kette	excalidraw	why	exit status 101: thread 'main' (3840341) panicked at bytecode/src/lib.rs:222:9: | operand 65536 does not fit in 2 byte(s) | note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+kette	excalidraw	wall_s	0.31
+kette	excalidraw	rss_mb	137.0
+kette	pdfjs	status	fail
+kette	pdfjs	why	exit status 1: compile error: unsupported: regular expressions at 907..924
+kette	pdfjs	wall_s	0.32
+kette	pdfjs	rss_mb	134.2
+kette	typescript	status	fail
+kette	typescript	why	exit status 1: compile error: unsupported: regular expressions at 888..905
+kette	typescript	wall_s	0.48
+kette	typescript	rss_mb	157.8
+kette	jsnes	status	fail
+kette	jsnes	why	exit status 1: compile error: unsupported: regular expressions at 908..925
+kette	jsnes	wall_s	0.05
+kette	jsnes	rss_mb	24.8
+kette	sass	status	fail
+kette	sass	why	exit status 1: compile error: unsupported: regular expressions at 870..887
+kette	sass	wall_s	0.34
+kette	sass	rss_mb	116.9
+kette	sheetjs	status	fail
+kette	sheetjs	why	exit status 1: compile error: unsupported: regular expressions at 885..902
+kette	sheetjs	wall_s	0.11
+kette	sheetjs	rss_mb	66.6
+kette	echarts	status	fail
+kette	echarts	why	exit status 1: compile error: unsupported: regular expressions at 948..965
+kette	echarts	wall_s	0.27
+kette	echarts	rss_mb	89.4
+kette	mathjax	status	fail
+kette	mathjax	why	exit status 1: compile error: unsupported: regular expressions at 907..924
+kette	mathjax	wall_s	0.22
+kette	mathjax	rss_mb	55.8
+kette	snap	status	fail
+kette	snap	why	exit status 1: compile error: unsupported: regular expressions at 4147202..4147209
+kette	snap	wall_s	0.19
+kette	snap	rss_mb	68.1
+kette	cyberchef	status	fail
+kette	cyberchef	why	exit status 1: compile error: unsupported: regular expressions at 938..955
+kette	cyberchef	wall_s	2.04
+kette	cyberchef	rss_mb	306.9
+kette	beepbox	status	fail
+kette	beepbox	why	exit status 1: compile error: unsupported: regular expressions at 902..919
+kette	beepbox	wall_s	0.05
+kette	beepbox	rss_mb	26.2
+kette	pcjs	status	fail
+kette	pcjs	why	exit status 1: compile error: unsupported: regular expressions at 3431..3448
+kette	pcjs	wall_s	0.09
+kette	pcjs	rss_mb	42.6
+kette	univer	status	fail
+kette	univer	why	exit status 101: thread 'main' (3841228) panicked at bytecode/src/lib.rs:222:9: | operand 65536 does not fit in 2 byte(s) | note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+kette	univer	wall_s	0.76
+kette	univer	rss_mb	261.9
+kette	siyuan	status	fail
+kette	siyuan	why	exit status 1: compile error: unsupported: regular expressions at 902..919
+kette	siyuan	wall_s	0.59
+kette	siyuan	rss_mb	153.1
+kette	tiddlywiki	status	fail
+kette	tiddlywiki	why	exit status 1: compile error: unsupported: regular expressions at 78595..78612
+kette	tiddlywiki	wall_s	0.16
+kette	tiddlywiki	rss_mb	78.3

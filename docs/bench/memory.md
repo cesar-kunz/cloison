@@ -1,7 +1,7 @@
 # Memory and size against other engines
 
 Measured on the host and engine builds of [octane.md](octane.md) (cloison
-of 2026-11-27; the other engines on 2026-11-11).
+of 2026-11-27, KetteVM on 2026-12-02; the other engines on 2026-11-11).
 Peak RSS is `/usr/bin/time`'s maximum resident set, one run each; the
 empty script's figures are by `scripts/compare/startup.py` (`bench/compare/startup.tsv`).
 
@@ -40,11 +40,11 @@ empty script's figures are by `scripts/compare/startup.py` (`bench/compare/start
 
 | | cloison | V8 | JSC | SpiderMonkey | QuickJS | KetteVM | ARK |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| binary, stripped, MB | 6.5 | 35.6 | 0.5 + 36.3 library | 44.7 | 2.9 | 3.7 | 0.03 + 45.2 library |
+| binary, stripped, MB | 6.5 | 35.6 | 0.5 + 36.3 library | 44.7 | 2.9 | 4.7 | 0.03 + 45.2 library |
 | other files it needs | — | 10.8 MB ICU data | 39 MB ICU libraries | 3 NSPR libraries | — | — | ICU data |
 | linked | static | dynamic | dynamic | dynamic | dynamic (libc) | dynamic (libc) | dynamic |
-| empty script: wall ms | 2.15 | 13.1 | 15.0 | 11.4 | 1.45 | 1.92 | 25.1 |
-| empty script: million instructions | 6.6 | 30.8 | 79.2 | 49.5 | 4.0 | 5.7 | 88.5 |
+| empty script: wall ms | 2.15 | 13.1 | 15.0 | 11.4 | 1.45 | 2.48 | 25.1 |
+| empty script: million instructions | 6.6 | 30.8 | 79.2 | 49.5 | 4.0 | 9.3 | 88.5 |
 | empty script: RSS MB | 4.5 | 16.5 | 31.5 | 19.5 | 3.0 | 5.2 | 62.2 |
 
 cloison's `intl` build (`Intl.Collator` on ICU4X) is 6.7 MB, its locale
@@ -77,12 +77,12 @@ of `Intl`; cloison, QuickJS and KetteVM don't, much of the difference.
 | | cloison | V8 `--jitless` | JSC no JIT | SpiderMonkey no JIT | QuickJS | ARK | KetteVM |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | richards | 13.5 | 18.8 | 57.0 | 21.0 | 11.2 | 65.2 | — |
-| deltablue | 32.2 | 23.2 | 65.2 | 64.9 | 11.2 | 94.5 | 12.0 |
+| deltablue | 32.2 | 23.2 | 65.2 | 64.9 | 11.2 | 94.5 | 16.5 |
 | crypto | 15.8 | 21.8 | 65.6 | 29.5 | 11.2 | — | — |
 | raytrace | 19.5 | 36.8 | 291 | 74.2 | 11.2 | 78.8 | — |
 | earley-boyer | 95.0 | 85.5 | 294 | 170 | 17.0 | — | — |
 | regexp | 27.0 | 30.8 | 128 | 37.3 | 11.2 | 119 | — |
-| splay | 369 | 274 | 303 | 389 | 144 | 523 | 768 |
+| splay | 369 | 274 | 303 | 389 | 144 | 523 | 786 |
 | navier-stokes | 12.0 | 24.8 | 29.2 | 22.5 | 11.2 | — | — |
 | pdfjs | 130 | 122 | 298 | 177 | 38.9 | — | — |
 | mandreel | 128 | 62.2 | 115 | 89.2 | 56.8 | — | — |
@@ -91,7 +91,7 @@ of `Intl`; cloison, QuickJS and KetteVM don't, much of the difference.
 | box2d | 29.8 | 103 | 61.1 | 93.0 | 12.0 | 81.0 | — |
 | zlib | 16.0 | 24.0 | 33.0 | 25.3 | 134 | — | — |
 | typescript | 195 | 168 | 173 | 207 | 137 | — | — |
-| **geomean** | **49.9** | **55.9** | **108** | **75.5** | **27.6** | **116** (6) | **96.0** (2) |
+| **geomean** | **49.9** | **55.9** | **108** | **75.5** | **27.6** | **116** (6) | **114** (2) |
 
 ## The web apps, peak RSS in MB, with a JIT ([webapps.md](webapps.md))
 

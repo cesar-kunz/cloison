@@ -160,7 +160,7 @@ fn parse_pass<'a>(
         pending_async: false,
         arrow_end: usize::MAX,
         pending_head: Vec::new(),
-        sub: false,
+        sub: Sub::No,
         pending_pattern: None,
         pattern_names: Vec::new(),
         privates: Vec::new(),
@@ -428,8 +428,8 @@ struct Parser<'t, 'a, 'p> {
     arrow_end: usize,
     /// A `for` head pattern's names (see `head_tdz`).
     pending_head: Vec<Name>,
-    /// The statement about to be parsed is another's body.
-    sub: bool,
+    /// Whose body the statement about to be parsed is.
+    sub: Sub,
     /// A `for` head's declaration's pattern (see `pattern_declarator`).
     pending_pattern: Option<Pattern<'a>>,
     /// The names the last parameter list's patterns bind.
@@ -542,6 +542,17 @@ fn expr<'a>(arena: &'a Arenas<'a>, e: Expr<'a>) -> &'a Expr<'a> {
 }
 
 /// `s` in `arena`.
+/// Whose body a statement is (see `statement`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sub {
+    /// None's: an item of a statement list.
+    No,
+    /// A label's, the label an item of a statement list.
+    Labelled,
+    /// An `if`'s, a loop's or `with`'s, or a label's inside one.
+    Body,
+}
+
 fn stmt<'a>(arena: &'a Arenas<'a>, s: Stmt<'a>) -> &'a Stmt<'a> {
     arena.stmts.alloc(s)
 }
@@ -689,7 +700,10 @@ impl<'a> Parser<'_, 'a, '_> {
     /// An error for a word strict code reserves (just read), if it is one.
     fn strict_word(&self, s: &str) -> R<()> {
         if self.strict()
-            && matches!(s, "implements" | "interface" | "package" | "private" | "protected" | "public" | "static")
+            && matches!(
+                s,
+                "implements" | "interface" | "let" | "package" | "private" | "protected" | "public" | "static"
+            )
         {
             return Err(Error::new(self.toks[self.i - 1].pos as usize, format!("`{s}` is reserved in strict mode")));
         }
@@ -762,19 +776,31 @@ impl<'a> Parser<'_, 'a, '_> {
     fn statement(&mut self) -> R<Stmt<'a>> {
         self.deep()?;
         let pos = self.pos();
-        let sub = std::mem::replace(&mut self.sub, false);
-        // A statement's body (`if`, a loop's, a label's) is no declaration
-        // (but in sloppy code a plain function's, Annex B).
-        if sub {
+        let sub = std::mem::replace(&mut self.sub, Sub::No);
+        // A statement's body (`if`'s, a loop's, `with`'s, a label's) is a
+        // Statement, no declaration (§14.6, §14.7, §14.11, §14.13); a
+        // label's may be a plain function in sloppy code (B.3.1), but not
+        // when the label is itself an `if`'s, a loop's or `with`'s body
+        // (IsLabelledFunction, §14.6.1, §14.7.1.1, §14.11.1). (An `if`'s
+        // own function, B.3.3, is `if_branch`'s.)
+        if sub != Sub::No {
             let declaration = match self.peek() {
                 Tok::Keyword("const" | "class") => true,
                 Tok::Ident(n) if self.let_ahead(n) => !self.toks[self.i + 1].newline_before,
                 Tok::Ident(n) if self.async_function_ahead(n) => true,
-                Tok::Keyword("function") => self.strict() || self.peek_at(1) == &Tok::Punct("*"),
+                Tok::Keyword("function") => sub == Sub::Body || self.strict() || self.peek_at(1) == &Tok::Punct("*"),
                 _ => false,
             };
             if declaration {
                 return self.err("a declaration as a statement's body");
+            }
+            // An ExpressionStatement doesn't start with `let [` (§14.5),
+            // even across a line break.
+            if matches!(self.peek(), Tok::Ident(n) if &**n == "let")
+                && !self.toks[self.i].escaped
+                && self.peek_at(1) == &Tok::Punct("[")
+            {
+                return self.err("`let [` as a statement's body");
             }
         }
         let kind = match self.peek().clone() {
@@ -798,9 +824,9 @@ impl<'a> Parser<'_, 'a, '_> {
                 self.semicolon()?;
                 StmtKind::Lexical(true, decls)
             }
-            Tok::Ident(_) if !sub && self.using_ahead(false) => self.using_declaration(false)?,
-            Tok::Ident(_) if !sub && self.using_ahead(true) => self.using_declaration(true)?,
-            Tok::Ident(n) if self.let_ahead(&n) && !(sub && self.toks[self.i + 1].newline_before) => {
+            Tok::Ident(_) if sub == Sub::No && self.using_ahead(false) => self.using_declaration(false)?,
+            Tok::Ident(_) if sub == Sub::No && self.using_ahead(true) => self.using_declaration(true)?,
+            Tok::Ident(n) if self.let_ahead(&n) && !(sub != Sub::No && self.toks[self.i + 1].newline_before) => {
                 self.advance();
                 let decls = self.lexical_decls(false, false)?;
                 self.semicolon()?;
@@ -891,7 +917,7 @@ impl<'a> Parser<'_, 'a, '_> {
                 }
                 let key = self.i;
                 self.push_scope(key, false, false);
-                let r = self.in_loop(pos, |p| p.for_rest());
+                let r = self.in_loop(pos, |p| p.for_rest(is_await));
                 self.frames.pop();
                 match r? {
                     StmtKind::ForOf { kind, target, pattern, iterable, body, .. } if is_await => {
@@ -1042,7 +1068,8 @@ impl<'a> Parser<'_, 'a, '_> {
                 }
                 self.advance();
                 self.labels.push((self.current, name.clone()));
-                let body = self.sub_statement();
+                self.sub = if sub == Sub::Body { Sub::Body } else { Sub::Labelled };
+                let body = self.statement();
                 self.labels.pop();
                 StmtKind::Labeled(name, stmt(self.arena, body?))
             }
@@ -1058,9 +1085,9 @@ impl<'a> Parser<'_, 'a, '_> {
     /// A statement that is another's body (not a declaration's place:
     /// `let` there is an identifier).
     fn sub_statement(&mut self) -> R<Stmt<'a>> {
-        self.sub = true;
+        self.sub = Sub::Body;
         let r = self.statement();
-        self.sub = false;
+        self.sub = Sub::No;
         r
     }
 
@@ -1408,7 +1435,8 @@ impl<'a> Parser<'_, 'a, '_> {
         }
     }
 
-    fn for_rest(&mut self) -> R<StmtKind<'a>> {
+    /// Past `for` (and `await`, `is_await`): the rest of the statement.
+    fn for_rest(&mut self, is_await: bool) -> R<StmtKind<'a>> {
         self.expect("(")?;
         if self.using_ahead(true) {
             return self.for_using(true);
@@ -1524,7 +1552,16 @@ impl<'a> Parser<'_, 'a, '_> {
             }
             Some(ForInit::Var(decls))
         } else {
+            // (`for (async of` is no `for … of`'s head, §14.7.5: it would
+            // start `for (async of => …;;)`; `for await (async of` is.)
+            let async_of = !is_await
+                && matches!(self.peek(), Tok::Ident(n) if &**n == "async")
+                && !self.toks[self.i].escaped
+                && matches!(self.peek_at(1), Tok::Ident(n) if &**n == "of");
             let e = self.expression(true)?;
+            if async_of && matches!(e.kind, ExprKind::Ident(_)) && self.is_of() {
+                return self.err("`for (async of`");
+            }
             if (matches!(
                 e.kind,
                 ExprKind::Ident(_) | ExprKind::Member(..) | ExprKind::Index(..) | ExprKind::SuperMember(..)

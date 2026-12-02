@@ -7825,9 +7825,11 @@ impl<'a> Gen<'a> {
         let v = self.alloc(pos)?;
         let gr = self.alloc(pos)?;
         self.into(x, it)?;
-        self.intrinsic("async_iterator_kind", it, 1);
+        // (GetIterator(x, async): its `Symbol.asyncIterator` read once.)
+        self.intrinsic("async_iterator_method", it, 1);
+        self.star(received);
+        self.intrinsic("async_iterator_sync", received, 1);
         self.star(sync);
-        self.mov(sync, received);
         self.intrinsic("get_async_iterator", it, 2);
         self.star(it);
         self.emit(Op::LdaUndefined, &[]);
@@ -8463,12 +8465,14 @@ impl<'a> Gen<'a> {
         self.into(iterable, v)?;
         match sync {
             Some(sync) => {
-                self.intrinsic("async_iterator_kind", v, 1);
-                self.star(sync);
-                // (`[iterable, sync]`.)
+                // (`[iterable, method]`: GetIterator(iterable, async), its
+                // `Symbol.asyncIterator` read once.)
                 let mark = self.temp;
                 let (t, s) = (self.alloc(pos)?, self.alloc(pos)?);
+                self.intrinsic("async_iterator_method", v, 1);
                 self.star(s);
+                self.intrinsic("async_iterator_sync", s, 1);
+                self.star(sync);
                 self.mov(v, t);
                 self.intrinsic("get_async_iterator", t, 2);
                 self.temp = mark;

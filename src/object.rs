@@ -851,6 +851,10 @@ pub struct Shape {
     /// shape straight into its slot, as no prototype has it
     /// ([`Shape::proto_lineage`]): one getting it drops the code.
     pub(crate) ext_store_relied: Cell<bool>,
+    /// A delete's shared successor, or made from one by adding
+    /// properties: a further delete takes the object to dictionary mode
+    /// (see `Vm::delete_named`). Set when the shape is made.
+    pub(crate) from_delete: bool,
 }
 
 /// Field cells per chunk of a [`CellSlab`].
@@ -1171,6 +1175,9 @@ pub const DONT_DELETE: u8 = 4;
 /// setter (`undefined` where missing). Inline caches never cache one; the
 /// runtime calls them (see `Vm::get`, `Vm::set`).
 pub const ACCESSOR: u8 = 8;
+/// Not an attribute: the attributes of a delete's transition, under the
+/// name deleted (see `Vm::delete_named`).
+pub const DELETED: u8 = 0x80;
 
 crate::layout::same_layout!(Shape, crate::layout::ShapeHead: elems_code, family, push, class, proto);
 
@@ -1728,6 +1735,7 @@ mod tests {
             proto_relied: Cell::new(0),
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
+            from_delete: false,
         };
         assert_eq!(s.location(0), 32);
         assert_eq!(s.location(1), 40);
@@ -1772,6 +1780,7 @@ mod tests {
                 proto_relied: Cell::new(0),
                 proto_lineage: Cell::new(false),
                 ext_store_relied: Cell::new(false),
+                from_delete: false,
             };
             // The thread's first chunk in memory filled, `used` and all set,
             // as the allocator may give: given to the slab directly, not

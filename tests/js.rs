@@ -9303,10 +9303,15 @@ total + " " + obj.x;
 /// collections of `src` scan. The stretch is 512 KB of a test thread's
 /// 2 MB: under a smaller `RUST_MIN_STACK` (below 1 MB or so) the tests
 /// using this overflow their stack.
-#[inline(never)]
 fn below(vm: &mut Vm, src: &str) -> String {
+    below_run(vm, &cloison::js::compile(src).unwrap())
+}
+
+/// [`below`], for a script compiled already.
+#[inline(never)]
+fn below_run(vm: &mut Vm, module: &cloison::asm::Checked) -> String {
     let pad = std::hint::black_box([0usize; 1 << 16]);
-    let r = vm.run(&cloison::js::compile(src).unwrap()).map(|v| display(v, vm)).unwrap();
+    let r = vm.run(module).map(|v| display(v, vm)).unwrap();
     std::hint::black_box(&pad);
     r
 }
@@ -9439,6 +9444,18 @@ out.join(" ");
 /// prototype goes with its objects' shape), the caches answer for the
 /// prototype left and for a new one, in the interpreter and in code
 /// compiled from them. The expected values are Node's.
+///
+/// The collections run in a script of their own, run again (at most
+/// three times, each script kept so that the next one's bytecode is
+/// elsewhere) while the prototype lives. A full collection takes a
+/// compiled version for running when any native stack word points into
+/// it (#346), and a slot of the interpreter's frames under `$262.gc`'s
+/// call holds the running script's bytecode address with its low byte
+/// cleared: when that bytecode was allocated just past `run`'s `JitCode`,
+/// the word points into it, and the version keeps the prototype its code
+/// embeds. That failed the test in 1 of 24 whole-binary runs in release
+/// under load (2026-12-02); a retention other than such a word keeps the
+/// prototype at every try.
 #[test]
 fn a_dead_holders_cache_way_is_cleared() {
     let warm = r#"
@@ -9456,11 +9473,15 @@ deep(50, function () {
   out.push(run(Object.create(p), 20));
 });
 "#;
+    let collect = r#"
+$262.gc();
+$262.gc();
+$262.gc();
+var gone = wr.deref() === undefined;
+gone;
+"#;
     let rest = r#"
-$262.gc();
-$262.gc();
-$262.gc();
-out.push(wr.deref() === undefined);
+out.push(gone);
 out.push(get(keep), call(keep), run(keep, 20), run(Object.create(proto(3)), 20));
 out.push(run(keep, 5000), run(Object.create(proto(4)), 5000), get(keep), call(keep));
 out.join(" ");
@@ -9471,6 +9492,13 @@ out.join(" ");
         let warm = if jit { warm.replace("20)", "5000)") } else { warm.to_string() };
         let mut vm = Vm::new();
         vm.run(&cloison::js::compile(&warm).unwrap()).unwrap();
+        let mut scripts = Vec::new();
+        while scripts.len() < 3 {
+            scripts.push(cloison::js::compile(collect).unwrap());
+            if below_run(&mut vm, scripts.last().unwrap()) == "true" {
+                break;
+            }
+        }
         let first = if jit { "55000 110000" } else { "220 440" };
         assert_eq!(below(&mut vm, rest), format!("{first} true 1 10 220 660 55000 220000 1 10"), "compiled: {jit}");
         assert!(vm.jit_stencils("run").is_some());

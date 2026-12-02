@@ -1560,10 +1560,17 @@ impl Shape {
     /// more general elements yet (V8's stable maps): an object known to have
     /// at least this shape has exactly it. Not for a prototype's (unique)
     /// shape, nor for arrays and strings, whose elements' type changes in
-    /// compiled code (`array_push`).
+    /// compiled code (`array_push`). Nor once an object of it became a
+    /// prototype ([`Shape::proto_lineage`]): it left for a copy of its
+    /// own, which extends this one (`jit::extends`) and gains properties
+    /// in no transition from it, so an object typed as having at least
+    /// this shape (a join with the copy's, a field's type) may have them,
+    /// shadowing what a load as cached for this shape takes from a
+    /// prototype or as absent.
     pub fn is_stable(&self) -> bool {
         !self.unique
             && !self.left.get()
+            && !self.proto_lineage.get()
             && !matches!(self.class, Class::Array | Class::String)
             && self.transitions.borrow().is_empty()
             && self.elem_transitions.borrow().is_empty()

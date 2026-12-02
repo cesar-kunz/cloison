@@ -1512,6 +1512,13 @@ pub struct Vm {
     /// Those of `eval_envs` in use (the rest kept for their room).
     // gc: none (a count)
     pub(crate) eval_depth: usize,
+    /// In parameter expressions, the parameters' names (and `arguments`)
+    /// the running direct `eval`'s code may not declare: none of its
+    /// Annex B functions in blocks has a `var` by them (see
+    /// `intrinsics::eval_annex_b`), and its own `eval`s outside its
+    /// functions get them (`intrinsics::eval_param_names`).
+    // gc: none (atoms)
+    pub(crate) eval_params_blocked: Vec<crate::object::Atom>,
     /// `eval`s' code, by their source and where they run: what it
     /// compiles to depends on nothing else (see `Vm::cached_eval`). By
     /// their hash ([`Vm::eval_hash`]: found from the source string's
@@ -2022,6 +2029,7 @@ impl Vm {
             native_new_target: (Value::EMPTY, Value::EMPTY),
             eval_envs: Vec::new(),
             eval_depth: 0,
+            eval_params_blocked: Vec::new(),
             eval_cache: Default::default(),
             eval_kept: 0,
             eval_uses: 0,
@@ -5398,6 +5406,11 @@ impl Vm {
         self.global_lexicals_obj().shape().live().lookup(name)
     }
 
+    /// Whether the global object has its own property `name`.
+    pub(crate) fn global_has_own(&self, name: Atom) -> bool {
+        self.global_obj().shape().live().lookup(name).is_some()
+    }
+
     /// A global name's load (GetBindingValue) finding the global scope's
     /// block-scoped binding, which comes before the global object: its
     /// value (or a ReferenceError, not initialized yet), cached in `ic`'s
@@ -5470,7 +5483,7 @@ impl Vm {
 
     /// Whether global `name` exists (HasBinding): on the global object or
     /// its prototypes, a proxy among them asked (its `has` trap).
-    fn has_global(&mut self, name: Atom) -> Result<bool> {
+    pub(crate) fn has_global(&mut self, name: Atom) -> Result<bool> {
         let g = self.global_obj();
         if crate::proxy::chain_has_proxy(self, g) {
             return crate::proxy::generic_has(self, object_value(g.ptr()), Key::Name(name));

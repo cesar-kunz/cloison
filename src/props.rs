@@ -1467,9 +1467,10 @@ impl Vm {
         Ok(Obj::of(self.mu().new_wrapper(v).v()))
     }
 
-    /// ToPropertyKey of `v`.
-    pub(crate) fn to_key(&mut self, v: Value) -> Key {
-        self.property_key(v)
+    /// ToPropertyKey of `v` (§7.1.19): an object's ToPrimitive, which
+    /// may give a symbol, its errors thrown.
+    pub(crate) fn to_key(&mut self, v: Value) -> Result<Key> {
+        crate::intrinsics::to_property_key(self, v)
     }
 
     /// `o[key]`, generically.
@@ -1727,7 +1728,7 @@ fn object_arg(v: Value, what: &str) -> Result<Obj> {
 /// `Object.defineProperty(o, key, descriptor)`.
 fn object_define_property(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let o = object_arg(arg(&a, 0), "Object.defineProperty")?;
-    let key = vm.to_key(arg(&a, 1));
+    let key = vm.to_key(arg(&a, 1))?;
     // (Its values, maybe getters' new objects, held across a proxy's
     // trap lookup: rooted.)
     let sc = Scope::new(vm);
@@ -2240,7 +2241,7 @@ fn object_group_by(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 
 /// `Object.prototype.hasOwnProperty(key)`.
 fn object_has_own_property(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
-    let key = vm.to_key(arg(&a, 0));
+    let key = vm.to_key(arg(&a, 0))?;
     // take: given at once to the next call.
     let o = vm.to_obj_b(this)?.take();
     if vm.proxies_exist {
@@ -2337,7 +2338,7 @@ fn define_accessor_half(vm: &mut Vm, this: Value, a: &[Value], setter: bool) -> 
     if !is_callable(f) {
         return Err(Error::type_error("Getter must be a function"));
     }
-    let key = vm.to_key(arg(a, 0));
+    let key = vm.to_key(arg(a, 0))?;
     let d = Desc {
         get: (!setter).then_some(f),
         set: setter.then_some(f),
@@ -2362,7 +2363,7 @@ fn object_define_setter(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> 
 fn lookup_accessor_half(vm: &mut Vm, this: Value, a: &[Value], setter: bool) -> Result<Value> {
     let sc = Scope::new(vm);
     let o = vm.to_object_b(this)?.root(&sc).v();
-    let key = vm.to_key(arg(a, 0));
+    let key = vm.to_key(arg(a, 0))?;
     // (A proxy's through its traps: each object held across them, rooted.)
     let p = sc.root(o);
     while p.v().is_cell() {

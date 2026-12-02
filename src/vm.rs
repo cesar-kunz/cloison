@@ -2152,7 +2152,7 @@ impl Vm {
         let fp = vm.new_object_with(Class::Native, op, 0);
         unsafe { (*fp.ptr()).code.init(vm.native_code("", function_prototype_fn, 0, crate::jit::Ty::Any, false)) };
         vm.function_prototype = fp.ptr();
-        vm.array_prototype = vm.new_plain(op).ptr();
+        vm.array_prototype = vm.new_object_with(Class::Array, op, 4).ptr();
         // `String.prototype` is a string object (of `""`, set below) and
         // `Number.prototype` a number object (of 0).
         vm.string_prototype = vm.new_object_with(Class::Wrapper, op, 4).ptr();
@@ -6509,7 +6509,15 @@ impl Vm {
             // A string's characters can't be changed; a typed array stores
             // within its length only (a buffer has no elements).
             match o.class() {
-                Class::String => {
+                // (Nor a symbol's or a bigint's: a primitive's own
+                // property can't be made, §10.1.9.2 step 2.c, and a
+                // strict store throws, but for a setter on its prototype
+                // chain.)
+                Class::String | Class::Symbol | Class::BigInt => {
+                    if o.class() != Class::String {
+                        let p = self.realm_proto(o).map_or(o.shape().live().proto, |p| object_value(p.ptr()));
+                        return self.set_primitive_element(obj, p, i, value);
+                    }
                     self.store_failed = true;
                     return Ok(());
                 }
@@ -6581,7 +6589,32 @@ impl Vm {
         if self.own_property(o, Key::Index(i)).is_some() {
             return Ok(false);
         }
-        let mut p = o.shape().live().proto;
+        self.set_element_through(obj, o.shape().live().proto, i, value)
+    }
+
+    /// `obj[i] = value` for primitive `obj`, whose prototype (its
+    /// wrapper's) is `p`: ToObject(obj).[[Set]](i, value, obj)
+    /// (§6.2.5.6 step 3.d): OrdinarySet calls a setter found on the
+    /// chain with the primitive as `this`; any other outcome fails, a
+    /// primitive having no own property to make or change (§10.1.9.2
+    /// step 2.c), so a strict store throws.
+    #[cold]
+    #[inline(never)]
+    fn set_primitive_element(&mut self, obj: Value, p: Value, i: u32, value: Value) -> Result<()> {
+        let done = if crate::proxy::chain_has_proxy(self, Obj::of(p)) {
+            crate::proxy::generic_set(self, p, Key::Index(i), value, obj)?
+        } else {
+            self.set_element_through(obj, p, i, value)?
+        };
+        if !done {
+            self.store_failed = true;
+        }
+        Ok(())
+    }
+
+    /// The prototype walk of [`Vm::set_new_element`] from `p`: whether a
+    /// setter, a read-only element or a typed array there took the store.
+    fn set_element_through(&mut self, obj: Value, mut p: Value, i: u32, value: Value) -> Result<bool> {
         while p.is_cell() {
             let po = Obj::of(p);
             if let Some(d) = self.own_property(po, Key::Index(i)) {
@@ -9848,7 +9881,18 @@ pub(crate) fn number_to_string_method(vm: &mut Vm, this: Value, a: Args<'_>) -> 
 }
 
 fn object_constructor(vm: &mut Vm, _: Value, args: Args<'_>) -> Result<Value> {
-    vm.is_construct();
+    // §20.1.1.1 step 1: constructed with another `new.target` (a
+    // subclass's `super(value)`), a new object of its prototype, the
+    // value ignored.
+    if vm.is_construct() {
+        let f = vm.callee_obj();
+        if vm.native_new_target.0 == object_value(f.ptr()) {
+            let op = object_value(vm.object_prototype);
+            let sc = crate::brand::Scope::new(vm);
+            let p = sc.root(vm.take_new_target(f, op)?);
+            return Ok(vm.mu().new_plain(p.v()).v());
+        }
+    }
     match args.first() {
         Some(&v) if !v.is_undefined() && !v.is_null() => Ok(object_value(vm.to_obj_b(v)?.take().ptr())),
         _ => {

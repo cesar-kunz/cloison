@@ -4254,7 +4254,12 @@ unsafe fn to_primitive_object(vm: &mut Vm, v: Value, hint: u8) -> Value {
         if vm.conv_failed() {
             return Value::UNDEFINED;
         }
-        if vm.to_primitive_defined || vm.proxies_exist && crate::proxy::is_proxy(vm, Obj::from_ptr(as_object(v))) {
+        // (A `Symbol` wrapper's is `Symbol.prototype`'s, unless deleted:
+        // its symbol, which ToString and ToNumber then refuse.)
+        if vm.to_primitive_defined
+            || crate::vm::wrapped(v).is_some_and(crate::symbol::is_symbol)
+            || vm.proxies_exist && crate::proxy::is_proxy(vm, Obj::from_ptr(as_object(v)))
+        {
             let fail = |vm: &mut Vm, e: Error| {
                 vm.conv_error.get_or_insert(e);
                 vm.conv_thrown = true;

@@ -177,17 +177,15 @@ pub(crate) fn to_string(vm: &mut Vm, v: Value) -> Result<Value> {
 
 /// ToPropertyKey, its errors thrown.
 pub(crate) fn to_property_key(vm: &mut Vm, v: Value) -> Result<Key> {
-    if crate::symbol::is_symbol(v) {
-        return Ok(Key::Name(crate::symbol::symbol_atom(vm, v)));
-    }
-    let v = if v.is_cell() && !crate::vm::is_string(v) {
+    let v = if v.is_cell() && !crate::vm::is_string(v) && !crate::symbol::is_symbol(v) {
         let p = crate::interp::to_primitive_string(v);
         if vm.conv_thrown {
             return Err(vm.take_conv_error());
         }
         if crate::symbol::is_symbol(p) {
-            return Ok(Key::Name(crate::symbol::symbol_atom(vm, p)));
+            return Ok(vm.property_key(p));
         }
+        // take: a primitive's string, keyed at once.
         vm.to_string_b(p)?.take()
     } else {
         v

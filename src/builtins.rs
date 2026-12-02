@@ -1819,15 +1819,20 @@ fn number_to_locale_string(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Valu
 
 // ---- What ToPrimitive calls ----
 
-/// `Object.prototype.toString`: `[object Array]`, `[object Object]`, ….
+/// `Object.prototype.toString` (§20.1.3.6): `[object Array]`, `[object
+/// Object]`, …. The builtinTag comes from internal slots only, then
+/// `@@toStringTag` replaces it if a string.
 pub(crate) fn object_to_string(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
     let primitive_tag = |v: Value| {
         if v.is_bool() {
             "Boolean"
         } else if v.is_number() {
             "Number"
-        } else {
+        } else if crate::vm::string_len(v).is_some() {
             "String"
+        } else {
+            // (A bigint's or a symbol's wrapper.)
+            "Object"
         }
     };
     let tag = if this.is_undefined() {
@@ -1852,13 +1857,10 @@ pub(crate) fn object_to_string(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<
             {
                 "Arguments"
             }
-            Class::Map => "Map",
-            Class::Set => "Set",
-            Class::WeakMap => "WeakMap",
-            Class::WeakSet => "WeakSet",
-            Class::DataView => "DataView",
-            Class::Promise => "Promise",
-            Class::Symbol => "Symbol",
+            // (Map, Set, Promise, a symbol… have no builtinTag of their
+            // own, §20.1.3.6 steps 5-14: their prototype's
+            // @@toStringTag names them, and with it deleted they are
+            // `[object Object]`.)
             // (A proxy of an array is one.)
             Class::Proxy if crate::proxy::is_array(vm, this)? => "Array",
             _ => "Object",
@@ -3256,7 +3258,8 @@ fn regexp_exec(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
 fn regexp_test(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     // (Through a user's `exec`, as the spec has it.)
     if crate::props::is_object(this) && !pristine(vm, this)? {
-        let s = vm.with_args(&[arg(&a, 0)], |vm, a| string_fn(vm, Value::UNDEFINED, a))?;
+        // (ToString, §22.2.6.16 step 3: a symbol refused.)
+        let s = crate::intrinsics::to_string(vm, arg(&a, 0))?;
         // (`s`, maybe a new string, rooted across `exec`'s getter.)
         return Ok(Value::from_bool(
             !{
@@ -3344,7 +3347,8 @@ fn regexp_symbol<const K: usize>(vm: &mut Vm, this: Value, a: Args<'_>) -> Resul
     if !crate::props::is_object(this) {
         return Err(Error::type_error("RegExp method called on an incompatible receiver"));
     }
-    let s = vm.with_args(&[arg(&a, 0)], |vm, a| string_fn(vm, Value::UNDEFINED, a))?;
+    // (ToString, §22.2.6.12 step 3: a symbol refused.)
+    let s = crate::intrinsics::to_string(vm, arg(&a, 0))?;
     // (`s`, maybe a new string, rooted: read after `this`'s getters run.)
     {
         let sc = Scope::new(vm);

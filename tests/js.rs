@@ -8069,6 +8069,29 @@ Object.keys(o).length + " " + o.p31
 }
 
 #[test]
+fn objects_deleting_the_same_property_share_a_shape() {
+    // A plain object deleting a property not its last takes its shape's
+    // successor for that delete, shared: 100,000 objects of one shape
+    // deleting `b`, and then some of them `a` (dictionary mode), leave a
+    // handful of shapes (each made a shape with a table and a cell for
+    // each property: 100,000 shapes, 204 MB).
+    let src = r#"
+var xs = [];
+for (var i = 0; i < 100000; i++) { var o = { a: i, b: "s", c: i * 0.5, d: null }; delete o.b; xs.push(o); }
+for (var i = 0; i < 100; i++) delete xs[i].a;
+var s = 0;
+for (var i = 0; i < xs.length; i++) s += (xs[i].a | 0) + xs[i].c;
+s + " " + Object.keys(xs[5]).join() + " " + Object.keys(xs[500]).join()
+"#;
+    let mut vm = Vm::new();
+    let before = vm.memory_stats()[0];
+    let r = vm.run(&cloison::js::compile(src).unwrap()).map(|v| display(v, &vm)).map_err(|e| e.to_string());
+    assert_eq!(r.as_deref(), Ok("7499920050 c,d a,c,d"));
+    let shapes = vm.memory_stats()[0] - before;
+    assert!(shapes < 1000, "{shapes} shapes");
+}
+
+#[test]
 fn a_table_filled_by_keyed_stores_makes_no_shape_per_key() {
     // A plain object given keys made at run time goes to dictionary mode
     // at its 129th (`Vm::add_property_keyed`): 20 tables of 5,000 keys

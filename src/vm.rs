@@ -15,8 +15,8 @@ use std::fmt;
 use crate::asm::Module;
 use crate::heap::Heap;
 use crate::object::{
-    ACCESSOR, Atom, Class, DONT_DELETE, DONT_ENUM, FieldCell, FieldType, Object, PROTOTYPE, READ_ONLY, Shape, Slots,
-    as_object, field_fits, object_value,
+    ACCESSOR, Atom, Class, DELETED, DONT_DELETE, DONT_ENUM, FieldCell, FieldType, Object, PROTOTYPE, READ_ONLY, Shape,
+    Slots, as_object, field_fits, object_value,
 };
 use crate::value::Value;
 
@@ -3069,6 +3069,7 @@ impl Vm {
             proto_relied: Cell::new(0),
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
+            from_delete: false,
         });
         self.roots.insert(key, s);
         s
@@ -3104,6 +3105,7 @@ impl Vm {
             proto_relied: Cell::new(0),
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
+            from_delete: false,
         })
     }
 
@@ -3163,6 +3165,10 @@ impl Vm {
             proto_relied: Cell::new(0),
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
+            from_delete: {
+                let p = Self::lineage_parent(s);
+                !p.is_null() && p.live().from_delete
+            },
         });
         if !s.unique {
             self.shape_left_stable(s);
@@ -3253,6 +3259,10 @@ impl Vm {
             proto_relied: Cell::new(0),
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
+            from_delete: {
+                let p = Self::lineage_parent(s);
+                !p.is_null() && p.live().from_delete
+            },
         };
         crate::object::set_shape(o.ptr(), self.add_shape(u));
         // What compiled code assumed of `o` before must hold of it as a
@@ -3937,6 +3947,10 @@ impl Vm {
             proto_relied: Cell::new(0),
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
+            from_delete: {
+                let p = Self::lineage_parent(s);
+                !p.is_null() && p.live().from_delete
+            },
         });
         if !s.unique {
             self.shape_left_stable(s);
@@ -5357,6 +5371,7 @@ impl Vm {
                 proto_relied: Cell::new(0),
                 proto_lineage: Cell::new(false),
                 ext_store_relied: Cell::new(false),
+                from_delete: false,
             };
             crate::object::set_shape(o.ptr(), self.add_shape(u));
             // A prototype's: code that relied on it is dropped. Another
@@ -5886,16 +5901,22 @@ impl Vm {
             if s.attrs()[slot as usize] & DONT_DELETE != 0 {
                 return false;
             }
-            // An ordinary object deleting again (its shape unique: a
-            // delete's copy, or a property added since) goes to dictionary
+            // An ordinary object deleting again (its shape unique, a
+            // delete's copy or a property added since; or shared, a
+            // delete's successor or made from one) goes to dictionary
             // mode, where its deletes and adds change its shape in place
             // (V8 normalizes at the first: `LookupIterator::Delete`). At its
-            // first delete it gets a unique shape of its own, which caches
-            // still hold: objects that delete once and are read after keep
-            // their reads cached (100 such objects read 2M times took 5.6
-            // times as long in dictionary mode). Other objects get a unique
-            // shape for each delete.
-            if !s.dictionary && s.unique && self.may_be_dictionary(o) {
+            // first delete it gets a shape caches still hold: objects that
+            // delete once and are read after keep their reads cached (100
+            // such objects read 2M times took 5.6 times as long in
+            // dictionary mode). From a shared shape, it is that shape's
+            // successor for the delete, shared too (a transition under the
+            // name with attributes [`DELETED`]): 100,000 objects of a shape
+            // deleting a property each made a shape of their own. Other
+            // objects get a unique shape for each delete.
+            let plain = self.may_be_dictionary(o);
+            let from_delete = !s.unique && !s.fixed && plain && s.from_delete;
+            if !s.dictionary && (s.unique || from_delete) && plain {
                 self.to_dictionary(o);
             }
             if o.shape().live().dictionary {
@@ -5926,42 +5947,61 @@ impl Vm {
             for &cell in s.fields() {
                 self.field_made_mutable(&*cell);
             }
-            let mut fields = Vec::with_capacity(kept.len());
-            for &k in &kept {
-                let cell = self.new_field_cell();
-                (*cell).set((*s.fields()[k as usize]).get());
-                fields.push(cell);
-            }
-            let u = Shape {
-                class: s.class,
-                proto: s.proto,
-                capacity: Cell::new(s.capacity.get()),
-                slots: Slots::new(
-                    &kept.iter().map(|&k| s.keys()[k as usize]).collect::<Vec<_>>(),
-                    &kept.iter().map(|&k| s.attrs()[k as usize]).collect::<Vec<_>>(),
-                    &fields,
-                ),
-                elems: s.elems,
-                elems_code: s.elems_code,
-                family: std::ptr::null(),
-                push: Cell::new(std::ptr::null_mut()),
-                unique: true,
-                fixed: false,
-                transitions: Default::default(),
-                elem_transitions: Default::default(),
-                relied: Cell::new(false),
-                left: Cell::new(false),
-                lineage_relied: Cell::new(false),
-                parent: std::ptr::null(),
-                mark: Default::default(),
-                traced: Cell::new(0),
-                pinned: Cell::new(false),
-                dictionary: false,
-                proto_relied: Cell::new(0),
-                proto_lineage: Cell::new(false),
-                ext_store_relied: Cell::new(false),
+            let shared = !s.unique && !s.fixed && plain;
+            let found = if shared { self.find_transition(s, name, DELETED) } else { None };
+            let new = match found {
+                Some(t) => t,
+                None => {
+                    // (A shared successor shares the kept fields' cells, as
+                    // a fixed one does: every object leaving `s` for it has
+                    // values of their types.)
+                    let mut fields = Vec::with_capacity(kept.len());
+                    for &k in &kept {
+                        if shared {
+                            fields.push(s.fields()[k as usize]);
+                            continue;
+                        }
+                        let cell = self.new_field_cell();
+                        (*cell).set((*s.fields()[k as usize]).get());
+                        fields.push(cell);
+                    }
+                    let u = Shape {
+                        class: s.class,
+                        proto: s.proto,
+                        capacity: Cell::new(s.capacity.get()),
+                        slots: Slots::new(
+                            &kept.iter().map(|&k| s.keys()[k as usize]).collect::<Vec<_>>(),
+                            &kept.iter().map(|&k| s.attrs()[k as usize]).collect::<Vec<_>>(),
+                            &fields,
+                        ),
+                        elems: s.elems,
+                        elems_code: s.elems_code,
+                        family: std::ptr::null(),
+                        push: Cell::new(std::ptr::null_mut()),
+                        unique: !shared,
+                        fixed: false,
+                        transitions: Default::default(),
+                        elem_transitions: Default::default(),
+                        relied: Cell::new(false),
+                        left: Cell::new(false),
+                        lineage_relied: Cell::new(false),
+                        parent: std::ptr::null(),
+                        mark: Default::default(),
+                        traced: Cell::new(0),
+                        pinned: Cell::new(false),
+                        dictionary: false,
+                        proto_relied: Cell::new(0),
+                        proto_lineage: Cell::new(false),
+                        ext_store_relied: Cell::new(false),
+                        from_delete: shared,
+                    };
+                    let t = self.add_shape(u);
+                    if shared {
+                        self.add_transition(s, name, DELETED, t);
+                    }
+                    t
+                }
             };
-            let new = self.add_shape(u);
             crate::object::set_shape(o.ptr(), new);
             for (k, v) in values.into_iter().enumerate() {
                 let at = Object::slot(o.ptr(), new.live().location(k as u32));
@@ -6069,6 +6109,7 @@ impl Vm {
                 proto_relied: Cell::new(0),
                 proto_lineage: Cell::new(false),
                 ext_store_relied: Cell::new(false),
+                from_delete: false,
             });
             crate::object::set_shape(o.ptr(), d);
         }
@@ -6167,6 +6208,7 @@ impl Vm {
                 proto_relied: Cell::new(0),
                 proto_lineage: Cell::new(false),
                 ext_store_relied: Cell::new(false),
+                from_delete: false,
             });
             crate::object::set_shape(o.ptr(), u);
         }
@@ -7674,6 +7716,7 @@ impl Vm {
                 proto_relied: Cell::new(0),
                 proto_lineage: Cell::new(false),
                 ext_store_relied: Cell::new(false),
+                from_delete: s.from_delete,
             });
             // Out-of-line room for the slots past the object's capacity.
             let cap = new.live().capacity.get() as usize;
@@ -8221,6 +8264,7 @@ impl Vm {
             proto_relied: Cell::new(0),
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
+            from_delete: false,
         };
         crate::object::set_shape(g.ptr(), self.add_shape(u));
         if g.flags() & PROTOTYPE != 0 {

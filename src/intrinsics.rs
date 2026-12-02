@@ -83,7 +83,8 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("private_method", private_method),
     ("private_has", private_has),
     ("async_gen_yield", async_gen_yield),
-    ("async_iterator_kind", async_iterator_kind),
+    ("async_iterator_method", async_iterator_method_or_sync),
+    ("async_iterator_sync", async_iterator_sync),
     ("get_async_iterator", get_async_iterator),
     ("async_iterator_next", async_iterator_next),
     ("async_iterator_value", async_iterator_value),
@@ -2053,22 +2054,34 @@ fn async_iterator_method_raw(vm: &mut Vm, v: Value) -> Result<Option<Value>> {
     Ok((!m.peek().is_undefined() && !m.peek().is_null()).then_some(m.peek()))
 }
 
-/// A `for await`'s iterable `[v]`: whether it has no async iterator, its
-/// sync one used instead.
-fn async_iterator_kind(vm: &mut Vm, a: &[Value]) -> Result<Value> {
-    Ok(Value::from_bool(async_iterator_method(vm, a[0])?.peek().is_none()))
+/// GetIterator(`[v]`, async)'s first step, for `for await` and `yield*`
+/// (ECMA-262 7.4.3): GetMethod(v, @@asyncIterator), read once, a function
+/// (a TypeError if not callable) or, if there's none, `true`: its sync
+/// iterator used instead ([`async_iterator_sync`], [`get_async_iterator`]).
+fn async_iterator_method_or_sync(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+    let Some(m) = async_iterator_method(vm, a[0])?.peek() else {
+        return Ok(Value::TRUE);
+    };
+    if !crate::props::is_callable(m) {
+        return Err(Error::type_error("Symbol.asyncIterator is not a function"));
+    }
+    Ok(m)
 }
 
-/// `[v, sync]`: `v`'s async iterator (with `sync`, its iterator).
+/// `[m]`, what [`async_iterator_method_or_sync`] gave: whether the
+/// iterator is a sync one, stepped as AsyncFromSyncIterator.
+fn async_iterator_sync(_: &mut Vm, a: &[Value]) -> Result<Value> {
+    Ok(Value::from_bool(a[0] == Value::TRUE))
+}
+
+/// `[v, m]`, `m` what [`async_iterator_method_or_sync`] gave: `v`'s async
+/// iterator, `m()` (with `true`, its sync iterator's record).
 fn get_async_iterator(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     if a[1] == Value::TRUE {
         let it = crate::symbol::get_iterator(vm, a[0])?;
         return crate::symbol::sync_record(vm, it).map(Fresh::take);
     }
-    let m = async_iterator_method(vm, a[0])?.peek().unwrap_or(Value::UNDEFINED);
-    if !crate::props::is_callable(m) {
-        return Err(Error::type_error("Symbol.asyncIterator is not a function"));
-    }
+    let m = a[1];
     let sc_it = Scope::new(vm);
     let it = vm.call_b(m, a[0], &[])?.root(&sc_it);
     if !crate::props::is_object(it.peek()) {

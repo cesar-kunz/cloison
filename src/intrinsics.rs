@@ -1,7 +1,8 @@
 //! Runtime helpers that bytecode calls through `Intrinsic(id, first, n)`:
 //! `acc = INTRINSICS[id](r[first..first + n])`. What the front end
 //! desugars newer syntax into (spread, templates, computed keys, …), slow
-//! paths all: the JIT leaves them to the interpreter.
+//! paths all: compiled code calls the common ones through the runtime
+//! ([`runs_compiled`]) and leaves before the others.
 
 use crate::brand::{Args, Fresh, Scope};
 use crate::interp::to_string_units;
@@ -165,9 +166,89 @@ pub fn id(name: &str) -> u8 {
 /// any other, but a function is no slower to compile for having one: it
 /// counts neither as [`crate::bytecode::Op::Intrinsic`] for when its
 /// calls enter compiled code nor against inlining it.
+///
+/// `vm::ops` counts any intrinsic a `Throw` follows in straight-line code
+/// as cold too (whatever it is: `template_object`, `private_get`, a
+/// direct `eval`). What that promises: such a function may be inlined or
+/// called directly, and the intrinsic, reached there, runs in the
+/// interpreter after an exit, in the frame the exit wrote (`jit::
+/// materialize`, `jit::direct_exit`): its registers, code, caller, `new`
+/// flag and function (written by a closure's or a code's guard, or the
+/// direct call). An intrinsic reading more of its frame than that (the
+/// arguments past the parameters, an inlined frame's `arguments`) must not
+/// be counted cold so.
 pub(crate) fn is_cold(id: u8) -> bool {
     matches!(INTRINSICS[id as usize].0, "require_coercible" | "throw_delete")
 }
+
+/// Whether compiled code calls the intrinsic `id` through the runtime
+/// (`jit::rt_intrinsic`) rather than exiting before it: one that reads
+/// its arguments alone, nothing of its frame (its header, `arguments`,
+/// the code: not `template_object`, whose cache tells the codes using
+/// it), and writes `acc` alone, but `pattern_skip`, which steps
+/// `IteratorOpen`'s state in its two registers as `IteratorNext` does.
+/// Such a function is no slower to compile or enter for having one.
+pub(crate) fn runs_compiled(id: u8) -> bool {
+    matches!(
+        INTRINSICS.get(id as usize).map(|i| i.0),
+        Some(
+            "spread"
+                | "call_spread"
+                | "construct_spread"
+                | "template"
+                | "template_part"
+                | "define_field"
+                | "name_function"
+                | "throw_const"
+                | "property_key"
+                | "literal_proto"
+                | "define_method"
+                | "class_call_check"
+                | "get_iterator"
+                | "iterator_step"
+                | "iterator_close"
+                | "iterator_close_quiet"
+                | "pattern_step"
+                | "pattern_skip"
+                | "iterator_rest"
+                | "require_coercible"
+                | "object_rest"
+                | "to_object"
+                | "throw_delete"
+                | "exp"
+                | "copy_data_properties"
+        )
+    )
+}
+
+/// Whether intrinsic `id` steps `IteratorOpen`'s state in place, as
+/// `IteratorNext` does (see [`pattern_skip`]).
+pub(crate) fn steps_state(id: u8) -> bool {
+    id == PATTERN_SKIP
+}
+
+/// The id of intrinsic `name`, found as the program compiles (for the
+/// runtime's tests of an id, without a lookup by name each time).
+const fn const_id(name: &str) -> u8 {
+    let mut i = 0;
+    while i < INTRINSICS.len() {
+        let (n, k) = (INTRINSICS[i].0.as_bytes(), name.as_bytes());
+        if n.len() == k.len() {
+            let mut j = 0;
+            while j < n.len() && n[j] == k[j] {
+                j += 1;
+            }
+            if j == n.len() {
+                return i as u8;
+            }
+        }
+        i += 1;
+    }
+    panic!("no such intrinsic")
+}
+
+/// `pattern_skip`'s id.
+pub(crate) const PATTERN_SKIP: u8 = const_id("pattern_skip");
 
 fn arg(a: &[Value], i: usize) -> Value {
     a.get(i).copied().unwrap_or(Value::UNDEFINED)

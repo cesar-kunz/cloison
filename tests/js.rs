@@ -4632,6 +4632,140 @@ t;";
 }
 
 #[test]
+fn an_inlined_frame_makes_its_arguments_before_an_upvalue_load() {
+    // A headless canvas's method, `function () { fold(id + 1, arguments)
+    // }` with `fold` and `id` upvalues, inlined: its `arguments` is made
+    // in compiled code. (The upvalue load after it was taken to read
+    // `acc`, so the `arguments` left at each call.)
+    let src = "var put = (function () {
+  var calls = 0, id = 4;
+  function fold(id, args) { calls += id + args.length; }
+  return [function () { fold(id + 1, arguments); }, function () { return calls; }];
+})();
+var ctx = { put: put[0] };
+function f(a, n) {
+  var s = 0;
+  for (var i = 0; i < n; i++) s = (s + a[i & 15]) | 0;
+  ctx.put(a, n, s);
+  return s;
+}
+var a = []; for (var i = 0; i < 16; i++) a.push(i);
+var t = 0;
+for (var k = 0; k < 300; k++) t = (t + f(a, 3000)) | 0;
+t + ' ' + put[1]();";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), "6740400 2400");
+    let st = vm.jit_stats("f").expect("f compiled");
+    // (1 here; 3 when it left: two bails, then the call given up.)
+    assert!(st.refused == 0 && st.exits <= 1, "{st:?}");
+}
+
+#[test]
+fn calls_an_inlined_callee_had_not_made_keep_it_inlined() {
+    // `h`'s calls of `r1` and `r2` run once each, late: each leaves the
+    // loop's compiled code once (a call whose cache was empty), and is
+    // compiled after. Two bails at different instructions: `h` stays
+    // inlined.
+    let src = "var acc = 0;
+var h = (function () {
+  function r1(x) { acc += x; }
+  function r2(x) { acc -= x; }
+  return function h(x, i) {
+    if (i === 50000) r1(x);
+    if (i === 90000) r2(x);
+    return (x * 3 + 1) & 0xffff;
+  };
+})();
+function loop(n) {
+  var s = 0;
+  for (var i = 0; i < n; i++) s = (s + h(i & 1023, i)) | 0;
+  return s;
+}
+loop(100000) + ' ' + acc;";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), "153195184 -64");
+    // (Never compiled on its own: called, once the two exits gave up its
+    // site, it was.)
+    assert!(vm.jit_stats("h").is_none(), "{:?}", vm.jit_stats("h"));
+    assert!(vm.jit_stats("loop").is_some_and(|s| s.refused == 0 && s.exits <= 4));
+}
+
+#[test]
+fn a_rare_bail_in_an_inlined_callee_keeps_it_inlined() {
+    // `plus`'s rare branch leaves compiled code (`typeof` of an undeclared
+    // global) once every 300 calls of `loop`: `plus` stays inlined, its own
+    // code never run. Given up, it was called, its own code left at the
+    // same branch, and after three such exits every call went through the
+    // runtime (10 times slower). So in a polymorphic call where only the
+    // rare case leaves.
+    let mono = "var hits = 0;
+function plus(a, b) {
+  if (a === -1) hits += (typeof notDeclaredAnywhere === 'undefined' ? 1 : 0);
+  return (a + b) | 0;
+}
+function loop(n, r) {
+  var s = 0;
+  for (var i = 0; i < n; i++) s = plus(i === r ? -1 : i, s);
+  return s;
+}
+var t = 0;
+for (var k = 0; k < 9000; k++) t = (t + loop(2000, k % 300 === 150 ? 7 : -5)) | 0;
+t + ' ' + hits;";
+    let poly = "var hits = 0;
+var A = { f: function (a, b) { return (a + b) | 0; } };
+var B = { g: 0, f: function minus(a, b) {
+  if (a === -1) hits += (typeof notDeclaredAnywhere === 'undefined' ? 1 : 0);
+  return (a - b) | 0;
+} };
+var os = [A, B];
+function loop(n, r) {
+  var s = 0;
+  for (var i = 0; i < n; i++) s = os[(i & 7) === 0 ? 1 : 0].f(i === r ? -1 : i, s);
+  return s;
+}
+var t = 0;
+for (var k = 0; k < 9000; k++) t = (t + loop(2000, k % 300 === 150 ? 8 : -5)) | 0;
+t + ' ' + hits;";
+    for (src, callee, want) in [(mono, "plus", "811130576 30"), (poly, "minus", "71999730 30")] {
+        let m = cloison::js::compile(src).unwrap();
+        let mut vm = Vm::new();
+        assert_eq!(display(vm.run(&m).unwrap(), &vm), want);
+        // (Given up: compiled on its own, 12 exits.)
+        let st = vm.jit_stats(callee);
+        assert!(st.is_none_or(|s| s.exits == 0), "{callee}: {st:?}");
+        assert!(vm.jit_stats("loop").is_some_and(|s| s.refused == 0), "{:?}", vm.jit_stats("loop"));
+    }
+}
+
+#[test]
+fn a_bail_in_an_inlined_callee_gives_up_the_call_not_the_loop() {
+    // `put`, inlined into `f`'s loop, leaves compiled code at each call
+    // (`typeof` of an undeclared global): its call is given up after two,
+    // and `f` stays compiled. (Three such bails refused `f`'s entries for
+    // good: 873 of them, its loop run interpreted.)
+    let src = "var seen = 0;
+function note(t, args) { seen += args.length + (t === 'undefined' ? 1 : 0); }
+var o = { put: function () { note(typeof notDeclaredAnywhere, arguments); } };
+function f(a, n) {
+  var s = 0;
+  for (var i = 0; i < n; i++) s = (s + a[i & 15]) | 0;
+  o.put(a, n, s);
+  return s;
+}
+var a = []; for (var i = 0; i < 16; i++) a.push(i);
+var t = 0;
+for (var k = 0; k < 300; k++) t = (t + f(a, 3000)) | 0;
+t + ' ' + seen;";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), "6740400 1200");
+    let st = vm.jit_stats("f").expect("f compiled");
+    assert!(st.refused < 10 && st.exits < 20, "{st:?}");
+}
+
+#[test]
 fn an_intrinsic_leaves_a_script_s_loops_compiled() {
     // `class {}` and the destructuring are intrinsics: the script's loop
     // is compiled all the same, and `g`, which it calls (#125: neither

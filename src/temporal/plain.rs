@@ -244,7 +244,11 @@ fn date_difference(vm: &mut Vm, this: Value, a: &[Value], since: bool) -> Result
     if !(s.smallest == Unit::Day && s.increment == 1) {
         let start = DateTime { date: d, time: Time::MIDNIGHT };
         let end = DateTime { date: other, time: Time::MIDNIGHT };
-        internal = duration::difference_plain_rounded(vm, start, end, s.largest, s.increment, s.smallest, s.mode)?;
+        // (RoundRelativeDuration directly, not through
+        // DifferencePlainDateTimeWithRounding: midnight of the earliest
+        // date is out of a date-time's range, not of a date's.)
+        internal =
+            duration::round_relative_plain(vm, internal, start, end, s.largest, s.increment, s.smallest, s.mode)?;
     }
     let r = duration::from_internal(&internal, Unit::Day)?;
     Ok(since_until(vm, r, since))

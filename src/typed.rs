@@ -814,24 +814,28 @@ pub(crate) fn element_get(vm: &mut Vm, o: Obj, key: crate::vm::Key) -> Option<Va
 /// Whether [`element_set`] ends the store at typed array `o` (`Some`),
 /// which finding out doesn't collect.
 pub(crate) fn ends_set(vm: &mut Vm, o: Obj, key: crate::vm::Key, receiver: Value) -> bool {
-    numeric_index(vm, key).is_some_and(|i| receiver == object_value(o.ptr()) || valid_index(vm, o, i).is_none())
+    numeric_index(vm, key)
+        .is_some_and(|i| receiver == object_value(o.ptr()) || is_immutable_view(o) || valid_index(vm, o, i).is_none())
 }
 
 /// TypedArray [[Set]] (ES2025, sec-typedarray-set) at typed array `o`,
 /// reached by a [[Set]] of `key` for `receiver` (`o` itself, or an object
 /// inheriting from it): `Some` its result where a numeric key ends the store at `o`
-/// (`receiver` `o`: TypedArraySetElement, true; another receiver and an
+/// (`o`'s buffer immutable: false, whatever the receiver, as the
+/// immutable ArrayBuffer proposal's step 1.b.ii has it;
+/// `receiver` `o`: TypedArraySetElement, true; another receiver and an
 /// index `o` doesn't have: true, nothing done), `None` to go on with
 /// OrdinarySet (another key, or a valid index for another receiver).
 pub(crate) fn element_set(vm: &mut Vm, o: Obj, key: crate::vm::Key, v: Value, receiver: Value) -> Result<Option<bool>> {
     let Some(index) = numeric_index(vm, key) else {
         return Ok(None);
     };
+    // (An immutable buffer's element can't be set, nor a numeric key
+    // reaching it from another receiver be stored there.)
+    if is_immutable_view(o) {
+        return Ok(Some(false));
+    }
     if receiver == object_value(o.ptr()) {
-        // (An immutable buffer's element can't be set.)
-        if is_immutable_view(o) {
-            return Ok(Some(false));
-        }
         // (Converted first: the conversion may detach or shrink the buffer,
         // and collect: `o` rooted, read again after.)
         let sc = Scope::new(vm);

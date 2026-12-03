@@ -1085,20 +1085,25 @@ fn view_buffer(_: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
     Ok(object_value(this_view(this)?.code() as *mut Object))
 }
 
-/// `this` as by [`this_live_view`], its record made seq-cst (the getters,
-/// 25.3.4): a growable shared buffer's length read from its block.
-fn this_live_view_seq_cst(vm: &mut Vm, this: Value) -> Result<(Obj, usize)> {
+/// `this` as a `DataView`, and its byte length if in bounds (its buffer
+/// attached), of its record made seq-cst (the getters, 25.3.4): a
+/// growable shared buffer's length read from its block.
+fn this_view_seq_cst(vm: &mut Vm, this: Value) -> Result<(Obj, Option<usize>)> {
     let o = this_view(this)?;
-    live_view(o, crate::typed::view_byte_length_seq_cst(vm, o))
+    Ok((o, crate::typed::view_byte_length_seq_cst(vm, o)))
 }
 
+/// `get DataView.prototype.byteLength`: 0 if out of bounds or detached
+/// (ecma262 pull request 3972, 2026-10-31: it threw before).
 fn view_byte_length(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
-    Ok(Value::number(this_live_view_seq_cst(vm, this)?.1 as f64))
+    Ok(Value::number(this_view_seq_cst(vm, this)?.1.unwrap_or(0) as f64))
 }
 
+/// `get DataView.prototype.byteOffset`: 0 if out of bounds or detached,
+/// as `byteLength`.
 fn view_byte_offset(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
-    let (o, _) = this_live_view_seq_cst(vm, this)?;
-    Ok(Value::number(crate::typed::offset_of(o) as f64))
+    let (o, n) = this_view_seq_cst(vm, this)?;
+    Ok(Value::number(if n.is_some() { crate::typed::offset_of(o) as f64 } else { 0.0 }))
 }
 
 /// The address of the `size` bytes at `i` in view `o`, if within it.

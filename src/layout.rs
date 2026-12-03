@@ -744,7 +744,7 @@ impl<T: Word> Published<T> {
 /// through `rt_call_at!` and the others through `rt_call!`, which check
 /// it as they compile; the JIT's runtime wrapper passes the frame on to
 /// these (`jit::takes_frame`).
-pub const TAKES_FRAME: [&str; 7] = [
+pub const TAKES_FRAME: [&str; 8] = [
     "cloison_rt_add",
     "cloison_rt_for_in_keys",
     "cloison_rt_create_object",
@@ -752,6 +752,7 @@ pub const TAKES_FRAME: [&str; 7] = [
     "cloison_rt_from_char_code",
     "cloison_rt_array_push",
     "cloison_rt_intrinsic",
+    "cloison_rt_iter",
 ];
 
 /// Whether runtime function `name` takes the frame ([`TAKES_FRAME`]).
@@ -1124,6 +1125,20 @@ pub const FUNC_OFF: usize = 80;
 /// read only where a tier-up request wrote it): an exit of a direct call
 /// is decoded with the version that ran, not the one its site binds now.
 pub const EXIT_CODE_OFF: usize = 16;
+
+/// What compiled code's `IteratorOpen` and iterator closes check before
+/// doing them themselves (`iter_open`, `iter_close` in the stencils): while
+/// `fast` is not 0, arrays iterate by the builtins and no iterator
+/// prototype has `return` (`symbol::ITER_ARRAY`, `ITER_NO_RETURN`), and
+/// `family` is the shape family of the current realm's plain arrays
+/// (`Array.prototype` their prototype, no property of their own). The
+/// VM's (`Vm::iter_guard`): set by `symbol::protector`, cleared when the
+/// prototype epoch moves or the realm changes.
+#[repr(C)]
+pub struct IterGuard {
+    pub fast: u64,
+    pub family: u64,
+}
 
 /// `jit::CallSite`'s first fields, which `call_direct` and
 /// `construct_direct` read.

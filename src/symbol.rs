@@ -1038,9 +1038,24 @@ pub(crate) const ITER_TYPED: u8 = 32;
 #[inline]
 pub(crate) fn protector(vm: &mut Vm) -> u8 {
     if vm.iter_epoch == Some(vm.proto_epoch) {
+        if vm.iter_guard.fast == 0 && vm.iter_bits & ITER_FAST == ITER_FAST {
+            set_iter_guard(vm);
+        }
         return vm.iter_bits;
     }
     protector_again(vm)
+}
+
+/// What compiled code checks of the protector (`layout::IterGuard`).
+const ITER_FAST: u8 = ITER_ARRAY | ITER_NO_RETURN;
+
+/// The VM's `IterGuard` set, the protector having [`ITER_FAST`] at this
+/// prototype epoch.
+#[cold]
+fn set_iter_guard(vm: &mut Vm) {
+    // (No family before the realm made its arrays' shape.)
+    let family = if vm.array_shape.is_null() { 0 } else { vm.array_shape.live().family as u64 };
+    *vm.iter_guard = crate::layout::IterGuard { fast: (family != 0) as u64, family };
 }
 
 /// [`protector`]'s bits computed again, the epoch having moved.
@@ -1112,6 +1127,10 @@ fn protector_again(vm: &mut Vm) -> u8 {
     }
     vm.iter_bits = bits;
     vm.iter_epoch = Some(vm.proto_epoch);
+    vm.iter_guard.fast = 0;
+    if bits & ITER_FAST == ITER_FAST {
+        set_iter_guard(vm);
+    }
     bits
 }
 

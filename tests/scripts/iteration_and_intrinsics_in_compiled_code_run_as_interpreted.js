@@ -5,8 +5,9 @@
 // and `%ArrayIteratorPrototype%.next` replaced midway, holes, arrays
 // changed while iterated, `return()` on `break` and on a throw,
 // destructuring defaults, strings, sets and maps spread, and a tagged
-// template's strings object the same at each call.
-// expect: 3600|6000|1800|2400|a-1-true;b-2-false|900|2700|360|6000|1200|ret:1200,thrown:600|2,4,7,4|true,true,false|end
+// template's strings object the same at each call; arrays of a
+// subclass, with an iterator of their own, of another prototype.
+// expect: 3600|6000|1800|2400|a-1-true;b-2-false|900|2700|360|6000|1200|ret:1200,thrown:600|2,4,7,4|true,true,false|end|7,14,10,100|100
 
 var out = [];
 function sum(a) { var s = 0; for (var x of a) s += x; return s; }
@@ -72,4 +73,20 @@ function bad(v) { try { for (var x of v) {} return "no"; } catch (e) { return e 
 var r;
 for (var i = 0; i < 300; i++) r = bad(i % 2 ? 5 : [1]);
 out.push(r);
+// Arrays compiled code doesn't step itself: of a subclass, with an
+// `@@iterator` of their own, with another prototype; and a `return`
+// added to %ArrayIteratorPrototype% while a destructuring runs compiled.
+class Twice extends Array { *[Symbol.iterator]() { for (var i = 0; i < this.length; i++) yield 2 * this[i]; } }
+var own = [1, 2]; own[Symbol.iterator] = function* () { yield 10; };
+var other = [1, 2]; Object.setPrototypeOf(other, { __proto__: Array.prototype, *[Symbol.iterator]() { yield 100; } });
+var kinds = [];
+for (var i = 0; i < 300; i++) kinds[i % 4] = sum([[3, 4], Twice.from([3, 4]), own, other][i % 4]);
+out.push(kinds.join());
+var returns = 0;
+for (var i = 0; i < 300; i++) {
+  if (i === 200) AIP.return = function () { returns++; return {}; };
+  pair([5, 6, 7]);
+}
+delete AIP.return;
+out.push(returns);
 out.join("|")

@@ -16866,9 +16866,12 @@ impl Lowering<'_> {
                 }
             } else {
                 for &k in &d.stores {
-                    // The `Ldar` / `LdaUndefined` before each store too.
+                    // The `Ldar` / `LdaUndefined` before each store too, or
+                    // the global object's `LdaConstant` (whose constant, on
+                    // a `Nop`, would be a hoisted check's: `guard_word`).
                     self.out.insns[k - 1].op = Op::Nop;
                     self.out.insns[k].op = Op::Nop;
+                    self.out.props[k - 1] = Prop::None;
                 }
                 self.out.insns[d.call].reg2 = d.window;
                 if let Prop::Call { direct, .. } = &mut self.out.props[d.call] {

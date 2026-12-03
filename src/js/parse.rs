@@ -175,6 +175,7 @@ fn parse_pass<'a>(
         classes: 0,
         pending_generator: false,
         pending_async: false,
+        pending_decorators: Vec::new(),
         arrow_end: usize::MAX,
         assign_at: usize::MAX,
         pending_head: Vec::new(),
@@ -449,6 +450,9 @@ struct Parser<'t, 'a, 'p> {
     pending_generator: bool,
     /// The function about to be parsed is async.
     pending_async: bool,
+    /// The decorators of the class about to be parsed (`@d class C {}`,
+    /// `@d export class C {}`), which `class` takes.
+    pending_decorators: Vec<Expr<'a>>,
     /// The token after the last arrow function parsed as a primary
     /// expression, not in parentheses: an arrow is a whole
     /// AssignmentExpression, so no call, member, update or operator may
@@ -942,7 +946,7 @@ impl<'a> Parser<'_, 'a, '_> {
         // own function, B.3.3, is `if_branch`'s.)
         if sub != Sub::No {
             let declaration = match self.peek() {
-                Tok::Keyword("const" | "class") => true,
+                Tok::Keyword("const" | "class") | Tok::Punct("@") => true,
                 Tok::Ident(n) if self.let_ahead(n) => !self.toks[self.i + 1].newline_before,
                 Tok::Ident(n) if self.async_function_ahead(n) => true,
                 Tok::Keyword("function") => sub == Sub::Body || self.strict() || self.peek_at(1) == &Tok::Punct("*"),
@@ -959,6 +963,14 @@ impl<'a> Parser<'_, 'a, '_> {
             {
                 return self.err("`let [` as a statement's body");
             }
+        }
+        // A decorated class declaration (`@d class C {}`).
+        if self.is("@") {
+            let decorators = self.decorators()?;
+            if !self.is("class") {
+                return self.err("expected `class` after decorators");
+            }
+            self.pending_decorators = decorators;
         }
         let kind = match self.peek().clone() {
             Tok::Punct("{") => {
@@ -3592,6 +3604,20 @@ impl<'a> Parser<'_, 'a, '_> {
                 };
                 ExprKind::Class(Box::new(self.class(name, pos)?))
             }
+            // A decorated class expression (`@d class {}`).
+            Tok::Punct("@") => {
+                self.i = start;
+                let decorators = self.decorators()?;
+                if !self.eat("class") {
+                    return self.err("expected `class` after decorators");
+                }
+                let name = match self.peek() {
+                    Tok::Ident(_) => Some(self.class_name()?),
+                    _ => None,
+                };
+                self.pending_decorators = decorators;
+                ExprKind::Class(Box::new(self.class(name, pos)?))
+            }
             Tok::Keyword("super") => return self.super_expr(pos),
             Tok::Keyword("true") => ExprKind::Bool(true),
             Tok::Keyword("false") => ExprKind::Bool(false),
@@ -4626,16 +4652,17 @@ impl<'a> Parser<'_, 'a, '_> {
         // be: `class extends class extends …` nests through no other
         // check.)
         self.deep()?;
+        let decorators = std::mem::take(&mut self.pending_decorators);
         let outer_strict = std::mem::replace(&mut self.functions[self.current].strict, true);
         let key = self.i;
         self.push_scope(key, false, false);
-        let r = self.class_rest(name, pos);
+        let r = self.class_rest(name, pos, decorators);
         self.frames.pop();
         self.functions[self.current].strict = outer_strict;
         r
     }
 
-    fn class_rest(&mut self, name: Option<Name>, pos: Pos) -> R<Class<'a>> {
+    fn class_rest(&mut self, name: Option<Name>, pos: Pos, decorators: Vec<Expr<'a>>) -> R<Class<'a>> {
         let heritage = if self.eat("extends") { Some(self.call()?) } else { None };
         let k = self.classes;
         self.classes += 1;
@@ -4649,7 +4676,7 @@ impl<'a> Parser<'_, 'a, '_> {
             return self.err("expected `{`");
         }
         // Its private names, wherever in its body declared: variables.
-        let privates: Vec<(Name, Name)> =
+        let mut privates: Vec<(Name, Name)> =
             self.private_names().into_iter().map(|n| (format!("{n}%p{k}").into(), n)).collect();
         for (v, _) in &privates {
             self.hidden_var(v.clone());
@@ -4670,13 +4697,37 @@ impl<'a> Parser<'_, 'a, '_> {
         // The private names declared so far: kind (0 a field or method, 1
         // a getter, 2 a setter) and whether static.
         let mut declared: Vec<(Name, u8, bool)> = Vec::new();
+        // With decorators: the variable of its elements' records (see
+        // `Class::decorated`).
+        let mut decorated: Option<Name> = None;
+        let decorated_var = |p: &mut Self, d: &mut Option<Name>| -> Name {
+            d.get_or_insert_with(|| {
+                let v: Name = format!("%decs{k}").into();
+                p.hidden_var(v.clone());
+                v
+            })
+            .clone()
+        };
+        if !decorators.is_empty() {
+            decorated_var(self, &mut decorated);
+        }
+        // Whether an instance method, getter or setter is decorated: its
+        // extra initializers run before the fields.
+        let mut decorated_methods = false;
         while !self.eat("}") {
             if self.eat(";") {
                 continue;
             }
+            let mut element_decorators = self.decorators()?;
+            if !element_decorators.is_empty() {
+                decorated_var(self, &mut decorated);
+            }
             // `static { … }`
             // (Its words not escaped, as no contextual keyword is.)
             if self.is_word("static") && self.peek_at(1) == &Tok::Punct("{") {
+                if !element_decorators.is_empty() {
+                    return self.err("decorators on a static block");
+                }
                 let f = self.static_block(&home_static)?;
                 statics.push(f);
                 continue;
@@ -4686,16 +4737,28 @@ impl<'a> Parser<'_, 'a, '_> {
                 self.advance();
             }
             let mpos = self.pos();
-            let is_async = self.is_word("async")
+            // `accessor x`: an auto-accessor (proposal-decorators,
+            // FieldDefinition : `accessor` [no LineTerminator here]
+            // ClassElementName Initializer?): a getter and a setter of
+            // the name, of a private field of their own.
+            let accessor = self.is_word("accessor")
+                && !self.toks[self.i + 1].newline_before
+                && !matches!(self.peek_at(1), Tok::Punct("(" | "=" | ";" | "}"));
+            if accessor {
+                self.advance();
+            }
+            let is_async = !accessor
+                && self.is_word("async")
                 && !self.toks[self.i + 1].newline_before
                 && !matches!(self.peek_at(1), Tok::Punct("(" | "=" | ";" | "}"));
             if is_async {
                 self.advance();
             }
-            let generator = self.eat("*");
+            let generator = !accessor && self.eat("*");
             let kind = match self.peek() {
                 Tok::Ident(n)
-                    if matches!(&**n, "get" | "set")
+                    if !accessor
+                        && matches!(&**n, "get" | "set")
                         && !self.toks[self.i].escaped
                         && !matches!(self.peek_at(1), Tok::Punct("(" | "=" | ";" | "}" | "*")) =>
                 {
@@ -4725,12 +4788,15 @@ impl<'a> Parser<'_, 'a, '_> {
                 _ => None,
             };
             // A field: no `(` after its key.
-            if kind == 0 && !generator && !is_async && !self.is("(") {
+            if kind == 0 && !generator && !is_async && (accessor || !self.is("(")) {
                 if let PropKey::Name(n) = &key
                     && (&**n == "constructor" || is_static && &**n == "prototype")
                 {
                     return self.err(format!("a field named `{n}`"));
                 }
+                // Its index in `members`, if it has an entry (see
+                // `ClassMember::kind`).
+                let index = members.len();
                 let fpos = self.pos();
                 let h = if is_static { &home_static } else { &home };
                 let f = match fields_fn {
@@ -4745,29 +4811,141 @@ impl<'a> Parser<'_, 'a, '_> {
                     }
                 };
                 let x = |kind| Expr { kind, pos: fpos };
-                let (mut which, key) = match (&private, key) {
-                    (Some(v), _) => ("private_define", x(ExprKind::Ident(v.clone()))),
-                    (None, PropKey::Name(n)) => ("define_field", x(ExprKind::Str(n.to_string()))),
-                    (None, PropKey::Computed(e)) => {
-                        // (Evaluated with the class, in order.)
-                        let v: Name = format!("%key{k}_{}", members.len()).into();
-                        self.hidden_var(v.clone());
-                        members.push(ClassMember {
-                            key: PropKey::Computed(e),
-                            kind: 3,
-                            is_static,
-                            function: usize::MAX,
-                            var: Some(v.clone()),
-                        });
-                        ("define_field", x(ExprKind::Ident(v)))
+                let has_decorators = !element_decorators.is_empty();
+                // An auto-accessor's name, for its initializer's anonymous
+                // function.
+                let mut accessor_name = None;
+                // The variable holding its computed key, which names its
+                // initializer's anonymous function.
+                let mut key_var = None;
+                let (mut which, key) = if accessor {
+                    // Its storage, a private name no code names, described
+                    // as the proposal's (`x accessor storage`).
+                    let readable = match &key {
+                        PropKey::Name(n) => n.to_string(),
+                        PropKey::Computed(_) => String::new(),
+                    };
+                    let sv: Name = format!("#accessor%s{k}_{index}").into();
+                    self.hidden_var(sv.clone());
+                    self.lexicals.get_mut(&sv).unwrap().withs = self.withs.len();
+                    privates.push((sv.clone(), format!("{readable} accessor storage").trim_start().into()));
+                    let h = if is_static { home_static.clone() } else { home.clone() };
+                    match &key {
+                        PropKey::Name(n) => accessor_name = Some(n.clone()),
+                        PropKey::Computed(_) => {
+                            let v: Name = format!("%key{k}_{index}").into();
+                            self.hidden_var(v.clone());
+                            key_var = Some(v);
+                        }
+                    }
+                    let get_name = match &key {
+                        PropKey::Name(n) => Some(format!("get {n}").into()),
+                        PropKey::Computed(_) => None,
+                    };
+                    let set_name = get_name.as_ref().map(|n: &Name| format!("set{}", &n[3..]).into());
+                    let getter = self.auto_accessor(&h, &sv, false, get_name, fpos);
+                    let setter = self.auto_accessor(&h, &sv, true, set_name, fpos);
+                    let (gv, sv2) = match &private {
+                        Some(v) => {
+                            let gv: Name = format!("{v}$1").into();
+                            let sv2: Name = format!("{v}$2").into();
+                            self.hidden_var(gv.clone());
+                            self.hidden_var(sv2.clone());
+                            if !is_static {
+                                for (fv, kind) in [(&gv, 1), (&sv2, 2)] {
+                                    let args = vec![
+                                        x(ExprKind::This),
+                                        x(ExprKind::Ident(v.clone())),
+                                        x(ExprKind::Ident(fv.clone())),
+                                        x(ExprKind::Num(kind as f64)),
+                                    ];
+                                    method_stmts.push(Stmt {
+                                        kind: StmtKind::Expr(x(ExprKind::Intrinsic("private_method", args))),
+                                        pos: fpos,
+                                    });
+                                }
+                            }
+                            (Some(gv), Some(sv2))
+                        }
+                        None => (None, None),
+                    };
+                    members.push(ClassMember {
+                        key,
+                        kind: 4,
+                        is_static,
+                        function: getter,
+                        var: gv.or_else(|| key_var.clone()),
+                        setter: Some((setter, sv2)),
+                        decorators: std::mem::take(&mut element_decorators),
+                    });
+                    ("private_define", x(ExprKind::Ident(sv)))
+                } else {
+                    match (&private, key) {
+                        (Some(v), key) => {
+                            if has_decorators {
+                                members.push(ClassMember {
+                                    key,
+                                    kind: 3,
+                                    is_static,
+                                    function: usize::MAX,
+                                    var: None,
+                                    setter: None,
+                                    decorators: std::mem::take(&mut element_decorators),
+                                });
+                            }
+                            ("private_define", x(ExprKind::Ident(v.clone())))
+                        }
+                        (None, PropKey::Name(n)) => {
+                            let s = x(ExprKind::Str(n.to_string()));
+                            if has_decorators {
+                                members.push(ClassMember {
+                                    key: PropKey::Name(n),
+                                    kind: 3,
+                                    is_static,
+                                    function: usize::MAX,
+                                    var: None,
+                                    setter: None,
+                                    decorators: std::mem::take(&mut element_decorators),
+                                });
+                            }
+                            ("define_field", s)
+                        }
+                        (None, PropKey::Computed(e)) => {
+                            // (Evaluated with the class, in order.)
+                            let v: Name = format!("%key{k}_{index}").into();
+                            self.hidden_var(v.clone());
+                            key_var = Some(v.clone());
+                            members.push(ClassMember {
+                                key: PropKey::Computed(e),
+                                kind: 3,
+                                is_static,
+                                function: usize::MAX,
+                                var: Some(v.clone()),
+                                setter: None,
+                                decorators: std::mem::take(&mut element_decorators),
+                            });
+                            ("define_field", x(ExprKind::Ident(v)))
+                        }
                     }
                 };
+                // A computed key's anonymous function to be named after it.
+                let mut name_after_key = false;
                 let value = if self.eat("=") {
                     let outer = std::mem::replace(&mut self.current, f);
                     let v = self.assignment(false);
                     self.current = outer;
                     let v = v?;
+                    let anonymous = match &v.kind {
+                        ExprKind::Function(i) => self.functions[*i].name.is_none(),
+                        ExprKind::Class(c) => self.functions[c.constructor].name.is_none(),
+                        _ => false,
+                    };
                     match &key.kind {
+                        _ if accessor => match &accessor_name {
+                            Some(n) => self.infer_name(&v, n),
+                            // (A computed key's: as a field's, below.)
+                            None => name_after_key = anonymous,
+                        },
                         ExprKind::Str(n) => self.infer_name(&v, &n.as_str().into()),
                         ExprKind::Ident(_) if private.is_some() => {
                             let n = privates.iter().find(|(pv, _)| Some(pv) == private.as_ref()).unwrap().1.clone();
@@ -4779,16 +4957,7 @@ impl<'a> Parser<'_, 'a, '_> {
                         // keeps the key as [[ClassFieldInitializerName]],
                         // which the initializer's EvaluateBody passes to
                         // NamedEvaluation).
-                        _ => {
-                            let anonymous = match &v.kind {
-                                ExprKind::Function(i) => self.functions[*i].name.is_none(),
-                                ExprKind::Class(c) => self.functions[c.constructor].name.is_none(),
-                                _ => false,
-                            };
-                            if anonymous {
-                                which = NAMED_FIELD;
-                            }
-                        }
+                        _ => name_after_key = anonymous,
                     }
                     v
                 } else {
@@ -4798,16 +4967,54 @@ impl<'a> Parser<'_, 'a, '_> {
                 if !self.eat(";") && !self.is("}") && !self.toks[self.i].newline_before {
                     return self.err("expected `;` after a field");
                 }
-                let stmt = Stmt {
+                // Decorated: the initializers its decorators return run on
+                // its value, its extra ones after it is defined (see
+                // `intrinsics::decorated_init`). A computed key's anonymous
+                // value named after it (`Gen::named_value`): a field's as
+                // it is defined, else before its decorators' initializers
+                // see it or, an auto-accessor's, before it is stored.
+                let records = has_decorators.then(|| decorated.clone().unwrap());
+                let value = match &key_var {
+                    Some(v) if name_after_key && (records.is_some() || accessor) => {
+                        let kv = x(ExprKind::Ident(v.clone()));
+                        x(ExprKind::Intrinsic(NAMED_VALUE, vec![value, kv]))
+                    }
+                    _ => {
+                        if name_after_key {
+                            which = NAMED_FIELD;
+                        }
+                        value
+                    }
+                };
+                let value = match &records {
+                    Some(d) => {
+                        let args = vec![
+                            x(ExprKind::This),
+                            x(ExprKind::Ident(d.clone())),
+                            x(ExprKind::Num(index as f64)),
+                            value,
+                        ];
+                        x(ExprKind::Intrinsic("decorated_init", args))
+                    }
+                    None => value,
+                };
+                let mut stmts = vec![Stmt {
                     kind: StmtKind::Expr(x(ExprKind::Intrinsic(which, vec![x(ExprKind::This), key, value]))),
                     pos: fpos,
-                };
+                }];
+                if let Some(d) = records {
+                    let args = vec![x(ExprKind::This), x(ExprKind::Ident(d)), x(ExprKind::Num(index as f64))];
+                    stmts.push(Stmt {
+                        kind: StmtKind::Expr(x(ExprKind::Intrinsic("decorated_extra", args))),
+                        pos: fpos,
+                    });
+                }
                 if is_static {
-                    self.functions[f].body = vec![stmt];
+                    self.functions[f].body = stmts;
                     self.functions[f].end = self.last_end();
                     statics.push(f);
                 } else {
-                    field_stmts.push(stmt);
+                    field_stmts.append(&mut stmts);
                 }
                 continue;
             }
@@ -4822,6 +5029,13 @@ impl<'a> Parser<'_, 'a, '_> {
                 }
             }
             let is_ctor = !is_static && kind == 0 && matches!(&key, PropKey::Name(n) if &**n == "constructor");
+            // (proposal-decorators, Method Decorators' early error.)
+            if is_ctor && !element_decorators.is_empty() {
+                return self.err("decorators on a class constructor");
+            }
+            if !is_static && !element_decorators.is_empty() {
+                decorated_methods = true;
+            }
             if is_ctor {
                 if constructor.is_some() {
                     return self.err("a class with two constructors");
@@ -4869,9 +5083,26 @@ impl<'a> Parser<'_, 'a, '_> {
                 }
                 None => None,
             };
-            members.push(ClassMember { key, kind, is_static, function: f, var });
+            members.push(ClassMember {
+                key,
+                kind,
+                is_static,
+                function: f,
+                var,
+                setter: None,
+                decorators: element_decorators,
+            });
         }
         self.privates.pop();
+        // Its instance methods' extra initializers, after its private
+        // methods are added and before its fields (proposal-decorators,
+        // InitializeInstanceElements).
+        if decorated_methods {
+            let d = decorated.clone().unwrap();
+            let x = |kind| Expr { kind, pos };
+            let args = vec![x(ExprKind::This), x(ExprKind::Ident(d)), x(ExprKind::Num(-1.0))];
+            method_stmts.push(Stmt { kind: StmtKind::Expr(x(ExprKind::Intrinsic("decorated_extra", args))), pos });
+        }
         let end = self.toks[self.i - 1].pos;
         let fields = if fields_fn.is_some() || !method_stmts.is_empty() || self.eval_supers.contains(&home_static) {
             let f = match fields_fn {
@@ -4916,7 +5147,19 @@ impl<'a> Parser<'_, 'a, '_> {
             }
             None => None,
         };
-        Ok(Class { inner, heritage, constructor, members, home, home_static, privates, fields, statics })
+        Ok(Class {
+            inner,
+            heritage,
+            constructor,
+            members,
+            home,
+            home_static,
+            privates,
+            fields,
+            statics,
+            decorators,
+            decorated,
+        })
     }
 
     /// The private names (`#x`) the class body at `self.i` (its `{`)
@@ -4962,6 +5205,70 @@ impl<'a> Parser<'_, 'a, '_> {
             }
         }
         self.err(format!("private name `{name}` not declared in an enclosing class"))
+    }
+
+    /// A DecoratorList, if any (proposal-decorators): `@x`, `@x.y.#z`,
+    /// `@x.y(args)`, `@(expression)`, each a decorator's expression (a
+    /// member one called with its object as `this`).
+    fn decorators(&mut self) -> R<Vec<Expr<'a>>> {
+        let mut out = Vec::new();
+        while self.is("@") {
+            let pos = self.pos();
+            self.advance();
+            if self.eat("(") {
+                let e = self.expression(false)?;
+                self.expect(")")?;
+                out.push(e);
+                continue;
+            }
+            // DecoratorMemberExpression: an IdentifierReference, then
+            // `.` IdentifierName or PrivateIdentifier, then Arguments.
+            let at = self.pos();
+            let Tok::Ident(n) = self.peek().clone() else {
+                return self.err("expected a decorator");
+            };
+            self.advance();
+            self.check_reference(&n)?;
+            let mut e = Expr { kind: self.reference(n), pos: at };
+            while self.is(".") {
+                self.advance();
+                let p = self.pos();
+                let n = self.property_name()?;
+                e = Expr { kind: ExprKind::Member(expr(self.arena, e), self.private_ref(n)?), pos: p };
+            }
+            if self.eat("(") {
+                let args = self.arguments()?;
+                e = Expr { kind: ExprKind::Call(expr(self.arena, e), args), pos };
+            }
+            out.push(e);
+        }
+        Ok(out)
+    }
+
+    /// An auto-accessor's getter (`setter`: its setter) of home object
+    /// `home`, named `name`, reading (writing) its storage, private name
+    /// variable `storage` (proposal-decorators, MakeAutoAccessorGetter
+    /// and MakeAutoAccessorSetter).
+    fn auto_accessor(&mut self, home: &Name, storage: &Name, setter: bool, name: Option<Name>, pos: Pos) -> usize {
+        let f = self.synthetic_method(home, pos);
+        let x = |kind| Expr { kind, pos };
+        let this = expr(self.arena, x(ExprKind::This));
+        let target = x(ExprKind::Member(this, storage.clone()));
+        let func = &mut self.functions[f];
+        func.name = name;
+        func.end = pos;
+        if setter {
+            let value: Name = "value".into();
+            func.params = vec![value.clone()];
+            func.param_ends = vec![pos];
+            func.length = 1;
+            let target = expr(self.arena, target);
+            let v = expr(self.arena, x(ExprKind::Ident(value)));
+            self.functions[f].body = vec![Stmt { kind: StmtKind::Expr(x(ExprKind::Assign(None, target, v))), pos }];
+        } else {
+            func.body = vec![Stmt { kind: StmtKind::Return(Some(target)), pos }];
+        }
+        f
     }
 
     /// A function the parser makes for a class (its fields' initializers,
@@ -5127,6 +5434,16 @@ impl<'a> Parser<'_, 'a, '_> {
         match self.peek() {
             Tok::Keyword("import") if !matches!(self.peek_at(1), Tok::Punct("(" | ".")) => self.import_declaration(),
             Tok::Keyword("export") => self.export_declaration(),
+            // Decorators before `export` (`@d export class C {}`), which the
+            // class after it takes.
+            Tok::Punct("@") => {
+                let decorators = self.decorators()?;
+                if !self.is("export") && !self.is("class") {
+                    return self.err("expected `class` or `export` after decorators");
+                }
+                self.pending_decorators = decorators;
+                if self.is("class") { self.statement() } else { self.export_declaration() }
+            }
             _ => self.statement(),
         }
     }
@@ -5347,6 +5664,18 @@ impl<'a> Parser<'_, 'a, '_> {
     fn export_declaration(&mut self) -> R<Stmt<'a>> {
         let pos = self.pos();
         self.advance();
+        // Decorators before `export`: then a class declaration follows,
+        // with none of its own (proposal-decorators, ExportDeclaration's
+        // early errors).
+        if !self.pending_decorators.is_empty() {
+            let default = self.eat("default");
+            if !self.is("class") {
+                return self.err("expected a class declaration after decorators and `export`");
+            }
+            if default {
+                return self.export_default(pos);
+            }
+        }
         let empty = Stmt { kind: StmtKind::Empty, pos };
         if self.eat("*") {
             let name = if self.is_word("as") {
@@ -5432,7 +5761,7 @@ impl<'a> Parser<'_, 'a, '_> {
             return self.export_default(pos);
         }
         let declaration = match self.peek().clone() {
-            Tok::Keyword("var" | "const" | "function" | "class") => true,
+            Tok::Keyword("var" | "const" | "function" | "class") | Tok::Punct("@") => true,
             Tok::Ident(n) => self.let_ahead(&n) || self.async_function_ahead(&n),
             _ => false,
         };
@@ -5490,6 +5819,14 @@ impl<'a> Parser<'_, 'a, '_> {
             self.body_function(f);
             self.info.local_exports.push(("default".into(), "default".into()));
             return Ok(Stmt { kind: StmtKind::Function(f), pos });
+        }
+        // (`export default @d class {}`: a declaration, as without them.)
+        if self.is("@") {
+            let decorators = self.decorators()?;
+            if !self.is("class") {
+                return self.err("expected `class` after decorators");
+            }
+            self.pending_decorators = decorators;
         }
         if self.eat("class") {
             let name = match self.peek() {

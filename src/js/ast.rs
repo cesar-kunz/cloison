@@ -423,6 +423,12 @@ pub const USING_CATCH: &str = "%usingcatch";
 /// once made (see `Gen::named_value`), then defines it as `define_field`.
 pub const NAMED_FIELD: &str = "%named_field";
 
+/// The pseudo-intrinsic `[value, key]` of a decorated class field's or an
+/// auto-accessor's initial value under a computed key: `value` named
+/// after `key` as `NAMED_FIELD` names it, before its decorators'
+/// initializers see it or it is stored.
+pub const NAMED_VALUE: &str = "%named_value";
+
 #[derive(Debug)]
 pub struct Stmt<'a> {
     pub kind: StmtKind<'a>,
@@ -612,19 +618,33 @@ pub struct Class<'a> {
     /// Functions run in order once its methods are defined, with the
     /// class as `this`: its static fields' and static blocks'.
     pub statics: Vec<usize>,
+    /// Its decorators (`@d class C {}`), in source order.
+    pub decorators: Vec<Expr<'a>>,
+    /// With decorators (its own or its elements'): the variable holding
+    /// its elements' records (see `decorators`), which its decorated
+    /// fields' initializers read.
+    pub decorated: Option<Name>,
 }
 
 #[derive(Debug)]
 pub struct ClassMember<'a> {
     pub key: PropKey<'a>,
-    /// 0: a method; 1: a getter; 2: a setter; 3: a field's computed key,
-    /// evaluated into variable `var` (`function` unused). A private one
+    /// 0: a method; 1: a getter; 2: a setter; 3: a field (`function`
+    /// unused), there for its computed key, evaluated into variable
+    /// `var`, or for its decorators; 4: an auto-accessor (`accessor x`),
+    /// `function` its getter and `setter` its setter. A private one
     /// (`#m() {}`): its function into variable `var` (a static one's
-    /// also defined on the class).
+    /// also defined on the class; an auto-accessor's setter into
+    /// `setter`'s variable). An auto-accessor's computed key: into `var`,
+    /// for its initializer.
     pub kind: u8,
     pub is_static: bool,
     pub function: usize,
     pub var: Option<Name>,
+    /// An auto-accessor's setter, and its variable if private.
+    pub setter: Option<(usize, Option<Name>)>,
+    /// Its decorators (`@d m() {}`), in source order.
+    pub decorators: Vec<Expr<'a>>,
 }
 
 /// A destructuring pattern.

@@ -63,6 +63,12 @@ enum Root {
     /// (Not a promise's: a direct `eval`'s binding's accessors.)
     BindingGet,
     BindingSet,
+    /// (Nor these: a decorator's context object's `access.get`, `set`,
+    /// `has` and its `addInitializer`, see `decorators`.)
+    DecoratorGet,
+    DecoratorSet,
+    DecoratorHas,
+    AddInitializer,
 }
 
 /// Promise states, in the state cell (and the tag of a reaction job).
@@ -120,7 +126,7 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.add_property_with(aep.v(), a_message, empty, DONT_ENUM);
 
     vm.promise_roots = vec![proto.v().ptr(), c.ptr(), jobs, aep.v().ptr(), std::ptr::null_mut()];
-    let templates: [(NativeFn, u32); 14] = [
+    let templates: [(NativeFn, u32); 18] = [
         (resolve_fn, 1),
         (reject_fn, 1),
         (executor_fn, 2),
@@ -135,9 +141,20 @@ pub(crate) fn install(vm: &mut Vm) {
         (close_on_rejection, 1),
         (crate::intrinsics::binding_get, 0),
         (crate::intrinsics::binding_set, 1),
+        (crate::decorators::access_get, 1),
+        (crate::decorators::access_set, 2),
+        (crate::decorators::access_has, 1),
+        (crate::decorators::add_initializer_fn, 1),
     ];
-    for (f, n) in templates {
-        let t = vm.native_function("", f, n, any, false);
+    for (i, (f, n)) in templates.into_iter().enumerate() {
+        // (Named as CreateDecoratorAccessObject and
+        // CreateAddInitializerFunction name theirs.)
+        let name = match i {
+            16 => "has",
+            17 => "addInitializer",
+            _ => "",
+        };
+        let t = vm.native_function(name, f, n, any, false);
         vm.promise_roots.push((t).ptr());
     }
     vm.define_natives(
@@ -438,6 +455,12 @@ pub(crate) fn native_closure(vm: &mut Vm, template: Obj, data: &[Value]) -> Valu
 /// of `data` (see `intrinsics::binding_get`).
 pub(crate) fn binding_accessor(vm: &mut Vm, setter: bool, data: &[Value]) -> Value {
     closure(vm, if setter { Root::BindingSet } else { Root::BindingGet }, data)
+}
+
+/// The template of a decorator's context object's function `i`:
+/// `access.get`, `set`, `has`, `addInitializer`.
+pub(crate) fn decorator_template(vm: &Vm, i: usize) -> Obj {
+    root(vm, [Root::DecoratorGet, Root::DecoratorSet, Root::DecoratorHas, Root::AddInitializer][i])
 }
 
 /// Whether `v` is a direct `eval`'s binding's getter.

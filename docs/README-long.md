@@ -182,7 +182,7 @@ has its own global object and intrinsics, which a call of another
 realm's function swaps in for the call (`src/realm.rs`). Until a second
 realm is made, nothing checks; after, the JIT is off.
 
-The gaps are mostly whole features and early errors: decorators,
+The gaps are mostly early errors and details:
 non-ASCII identifiers beyond an approximation (Rust's `is_alphabetic`, not
 Unicode's ID_Start and ID_Continue), early errors for invalid syntax that
 the parser accepts (most of the failures left), and private names in a
@@ -410,8 +410,9 @@ diffed between targets.
   async functions and generators, `Reflect`, `Proxy`, BigInt, class
   fields, iterator helpers, `using` declarations and modules (top-level
   `await`, `import()`, JSON modules) and arrays of any length up to
-  2^32 − 1, sparse ones too, are in; decorators and Unicode's identifier
-  tables are not.
+  2^32 − 1, sparse ones too, are in, and decorators (the stage 3
+  proposal, with auto-accessors and metadata; `src/decorators.rs`);
+  Unicode's identifier tables are not.
   See [Standards support](#standards-support) for test262 by edition;
   Octane and the microbenchmarks are also checked against Node.
 - **Nightly only**, and Linux is the reference; macOS runs on Apple silicon only.

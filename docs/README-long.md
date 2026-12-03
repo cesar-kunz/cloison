@@ -137,29 +137,33 @@ untagged test counts as ES5 (`scripts/test262-editions.py`):
 
 | edition | passed | tests | ratio |
 |---|---:|---:|---:|
-| ES5 (untagged) | 16,851 | 17,067 | 98.7% |
-| ES2015 | 9,013 | 9,197 | 98.0% |
+| ES5 (untagged) | 17,066 | 17,067 | 99.9% |
+| ES2015 | 9,197 | 9,197 | 100.0% |
 | ES2016 | 100 | 100 | 100.0% |
-| ES2017 | 721 | 741 | 97.3% |
-| ES2018 | 4,685 | 4,825 | 97.1% |
+| ES2017 | 741 | 741 | 100.0% |
+| ES2018 | 4,735 | 4,825 | 98.1% |
 | ES2019 | 161 | 161 | 100.0% |
-| ES2020 | 1,996 | 2,020 | 98.8% |
-| ES2021 | 619 | 630 | 98.3% |
-| ES2022 | 5,204 | 5,374 | 96.8% |
+| ES2020 | 2,020 | 2,020 | 100.0% |
+| ES2021 | 630 | 630 | 100.0% |
+| ES2022 | 5,374 | 5,374 | 100.0% |
 | ES2023 | 284 | 284 | 100.0% |
-| ES2024 | 840 | 843 | 99.6% |
-| ES2025 | 996 | 998 | 99.8% |
+| ES2024 | 843 | 843 | 100.0% |
+| ES2025 | 998 | 998 | 100.0% |
 | ES2026 | 745 | 745 | 100.0% |
-| Stage 3 proposals | 5,628 | 5,650 | 99.6% |
-| **all** | **47,843** | **48,635** | **98.4%** |
+| Stage 3 proposals | 5,650 | 5,650 | 100.0% |
+| **all** | **48,544** | **48,635** | **99.8%** |
 
-Most of ES2018's failures (90) are property escapes' tests of code points
+ES2018's 90 failures are property escapes' tests of code points
 Unicode 18 assigns: cloison's tables are Unicode 18's, this test262's
-Unicode 17's.
+Unicode 17's (with tables made from Unicode 17, `built-ins/RegExp` all
+passes). The ES5 one, `block-decl-func-skip-arguments.js`, predates the
+spec: SpiderMonkey, JavaScriptCore and V8 fail it too.
 
 Where the main engines don't follow the spec, cloison follows it, unless
 the spec costs much and no engine does it: then it behaves like them, with
-an option for test262 (`--strict-global-check`). See
+an option for test262: `--strict-global-check` and `--tail-calls`, which
+the test262 scripts pass, as `--is-html-dda` (test262's `$262.IsHTMLDDA`,
+`document.all`'s Annex B semantics). See
 [engines-vs-spec.md](engines-vs-spec.md).
 
 The `Atomics` tests that need several agents run them as test262's

@@ -1761,6 +1761,13 @@ pub struct Vm {
     pub(crate) typed_array_prototype: *mut Object,
     // gc: realm
     pub(crate) array_pop_fn: *mut Object,
+    /// The native compiled code calls for a load the runtime's path kept
+    /// leaving at (see [`get_named_via`]).
+    // gc: realm
+    pub(crate) get_named_via_fn: *mut Object,
+    /// Its calls (see [`Vm::via_loads`]).
+    // gc: none (a count)
+    via_loads: u64,
     /// `String.prototype.charCodeAt` and `String.fromCharCode`, which
     /// compiled code inlines (see `jit::Insn::native`).
     // gc: realm
@@ -2118,6 +2125,8 @@ impl Vm {
             array_push_fn: std::ptr::null_mut(),
             typed_array_prototype: std::ptr::null_mut(),
             array_pop_fn: std::ptr::null_mut(),
+            get_named_via_fn: std::ptr::null_mut(),
+            via_loads: 0,
             char_code_at_fn: std::ptr::null_mut(),
             from_char_code_fn: std::ptr::null_mut(),
             math_sqrt_fn: std::ptr::null_mut(),
@@ -2227,6 +2236,7 @@ impl Vm {
         let ap = vm.array_prototype_obj();
         vm.array_push_fn = vm.define_native(ap, "push", array_push_method, 1, crate::jit::Ty::I32, false).ptr();
         vm.array_pop_fn = vm.define_native(ap, "pop", crate::array::array_pop, 0, crate::jit::Ty::Any, false).ptr();
+        vm.get_named_via_fn = vm.native_function("get", get_named_via, 1, crate::jit::Ty::Any, false).ptr();
         let fp = vm.function_prototype_obj();
         let call = vm.define_native(fp, "call", function_call, 1, crate::jit::Ty::Any, false);
         vm.function_call = call.code();
@@ -8963,6 +8973,7 @@ impl Vm {
             self.regexp_constructor,
             self.array_push_fn,
             self.array_pop_fn,
+            self.get_named_via_fn,
             self.typed_array_prototype,
         ]
         .into_iter()
@@ -9032,6 +9043,7 @@ impl Vm {
             &mut self.regexp_constructor,
             &mut self.array_push_fn,
             &mut self.array_pop_fn,
+            &mut self.get_named_via_fn,
             &mut self.typed_array_prototype,
             &mut self.thrower,
             &mut self.eval_function,
@@ -9341,6 +9353,13 @@ impl Vm {
         };
         let jit = code.jit.borrow();
         jit.as_ref().map_or(0, |f| f.bound_direct_calls())
+    }
+
+    /// The loads compiled code made by calling a native, where the
+    /// runtime's path would have left at a bytecode getter (for tests: only
+    /// those, not every load of such a site).
+    pub fn via_loads(&self) -> u64 {
+        self.via_loads
     }
 
     /// `function`'s JIT counters, if it was compiled (for tests): those of
@@ -10137,6 +10156,17 @@ fn function_call(vm: &mut Vm, this: Value, args: Args<'_>) -> Result<Value> {
         return Err(Error::type_error("Function.prototype.call called on a non-function"));
     }
     vm.call_b(this, that, rest).map(crate::brand::Fresh::take)
+}
+
+/// `this.name`, `name` the number of an `Atom`: what compiled code calls
+/// for a named load whose runtime path (`Vm::get_named_rt`) kept leaving
+/// to the interpreter, at a bytecode getter (see `jit::Lowering::via_call`).
+/// As a native, it may call the getter, after which compiled code goes on
+/// as after any call.
+fn get_named_via(vm: &mut Vm, this: Value, args: Args<'_>) -> Result<Value> {
+    vm.via_loads += 1;
+    let name = args.first().filter(|a| a.is_int32()).map_or(vm.a_length, |a| Atom(a.as_i32_unchecked() as u32));
+    vm.get(this, name)
 }
 
 /// `this[length++] = v` for each argument (a failed store throws), as

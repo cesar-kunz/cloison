@@ -241,6 +241,7 @@ realm_fields! {
     array_push_fn: *mut Object = NULL => array_push_fn;
     typed_array_prototype: *mut Object = NULL => typed_array_prototype;
     array_pop_fn: *mut Object = NULL => array_pop_fn;
+    get_named_via_fn: *mut Object = NULL => get_named_via_fn;
     char_code_at_fn: *mut Object = NULL => char_code_at_fn;
     from_char_code_fn: *mut Object = NULL => from_char_code_fn;
     math_sqrt_fn: *mut Object = NULL => math_sqrt_fn;

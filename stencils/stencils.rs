@@ -6172,6 +6172,29 @@ macro_rules! property_location {
         // target x86_64 set_named_rt_m: 43 now 54 as `_g`, the slot loaded first, with `push rbp` (2026-10-28)
         // target aarch64 set_named_rt_g{}: 47 the probe (way 1 cold), `str x20, [x24, x10]`, the barrier (15) (2026-10-28)
         // target aarch64 set_named_rt_m: 48 fallthrough 43 (the fall-through stores a value no barrier needs, the barrier's test and a transition's capacity in `props`' cell cold; 2026-10-28)
+        // As `get_named_rt_`, but jumping where it would leave (to a
+        // call of a native that loads: a site at a bytecode getter, see
+        // `Lowering::via_call`), `acc` `undefined`.
+        // target x86_64 get_named_rt_j_g{}: 23 now 25 as `get_named_rt_g{}`, the same hit falling through
+        // target x86_64 get_named_rt_j_m: 24 now 26 as `get_named_rt_m`
+        // target aarch64 get_named_rt_j_g{}: 29 now 30 as `get_named_rt_g{}`
+        // target aarch64 get_named_rt_j_m: 30 now 31 as `get_named_rt_m`
+        stencil_slow!("get_named_rt_j_", loc!($loc); |s| {
+            let o = get!($loc, s);
+            if let Some(v) = mega_load(s.tag, o) {
+                s.acc = v;
+                next!(s)
+            }
+            slow!(s)
+        }; |s| {
+            let r = rt_call!(s, cloison_rt_get_named, get!($loc, s), Value::from_bits(imm64()));
+            if r == 0 {
+                s.acc = Value::UNDEFINED;
+                jump!(s)
+            }
+            s.acc = Value::from_bits(r);
+            next!(s)
+        });
         stencil_slow!("set_named_rt_", loc!($loc); |s| {
             if mega_store(s.tag, get!($loc, s), s.acc, false) {
                 next!(s)

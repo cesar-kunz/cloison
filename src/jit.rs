@@ -8365,10 +8365,12 @@ fn stencil_for(
         }
         // A number's receiver in an int32 or FP slot: boxed into its
         // memory, which the interpreter would read as well.
+        // (`_j`: jumping where it would leave, see `Lowering::via_call`.)
         ("get_named_rt", Home::Int(_) | Home::Fpr(_)) => {
             pre.extend(spill_piece(home, insn.reg));
-            "get_named_rt_m".into()
+            if insn.next_case { "get_named_rt_j_m".into() } else { "get_named_rt_m".into() }
         }
+        ("get_named_rt", _) if insn.next_case => cat!("get_named_rt_j_", loc),
         ("get_named_rt", _) => cat!("get_named_rt_", loc),
         ("set_named_rt", _) => {
             if sel.case.is_empty() {
@@ -11979,6 +11981,8 @@ struct VmState {
     /// Out of compilations (`spent`): call entries since, and those that
     /// failed, exiting or fitting no version (see `JitFunction::late_miss`).
     spent: bool,
+    /// The loads made calls, by (code, offset) (see [`Lowering::via_call`]).
+    via_calls: HashSet<(usize, usize)>,
     late: (u32, u32),
     /// Compilations granted to a function out of them (see
     /// [`JitFunction::regrant`]), the budget's cap raised so, and the loop
@@ -12101,6 +12105,10 @@ enum Tier {
 const HOT_HEAT: i64 = 1_000;
 
 const MAX_PROPERTY_EXITS: u32 = 4;
+/// Exits at a named load given up on (through the runtime, which leaves
+/// at a bytecode getter), counted with those before, after which it is a
+/// call (see `Lowering::via_call`).
+const VIA_CALL_EXITS: u32 = MAX_PROPERTY_EXITS + 16;
 /// Exits at a named load after which its misses go through the runtime
 /// and compiled code goes on (`Insn::soft`), short of giving it up.
 const SOFT_EXITS: u32 = 1;
@@ -13260,8 +13268,9 @@ fn lower_frames(state: &mut VmState, epoch: u32) -> Lowered {
     };
     cx.out.fbs.push(cx.feedback(root));
     // (Not past the registers instructions can name: its accessors are
-    // then inlined or left to the interpreter, see `Lowering::accessor`.)
-    if cx.accessor_sites(root) && cx.out.nregs + ACCESSOR_EXTRA <= 256 {
+    // then inlined or left to the interpreter, see `Lowering::accessor`,
+    // and its load sites given up on keep leaving.)
+    if (cx.accessor_sites(root) || cx.via_call_sites()) && cx.out.nregs + ACCESSOR_EXTRA <= 256 {
         cx.out.frames[0].extra = ACCESSOR_EXTRA as u8;
         cx.out.nregs += ACCESSOR_EXTRA;
     }
@@ -16051,6 +16060,48 @@ impl Lowering<'_> {
                     let prop = if i.op == Op::GetNamed { Prop::Length } else { Prop::None };
                     self.push(i, prop);
                 }
+                // A load the runtime's path kept leaving at (a bytecode
+                // getter: MathJax's `node.kind`, `isEmbellished`, …, a
+                // getter in each of dozens of classes, 2 M exits a run):
+                // through the runtime still, which jumps where it would
+                // leave (`get_named_rt_j`) to a call of a native that loads
+                // (`vm::get_named_via`), as a getter not inlined is called
+                // (see `accessor`), the name's atom its argument, from the
+                // root's registers past its own (an exit leaves none of
+                // them live: only the frames' own). Compiled code goes on
+                // after. (Not the call at every load: a site whose
+                // receivers' getter is rare, once in 200,000 loads, took 3
+                // times the instructions so.)
+                Op::GetNamed if self.out.frames[0].extra as usize >= ACCESSOR_EXTRA && self.via_call(origin) => {
+                    let mut load = i;
+                    (load.next_case, load.soft) = (true, false);
+                    let at = self.push(load, Prop::Runtime);
+                    let mut skip = synth(Op::Jump, 0, frame, i.pc);
+                    skip.target = usize::MAX;
+                    let skip = self.push(skip, Prop::None);
+                    self.out.insns[at].target = self.out.insns.len();
+                    let root = self.out.frames[0];
+                    let w = (root.base + root.code.live().nregs as usize) as u8;
+                    self.mov(frame, i.pc, Some(i.reg), w + 1);
+                    let mut name = synth(Op::LdaSmi, 0, frame, i.pc);
+                    name.imm = self.out.fbs[frame].name(&i).0 as i32;
+                    self.push(name, Prop::None);
+                    self.push(synth(Op::Star, w + 2, frame, i.pc), Prop::None);
+                    let fo = unsafe { (*self.state.vm).get_named_via_fn };
+                    let prop = Prop::Const {
+                        value: crate::object::object_value(fo).to_bits(),
+                        at: 0,
+                        expect: 0,
+                        ft: FieldType::Any,
+                        obj: 0,
+                    };
+                    self.push(synth(Op::LdaConstant, 0, frame, i.pc), prop);
+                    self.push(synth(Op::Star, w, frame, i.pc), Prop::None);
+                    let mut call = synth(Op::Call, w, frame, i.pc);
+                    (call.reg2, call.imm) = (w + 1, 1);
+                    self.emit_call(frame, call, fo, true);
+                    self.out.insns[skip].target = self.out.insns.len();
+                }
                 _ => {
                     let given_up = self.state.property_exits.get(&origin).is_some_and(|&n| n >= MAX_PROPERTY_EXITS);
                     let prop = match i.op {
@@ -17586,6 +17637,19 @@ impl Lowering<'_> {
         }
     }
 
+    /// Whether loads made calls ([`Lowering::via_call`]) may be lowered:
+    /// the root's, or those of functions it inlines. (They take the
+    /// root's [`ACCESSOR_EXTRA`] registers.)
+    fn via_call_sites(&self) -> bool {
+        !self.state.via_calls.is_empty()
+    }
+
+    /// Whether load `origin` (code, offset) is made a call: given up on,
+    /// it kept leaving through the runtime (see `vm_finish`).
+    fn via_call(&self, origin: (usize, usize)) -> bool {
+        self.state.via_calls.contains(&origin)
+    }
+
     /// Whether `code` has a named access whose cache found an accessor in a
     /// prototype (`vm::ACCESSOR_LOC`): its frames get [`ACCESSOR_EXTRA`]
     /// registers.
@@ -18095,6 +18159,7 @@ impl JitFunction {
             no_inline: HashSet::default(),
             entries: 0,
             spent: false,
+            via_calls: HashSet::default(),
             late: (0, 0),
             bails: 0,
             regrants: 0,
@@ -18896,8 +18961,18 @@ impl JitFunction {
         } else if insn.is_property() && matches!(vm.props.get(k), Some(Prop::Runtime)) {
             // Given up already (through the runtime, which left where only
             // the interpreter can go on: a function's property stored, a
-            // primitive's read): lowering again would give the same.
-            vm.dirty = was_dirty;
+            // primitive's read): lowering again would give the same. But
+            // a load that keeps leaving (at a bytecode getter: see
+            // `Lowering::via_call`) is lowered again once, made a call.
+            let n = (insn.op == Op::GetNamed).then(|| {
+                let n = vm.property_exits.entry(origin).or_insert(0);
+                *n = n.saturating_add(1);
+                *n
+            });
+            // (Once: past the count, which other exits there add to too.)
+            if !(n.is_some_and(|n| n >= VIA_CALL_EXITS) && vm.via_calls.insert(origin)) {
+                vm.dirty = was_dirty;
+            }
         } else if insn.is_property() {
             vm.cool = cooling(&mut vm.coolings, out_of_compiles);
             (vm.settle_mark, vm.settles) = (vm.root.live().ic_misses.get(), 0);

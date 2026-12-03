@@ -4607,6 +4607,29 @@ t;";
 }
 
 #[test]
+fn a_load_site_meeting_a_getter_rarely_loads_through_the_runtime() {
+    // `k`'s load is given up on (40 shapes), and a class's getter there,
+    // once in 2,000 loads, leaves through the runtime until the site
+    // calls a native for it: for the getter only. (Made a call at every
+    // load, a site whose getter is rare took 3 times the instructions.)
+    let src = "var objs = [];
+for (var i = 0; i < 40; i++) { var o = {}; o['p' + i] = i; o.kind = 1; objs.push(o); }
+class G { get kind() { return 2; } }
+var g = new G();
+function k(n) { return n.kind; }
+var s = 0;
+for (var i = 0; i < 400000; i++) s += k(i % 2000 == 1999 ? g : objs[i % 40]);
+s;";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), "400200");
+    // (200 getter loads, some of them before the site calls the native.)
+    assert!(vm.via_loads() <= 200, "{}", vm.via_loads());
+    // (The site does call it, once the runtime's path kept leaving.)
+    assert!(vm.via_loads() > 100, "{}", vm.via_loads());
+}
+
+#[test]
 fn a_call_that_had_not_run_is_compiled_once_it_has() {
     // `f`'s loop compiles before its call has run: the call is left to the
     // interpreter, and then compiled, not left at every call of `f`.

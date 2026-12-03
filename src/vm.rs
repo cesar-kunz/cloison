@@ -6727,8 +6727,12 @@ impl Vm {
                 return Ok(false);
             }
             // (TypedArray [[Set]] for another receiver: an index that isn't
-            // valid stops there, the store done.)
+            // valid stops there, the store done; failed if its buffer is
+            // immutable.)
             if po.class() == Class::TypedArray {
+                if crate::typed::is_immutable_view(po) {
+                    self.store_failed = true;
+                }
                 return Ok(true);
             }
             p = po.shape().live().proto;

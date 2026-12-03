@@ -241,7 +241,10 @@ pub(crate) fn year_month_from_fields(f: &Fields, overflow: Overflow) -> Result<I
 /// CalendarMonthDayFromFields: the reference year 1972 (a leap year).
 pub(crate) fn month_day_from_fields(f: &Fields, overflow: Overflow) -> Result<IsoDate> {
     let month = resolve(f, FieldsType::MonthDay)?;
-    let d = regulate_iso_date(f.year.unwrap_or(1972.0), month, f.day.unwrap(), overflow)?;
+    // (The year serves only to regulate the day, any year however far:
+    // one of the same leap status, as leap years repeat every 400.)
+    let year = f.year.map_or(1972.0, |y| 2000.0 + y.rem_euclid(400.0));
+    let d = regulate_iso_date(year, month, f.day.unwrap(), overflow)?;
     check_date(IsoDate { year: 1972, ..d })
 }
 

@@ -4909,12 +4909,14 @@ for (var run = 0; run < 20; run++) total += hot(30);
     assert_eq!(vm.jit_bound_direct_calls("hot"), 0);
 }
 
-/// A function with a loop and an intrinsic is not entered compiled at its
-/// calls until its loop tiers up (Octane CodeLoad's `each`, a copy at each
-/// load with a short `for … in` and a spread: -14% compiled at its calls).
+/// A function with a loop and an intrinsic compiled code leaves at (a
+/// tagged template's strings object) is not entered compiled at its calls
+/// until its loop tiers up (Octane CodeLoad's `each`, a copy at each load
+/// with a short `for … in` and a spread, when spreads left compiled code:
+/// -14% compiled at its calls).
 #[test]
 fn intrinsic_with_short_loop_is_not_entered_at_calls() {
-    let src = "function each(o) { var n = 0; for (var k in o) n++; return Math.max(...[n, 1]); }
+    let src = "function each(o) { var n = 0; for (var k in o) n++; return String.raw`${n}` - 0 + (n < 1); }
 var t = 0;
 for (var i = 0; i < 200; i++) t += each({a: 1, b: 2});
 t;";

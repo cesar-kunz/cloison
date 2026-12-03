@@ -744,13 +744,14 @@ impl<T: Word> Published<T> {
 /// through `rt_call_at!` and the others through `rt_call!`, which check
 /// it as they compile; the JIT's runtime wrapper passes the frame on to
 /// these (`jit::takes_frame`).
-pub const TAKES_FRAME: [&str; 6] = [
+pub const TAKES_FRAME: [&str; 7] = [
     "cloison_rt_add",
     "cloison_rt_for_in_keys",
     "cloison_rt_create_object",
     "cloison_rt_set_keyed",
     "cloison_rt_from_char_code",
     "cloison_rt_array_push",
+    "cloison_rt_intrinsic",
 ];
 
 /// Whether runtime function `name` takes the frame ([`TAKES_FRAME`]).

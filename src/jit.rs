@@ -1050,6 +1050,76 @@ fn rt_for_in_keys(vm: Value, v: Value, regs: *mut Value) -> u64 {
     }
 }
 
+/// An `Intrinsic`, `IteratorOpen` or `IteratorNext` compiled code makes
+/// through the runtime (`rt_intrinsic` in the stencils; see
+/// [`Insn::rt_intrinsic`]), described by `desc` ([`rt_intrinsic_desc`]):
+/// its result, or `EMPTY` on an error (left in `vm.error`), compiled code
+/// then leaving after it, as after a call.
+extern "C" fn cloison_rt_intrinsic(a: Value, b: Value, regs: *mut Value) -> u64 {
+    unwinding(0, || rt_intrinsic(a, b, regs))
+}
+
+/// [`Insn::ic`] of an `IteratorOpen` compiled as a runtime call (an
+/// intrinsic's is its id).
+const RT_ITERATOR_OPEN: u32 = 256;
+/// ... of an `IteratorNext`.
+const RT_ITERATOR_NEXT: u32 = 257;
+
+/// The descriptor `cloison_rt_intrinsic` takes: what to run (`kind`, an
+/// intrinsic's id or [`RT_ITERATOR_OPEN`] or [`RT_ITERATOR_NEXT`]), its
+/// first register and count, and where frames it runs may start, past
+/// every register the compiled code keeps a value in across it (`top`,
+/// from the compiled frame's registers, a frame header included, as a
+/// call's `CallSite::frame`).
+fn rt_intrinsic_desc(kind: u32, first: u8, n: u8, top: usize) -> u64 {
+    assert!(kind < 1 << 16 && top < 1 << 16, "an intrinsic's descriptor's kind and top");
+    kind as u64 | (n as u64) << 16 | (first as u64) << 24 | (top as u64) << 32
+}
+
+fn rt_intrinsic(desc: Value, _: Value, regs: *mut Value) -> u64 {
+    let d = desc.to_bits();
+    let (kind, n, first, top) =
+        ((d & 0xFFFF) as u32, (d >> 16) as u8 as usize, (d >> 24) as u8 as usize, (d >> 32) as usize);
+    unsafe {
+        let vm = &mut *crate::interp::current_vm();
+        vm.safepoint(regs);
+        // (Frames it runs past the compiled code's registers, as a call
+        // through the runtime's: see `interp::call_from_jit`.)
+        let saved = vm.native_top;
+        vm.native_top = regs.add(top - interp::HEADER);
+        let replays = std::mem::replace(&mut vm.conv_replays, false);
+        // (Its arguments where they are, in the frame's registers, read
+        // after the safepoint: a collection moving cells updates them.)
+        let slots = regs.add(first);
+        let r = match kind {
+            RT_ITERATOR_OPEN => crate::symbol::iterator_open(vm, slots).map(|()| Value::UNDEFINED),
+            RT_ITERATOR_NEXT => crate::symbol::iterator_next(vm, slots),
+            // An array pattern's elision: a builtin's state stepped in its
+            // registers, as `IteratorNext` does (see `interp::op_intrinsic`).
+            id if crate::intrinsics::steps_state(id as u8)
+                && ((*slots).is_undefined() || crate::symbol::is_open_state(*slots)) =>
+            {
+                crate::symbol::iterator_next(vm, slots).map(|v| if v == Value::HOLE { v } else { Value::UNDEFINED })
+            }
+            id => {
+                let f = crate::intrinsics::INTRINSICS[id as usize].1;
+                let args = std::slice::from_raw_parts(slots, n);
+                vm.run_native(|vm| f(vm, args))
+            }
+        };
+        let r = if vm.conv_thrown { Err(vm.take_conv_error()) } else { r };
+        vm.conv_replays = replays;
+        vm.native_top = saved;
+        match r {
+            Ok(v) => v.to_bits(),
+            Err(e) => {
+                vm.error = Some(e);
+                0
+            }
+        }
+    }
+}
+
 /// A new object of shape `shape` (`create_object` and `create_array`,
 /// when the heap's chunk is full).
 extern "C" fn cloison_rt_create_object(a: Value, b: Value, regs: *mut Value) -> u64 {
@@ -1664,6 +1734,7 @@ fn runtime_function(name: &str) -> usize {
         "cloison_rt_compare" => cloison_rt_compare as *const () as usize,
         "cloison_rt_create_object" => cloison_rt_create_object as *const () as usize,
         "cloison_rt_for_in_keys" => cloison_rt_for_in_keys as *const () as usize,
+        "cloison_rt_intrinsic" => cloison_rt_intrinsic as *const () as usize,
         "cloison_rt_sub" => cloison_rt_sub as *const () as usize,
         "cloison_rt_mul" => cloison_rt_mul as *const () as usize,
         "cloison_rt_div" => cloison_rt_div as *const () as usize,
@@ -2978,6 +3049,28 @@ impl Insn {
         matches!(self.op, Op::Call | Op::CallUndefined | Op::Construct)
     }
 
+    /// An `Intrinsic` (one of `intrinsics::runs_compiled`), `IteratorOpen`
+    /// or `IteratorNext` that compiled code makes through the runtime
+    /// (`rt_intrinsic`), as a `CallUndefined` whose callee is the first
+    /// register of its window: what to run in `ic`, the window `reg2` and
+    /// `imm` registers long. It may run any JS, as a call, and leaves
+    /// after it on an error.
+    fn rt_intrinsic(&self) -> bool {
+        self.native == 11
+    }
+
+    /// The first of the two registers of `IteratorOpen`'s state, if the
+    /// instruction writes them in memory, through the runtime (see
+    /// [`Insn::rt_intrinsic`]): `IteratorOpen`, `IteratorNext` or
+    /// `pattern_skip`. They stay in memory, typed `Any` and copies of no
+    /// other, as registers closures capture are.
+    fn state_regs(&self) -> Option<usize> {
+        let steps = self.ic == RT_ITERATOR_OPEN
+            || self.ic == RT_ITERATOR_NEXT
+            || self.ic < 256 && crate::intrinsics::steps_state(self.ic as u8);
+        (self.rt_intrinsic() && !self.bail && steps).then_some(self.reg as usize)
+    }
+
     /// The registers a call reads: the callee and the argument window
     /// (receiver first, for `Call`). A `push` onto an array this code made
     /// ([`Insn::own_push`]) reads the array's register alone: its element
@@ -3071,6 +3164,15 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 Op::PushLiteral if vm => {
                     native = 1;
                     Op::Call
+                }
+                // Through the runtime, as a call (`Insn::rt_intrinsic`).
+                Op::Intrinsic if vm && crate::intrinsics::runs_compiled(code[pc + 1]) && code[pc + 3] > 0 => {
+                    native = 11;
+                    Op::CallUndefined
+                }
+                Op::IteratorOpen | Op::IteratorNext if vm => {
+                    native = 11;
+                    Op::CallUndefined
                 }
                 Op::DeleteProperty if vm => {
                     delete = 1;
@@ -3193,6 +3295,19 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 Op::CreateRegExp if vm => {
                     imm = index_at(code, pc + 1) as i32;
                     ic = index_at(code, pc + 5);
+                }
+                // Its registers as a call's window (its first the callee
+                // too: there is none), what to run in `ic`: the
+                // intrinsic's id, or `RT_ITERATOR_OPEN` or `_NEXT`. A step
+                // of `IteratorOpen`'s state reads both its registers.
+                Op::CallUndefined if native == 11 => {
+                    let (r, n, kind) = match Op::from_u8(code[pc]) {
+                        Some(Op::IteratorOpen) => (code[pc + 1], 1, RT_ITERATOR_OPEN),
+                        Some(Op::IteratorNext) => (code[pc + 1], 2, RT_ITERATOR_NEXT),
+                        _ if crate::intrinsics::steps_state(code[pc + 1]) => (code[pc + 2], 2, code[pc + 1] as u32),
+                        _ => (code[pc + 2], code[pc + 3] as i32, code[pc + 1] as u32),
+                    };
+                    (reg, reg2, imm, ic) = (r, r, n, kind);
                 }
                 // The array the callee too (the callee's register a guard
                 // would check: there is none), the value in `acc`.
@@ -3511,6 +3626,10 @@ pub(crate) enum Prop {
     /// A `CreateClosure` capturing registers of the compiled function's
     /// own frame: the callee's code (see `create_closure_local`).
     ClosureLocal { callee: u64 },
+    /// An intrinsic through the runtime ([`Insn::rt_intrinsic`]): its
+    /// descriptor ([`rt_intrinsic_desc`]), then, as after a call, the
+    /// compiled function's epoch, and its address (`Code::field_deps`).
+    Intrinsic { desc: u64, epoch: u32, addr: u64 },
     /// An inlined frame's `arguments` (`Insn::native` 10): its function,
     /// or (0) the one its guard wrote to the frame's header, `off` bytes
     /// from the compiled frame's registers (see `arguments_of`).
@@ -5171,6 +5290,24 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         }
         _ if insn.guard != 0 => {
             return Sel { ops: Some((0, insn.guard, 0)), ..Sel::new("check_callee", "", out) };
+        }
+        // Through the runtime, which may run any JS, as a call: exact
+        // shapes become lower bounds, and `IteratorOpen`'s state is
+        // anything (in memory: see `Insn::state_regs`).
+        _ if insn.rt_intrinsic() => {
+            let Some(Prop::Intrinsic { desc, epoch, addr }) = spec.props.get(i).copied() else {
+                return Sel::new("bail", "", out);
+            };
+            out.regs.map(|_, t| match t {
+                Ty::Obj(x) => Ty::Ext(x),
+                t => t,
+            });
+            if let Some(r) = insn.state_regs() {
+                out.regs.set(r, Any);
+                out.regs.set(r + 1, Any);
+            }
+            out.acc = Any;
+            return Sel { ops: Some((epoch as i32, desc, addr)), ..Sel::new("rt_intrinsic", "", out) };
         }
         // The callee may add properties to any object: exact shapes become
         // lower bounds (see `Ty::Ext`).
@@ -7816,6 +7953,10 @@ fn reg_live_in_reads(
                     rs_add(&mut reads, r);
                 }
             }
+            // `IteratorOpen` writes its state's second register.
+            if let Some(r) = insn.state_regs().filter(|_| insn.ic == RT_ITERATOR_OPEN) {
+                rs_add(&mut writes, r + 1);
+            }
             if insn.op == Op::SetKeyed && !insn.bail {
                 rs_add(&mut reads, insn.reg2 as usize);
             }
@@ -8313,6 +8454,12 @@ fn stencil_for(
             pre.extend(spill_piece(homes.get(x as usize).copied().unwrap_or(Home::Mem), x));
             box_acc(&mut pre);
             cat!(sel.base, "_m")
+        }
+        ("rt_intrinsic", _) => {
+            for r in insn.call_reads() {
+                pre.extend(spill_piece(homes[r], r as u8));
+            }
+            sel.base.into()
         }
         ("call" | "call_direct" | "construct_direct", _) => {
             for r in insn.call_reads() {
@@ -9980,7 +10127,15 @@ impl JitCode {
                         _ => true,
                     }
             });
-        let captured = if feedback.is_some() { captured_regs(root) } else { Vec::new() };
+        // (With the registers of `IteratorOpen`'s states the runtime
+        // writes: see `Insn::state_regs`.)
+        let mut captured = if feedback.is_some() { captured_regs(root) } else { Vec::new() };
+        for r in insns.iter().filter_map(|i| i.state_regs()) {
+            if captured.len() < r + 2 {
+                captured.resize(r + 2, false);
+            }
+            (captured[r], captured[r + 1]) = (true, true);
+        }
         let assigned = assigned_regs(insns, entry, &live_at_entry);
         // The register a `Star` at `k` in state `st` writes other than a
         // number into, if it is live after it, to compiled code or an exit
@@ -10921,7 +11076,7 @@ impl JitCode {
                 s.check.map(|(name, imm64, imm64b)| Piece { imm64, imm64b, exit: i as u32, ..Piece::new(name, 0) });
             let is_call = matches!(
                 name.as_str(),
-                "call" | "call_direct" | "call_direct_nc" | "call_direct_code" | "construct_direct"
+                "call" | "call_direct" | "call_direct_nc" | "call_direct_code" | "construct_direct" | "rt_intrinsic"
             );
             // The check of a call's result exits after the call too, through
             // a stub of its own, whose record says the check failed.
@@ -14195,7 +14350,7 @@ fn reuse_field_loads(out: &mut Lowered) {
                 s.fields.retain(|e| (e.1.1, e.1.2) != (off, oop));
                 s.acc = s.acc.filter(|a| (a.1.1, a.1.2) != (off, oop));
             }
-            (op, _) if i.is_call() && i.native != 0 || keeps_fields(op) => {
+            (op, _) if i.is_call() && i.native != 0 && !i.rt_intrinsic() || keeps_fields(op) => {
                 if writes_acc(i).is_some() {
                     s.acc = None;
                 }
@@ -14579,7 +14734,7 @@ fn hoist_guards(out: &mut Lowered) {
             if i.bail {
                 continue;
             }
-            if i.is_call() && i.native == 0 || i.delete != 0 {
+            if i.is_call() && (i.native == 0 || i.rt_intrinsic()) || i.delete != 0 {
                 all = true;
             }
         }
@@ -15583,6 +15738,28 @@ impl Lowering<'_> {
             // An array literal's element: its `push`, nothing to guard.
             if i.own_push && !i.bail {
                 self.push(i, Prop::None);
+                continue;
+            }
+            // Through the runtime, over its window, then the compiled
+            // function's epoch checked, as after a call. (Not if a register
+            // of the window is a parameter renamed to its argument's: the
+            // window is the frame's registers in a row.)
+            if i.rt_intrinsic() && !i.bail {
+                let window = orig.reg2 as usize..orig.reg2 as usize + i.imm as usize;
+                if window.clone().any(|r| renamed(r as u8) as usize != r + base) {
+                    i.bail = true;
+                    self.push(i, Prop::None);
+                    continue;
+                }
+                let top = frame_end(&f);
+                let n = if i.ic < 256 { f.code.live().bytecode[i.pc + 3] } else { 0 };
+                let root = self.state.root;
+                let prop = Prop::Intrinsic {
+                    desc: rt_intrinsic_desc(i.ic, i.reg2, n, top),
+                    epoch: root.live().field_deps.get(),
+                    addr: root.live().field_deps.as_ptr() as u64,
+                };
+                self.push(i, prop);
                 continue;
             }
             // `a.push(v)` and `a.pop()`, when that is all the call has
@@ -20611,6 +20788,7 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
             | Prop::Runtime
             | Prop::UpvalueAt { .. }
             | Prop::Delete { .. }
+            | Prop::Intrinsic { .. }
             | Prop::ClosureLocal { .. }
             | Prop::ArgumentsOf { .. }
             | Prop::Closure { .. }
@@ -20683,7 +20861,7 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
             // (A code's, a cache's: not in the heap.)
             Prop::ClosureLocal { .. } | Prop::InstanceOf { .. } => {}
             Prop::Upvalue { cell, .. } => out(cell),
-            Prop::Delete { addr, .. } => out(addr),
+            Prop::Delete { addr, .. } | Prop::Intrinsic { addr, .. } => out(addr),
             Prop::ArgumentsOf { func, .. } | Prop::Closure { func, .. } => out(func),
             Prop::Proto { addr, .. } => out(addr),
             Prop::Const { value, at, expect, obj, .. } => {

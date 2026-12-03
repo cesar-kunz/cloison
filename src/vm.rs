@@ -9444,8 +9444,9 @@ struct Scan {
     frame_args: bool,
     /// See [`Code::forwards_args`].
     forwards_args: bool,
-    /// Whether it has an `Intrinsic` (or `IteratorOpen`, `IteratorNext`),
-    /// which compiled code exits at. With a loop too, or if small (see
+    /// Whether it has an `Intrinsic` compiled code exits at (one not of
+    /// `intrinsics::runs_compiled`), or a template literal (see `ops`),
+    /// not on an error's path. With a loop too, or if small (see
     /// [`INTRINSIC_ENTRY_SIZE`]), its calls are not entered compiled until
     /// a loop tiers up by itself (once compiled, calls enter it). (#125: entered at its calls, Octane CodeLoad's
     /// `extend` and `each`, another copy at each load whose `for … in`
@@ -9468,7 +9469,7 @@ impl Scan {
             intrinsic: false,
             ops: 0,
         };
-        for (op, cold) in ops(f) {
+        for (op, cold, compiled) in ops(f) {
             s.ops += 1;
             s.frame_args |= matches!(
                 op,
@@ -9479,17 +9480,15 @@ impl Scan {
             );
             s.forwards_args |= op == crate::bytecode::Op::CallApplyArguments;
             s.uses_callee |= op == crate::bytecode::Op::LdaCallee;
-            // (An intrinsic on an error's path alone: as if not there.)
-            if cold {
+            // (An intrinsic on an error's path alone: as if not there; so is
+            // an instruction compiled code makes through the runtime.)
+            if cold || compiled {
                 continue;
             }
             s.has_loop |= op.is_loop();
             s.mapped_arguments |= op == crate::bytecode::Op::CreateMappedArguments;
             s.prologue_exits |= matches!(op, crate::bytecode::Op::CreateRest | crate::bytecode::Op::LdaNewTarget);
-            s.intrinsic |= matches!(
-                op,
-                crate::bytecode::Op::Intrinsic | crate::bytecode::Op::IteratorOpen | crate::bytecode::Op::IteratorNext
-            );
+            s.intrinsic |= op == crate::bytecode::Op::Intrinsic;
             // These bytecodes all currently make compiled code exit.  A
             // normal interpreter entry and an OSR entry have a complete
             // frame header; direct calls and inlined frames do not.  Keep
@@ -9508,10 +9507,7 @@ impl Scan {
                     // interpreter's.)
                     | crate::bytecode::Op::TailCall
                     | crate::bytecode::Op::TailCallUndefined
-                    // `IteratorOpen` and `IteratorNext` are intrinsics too.
                     | crate::bytecode::Op::Intrinsic
-                    | crate::bytecode::Op::IteratorOpen
-                    | crate::bytecode::Op::IteratorNext
             );
         }
         s
@@ -9519,15 +9515,51 @@ impl Scan {
 }
 
 /// The opcodes of `f`'s code, each with whether it is an intrinsic only
-/// an error's path runs (see [`crate::intrinsics::is_cold`]).
-fn ops(f: &crate::asm::FunctionDef) -> impl Iterator<Item = (crate::bytecode::Op, bool)> + '_ {
+/// an error's path runs (see [`crate::intrinsics::is_cold`], or one a
+/// `Throw` follows in straight-line code: `throw new Error(\`…${x}\`)`,
+/// with what that promises of the intrinsic's fallback, said there),
+/// and whether compiled code makes it through the runtime, without
+/// leaving (`IteratorOpen`, `IteratorNext` and an intrinsic of
+/// [`crate::intrinsics::runs_compiled`]; see `jit::Insn::rt_intrinsic`).
+///
+/// A template literal (`template`, `template_part`) on a path that doesn't
+/// throw counts as before, though compiled: a function building strings
+/// is mostly not worth entering at its calls, nor calling directly.
+/// (BeepBox's `effectsSynth` and `chipSynth` build a function's source in
+/// template literals once, then call the function built: compiled and
+/// called directly from their callers, they called it directly too, its
+/// version compiled for the types they passed, not those it was entered
+/// with from the interpreter, +40% instructions.)
+fn ops(f: &crate::asm::FunctionDef) -> impl Iterator<Item = (crate::bytecode::Op, bool, bool)> + '_ {
+    use crate::bytecode::Op;
     let mut pc = 0;
     std::iter::from_fn(move || {
-        let op = crate::bytecode::Op::from_u8(*f.code.get(pc)?).expect("valid bytecode");
-        let cold = op == crate::bytecode::Op::Intrinsic && crate::intrinsics::is_cold(f.code[pc + 1]);
+        let op = Op::from_u8(*f.code.get(pc)?).expect("valid bytecode");
+        let intrinsic = op == Op::Intrinsic;
+        let id = if intrinsic { f.code[pc + 1] } else { 0 };
+        let cold = intrinsic && (crate::intrinsics::is_cold(id) || throws_after(&f.code, pc + op.size()));
+        let template = matches!(crate::intrinsics::INTRINSICS[id as usize].0, "template" | "template_part");
+        let compiled = matches!(op, Op::IteratorOpen | Op::IteratorNext)
+            || intrinsic && crate::intrinsics::runs_compiled(id) && f.code[pc + 3] > 0 && !template;
         pc += op.size();
-        Some((op, cold))
+        Some((op, cold, compiled))
     })
+}
+
+/// Whether the instructions from `pc` reach a `Throw` before any jump or
+/// `Return` (within a few: an error's construction).
+fn throws_after(code: &[u8], mut pc: usize) -> bool {
+    use crate::bytecode::{Op, Operand};
+    for _ in 0..16 {
+        let Some(op) = code.get(pc).and_then(|&b| Op::from_u8(b)) else { return false };
+        match op {
+            Op::Throw => return true,
+            Op::Return => return false,
+            _ if op.operands().contains(&Operand::Off) => return false,
+            _ => pc += op.size(),
+        }
+    }
+    false
 }
 
 /// See [`Scan::has_loop`]. Measured (perf.sh --ab, against entering loop-free

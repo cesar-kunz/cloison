@@ -185,6 +185,7 @@ unsafe extern "C" {
     fn cloison_rt_close_upvalues();
     fn cloison_rt_delete_global();
     fn cloison_rt_set_keyed();
+    fn cloison_rt_intrinsic();
 }
 
 /// Call runtime function `$f` with two boxed arguments; returns the raw
@@ -7138,6 +7139,20 @@ stencil!("call"; |s| {
     let r = Value::from_bits(rt_call!(s, cloison_rt_call, regs, Value::from_bits(imm64())));
     s.acc = r;
     // The exit is after the call: `acc` holds the result.
+    leave_after_call!(s, r);
+    next!(s)
+});
+
+// An `Intrinsic`, `IteratorOpen` or `IteratorNext` through the runtime
+// (`cloison_rt_intrinsic`), described by `imm64` (`jit::rt_intrinsic_desc`);
+// its arguments are in memory (the JIT spills them). It may run JS, so it
+// leaves after it as `call` does: on an error (`EMPTY`), or if the code's
+// epoch (at `imm64b`) isn't `imm` anymore.
+// target x86_64 rt_intrinsic: 14 `movabs rax, desc; lea rsp; call; lea rsp; test rax; je exit; movabs r10, epoch; cmp dword [r10], imm32; jne exit; mov r12, rax` as `call` (judged 2026-12-03)
+// target aarch64 rt_intrinsic: 18 as `call` (judged 2026-12-03)
+stencil!("rt_intrinsic"; |s| {
+    let r = Value::from_bits(rt_call_at!(s, cloison_rt_intrinsic, Value::from_bits(imm64()), Value::UNDEFINED));
+    s.acc = r;
     leave_after_call!(s, r);
     next!(s)
 });

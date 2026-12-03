@@ -4,6 +4,13 @@
 # the current spec (since ES2018, B.3.2.1 hoists a block function named
 # arguments): it fails on purpose, as in sm, jsc and v8 (tc39/test262
 # pull request 5112 corrects it).
+# The 90 of built-ins/RegExp/property-escapes/generated/ were generated
+# from Unicode 17.0.0, and cloison's tables (src/unicode_*.rs, from
+# scripts/unicode-*.py) are of Unicode 18.0.0, the version of the
+# toolchain's `char` that String.prototype.toUpperCase uses: they fail
+# on the code points 18.0.0 assigned or changed. test262 has no Unicode
+# 18 regeneration of them yet (pull request 5141 updates the other
+# tests); bump the commit above when it lands, and they pass.
 annexB/built-ins/Array/from/iterator-method-emulates-undefined.js
 annexB/built-ins/Object/is/emulates-undefined.js
 annexB/built-ins/String/prototype/match/custom-matcher-emulates-undefined.js

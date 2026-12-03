@@ -8,7 +8,8 @@ the checkout they were run at; fails-all.txt is what
 scripts/test262-editions.py writes. Prints the tests that fail and
 aren't known (with their message), and the known ones that pass now;
 exits 1 if any fails that isn't known. `--update` rewrites KNOWN with
-this run's failures instead.
+this run's failures instead, keeping KNOWN's comments (which say why
+some tests fail on purpose, or until test262 catches up).
 """
 import sys
 

@@ -1059,6 +1059,12 @@ extern "C" fn cloison_rt_intrinsic(a: Value, b: Value, regs: *mut Value) -> u64 
     unwinding(0, || rt_intrinsic(a, b, regs))
 }
 
+/// Whether intrinsic `k` (an [`Insn::ic`]) is `iterator_close` or
+/// `iterator_close_quiet` (see [`iter_desc`]).
+fn is_iterator_close(k: u32) -> bool {
+    k == crate::intrinsics::ITERATOR_CLOSE as u32 || k == crate::intrinsics::ITERATOR_CLOSE_QUIET as u32
+}
+
 /// [`Insn::ic`] of an `IteratorOpen` compiled as a runtime call (an
 /// intrinsic's is its id).
 const RT_ITERATOR_OPEN: u32 = 256;
@@ -1074,6 +1080,42 @@ const RT_ITERATOR_NEXT: u32 = 257;
 fn rt_intrinsic_desc(kind: u32, first: u8, n: u8, top: usize) -> u64 {
     assert!(kind < 1 << 16 && top < 1 << 16, "an intrinsic's descriptor's kind and top");
     kind as u64 | (n as u64) << 16 | (first as u64) << 24 | (top as u64) << 32
+}
+
+/// The descriptor of an `IteratorOpen` (`kind` 0) or an `iterator_close`
+/// (1) or `iterator_close_quiet` (2) that compiled code makes itself when
+/// it can (`iter_open`, `iter_close` in the stencils), else through
+/// `cloison_rt_iter`: the VM's `IterGuard`'s address (bits 3 to 47, the
+/// kind below), the state's first register, and `top` less the header,
+/// less one, in a byte. `None` if `top` doesn't fit there (inlined frames
+/// and their extra registers may take it past 256 registers): the
+/// instruction is then `rt_intrinsic`'s, whose descriptor has room. (Cut
+/// to a byte, `top` would put the frames the runtime runs inside the
+/// compiled frame's live registers.)
+fn iter_desc(guard: *const crate::layout::IterGuard, kind: u64, first: u8, top: usize) -> Option<u64> {
+    let g = guard as u64;
+    assert!(g & 7 == 0 && g < 1 << 48 && kind < 3, "an iterator descriptor's guard and kind");
+    let regs = top.checked_sub(interp::HEADER + 1).filter(|&r| r < 256)?;
+    Some(g | kind | (first as u64) << 48 | (regs as u64) << 56)
+}
+
+/// An [`iter_desc`]'s kind, first register and `top`.
+fn iter_desc_parts(d: u64) -> (u64, u8, usize) {
+    (d & 7, (d >> 48) as u8, (d >> 56) as usize + interp::HEADER + 1)
+}
+
+/// [`cloison_rt_intrinsic`] of an [`iter_desc`]'s instruction, which the
+/// stencil didn't make itself.
+extern "C" fn cloison_rt_iter(a: Value, b: Value, regs: *mut Value) -> u64 {
+    let (kind, first, top) = iter_desc_parts(a.to_bits());
+    let desc = match kind {
+        0 => rt_intrinsic_desc(RT_ITERATOR_OPEN, first, 1, top),
+        k => {
+            let id = if k == 1 { crate::intrinsics::ITERATOR_CLOSE } else { crate::intrinsics::ITERATOR_CLOSE_QUIET };
+            rt_intrinsic_desc(id as u32, first, 2, top)
+        }
+    };
+    unwinding(0, || rt_intrinsic(Value::from_bits(desc), b, regs))
 }
 
 fn rt_intrinsic(desc: Value, _: Value, regs: *mut Value) -> u64 {
@@ -1735,6 +1777,7 @@ fn runtime_function(name: &str) -> usize {
         "cloison_rt_create_object" => cloison_rt_create_object as *const () as usize,
         "cloison_rt_for_in_keys" => cloison_rt_for_in_keys as *const () as usize,
         "cloison_rt_intrinsic" => cloison_rt_intrinsic as *const () as usize,
+        "cloison_rt_iter" => cloison_rt_iter as *const () as usize,
         "cloison_rt_sub" => cloison_rt_sub as *const () as usize,
         "cloison_rt_mul" => cloison_rt_mul as *const () as usize,
         "cloison_rt_div" => cloison_rt_div as *const () as usize,
@@ -3629,7 +3672,8 @@ pub(crate) enum Prop {
     /// An intrinsic through the runtime ([`Insn::rt_intrinsic`]): its
     /// descriptor ([`rt_intrinsic_desc`]), then, as after a call, the
     /// compiled function's epoch, and its address (`Code::field_deps`).
-    Intrinsic { desc: u64, epoch: u32, addr: u64 },
+    /// `iter`: an [`iter_desc`], for `iter_open` or `iter_close`.
+    Intrinsic { desc: u64, iter: bool, epoch: u32, addr: u64 },
     /// An inlined frame's `arguments` (`Insn::native` 10): its function,
     /// or (0) the one its guard wrote to the frame's header, `off` bytes
     /// from the compiled frame's registers (see `arguments_of`).
@@ -5295,7 +5339,7 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         // shapes become lower bounds, and `IteratorOpen`'s state is
         // anything (in memory: see `Insn::state_regs`).
         _ if insn.rt_intrinsic() => {
-            let Some(Prop::Intrinsic { desc, epoch, addr }) = spec.props.get(i).copied() else {
+            let Some(Prop::Intrinsic { desc, iter, epoch, addr }) = spec.props.get(i).copied() else {
                 return Sel::new("bail", "", out);
             };
             out.regs.map(|_, t| match t {
@@ -5307,7 +5351,15 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 out.regs.set(r + 1, Any);
             }
             out.acc = Any;
-            return Sel { ops: Some((epoch as i32, desc, addr)), ..Sel::new("rt_intrinsic", "", out) };
+            // (An array's open, step and close in compiled code, the rest
+            // as `rt_intrinsic`; see `iter_desc`.)
+            let base = match insn.ic {
+                RT_ITERATOR_NEXT => "iter_next",
+                RT_ITERATOR_OPEN if iter => "iter_open",
+                k if iter && is_iterator_close(k) => "iter_close",
+                _ => "rt_intrinsic",
+            };
+            return Sel { ops: Some((epoch as i32, desc, addr)), ..Sel::new(base, "", out) };
         }
         // The callee may add properties to any object: exact shapes become
         // lower bounds (see `Ty::Ext`).
@@ -8455,7 +8507,7 @@ fn stencil_for(
             box_acc(&mut pre);
             cat!(sel.base, "_m")
         }
-        ("rt_intrinsic", _) => {
+        ("rt_intrinsic" | "iter_next" | "iter_open" | "iter_close", _) => {
             for r in insn.call_reads() {
                 pre.extend(spill_piece(homes[r], r as u8));
             }
@@ -11076,7 +11128,15 @@ impl JitCode {
                 s.check.map(|(name, imm64, imm64b)| Piece { imm64, imm64b, exit: i as u32, ..Piece::new(name, 0) });
             let is_call = matches!(
                 name.as_str(),
-                "call" | "call_direct" | "call_direct_nc" | "call_direct_code" | "construct_direct" | "rt_intrinsic"
+                "call"
+                    | "call_direct"
+                    | "call_direct_nc"
+                    | "call_direct_code"
+                    | "construct_direct"
+                    | "rt_intrinsic"
+                    | "iter_next"
+                    | "iter_open"
+                    | "iter_close"
             );
             // The check of a call's result exits after the call too, through
             // a stub of its own, whose record says the check failed.
@@ -15754,8 +15814,18 @@ impl Lowering<'_> {
                 let top = frame_end(&f);
                 let n = if i.ic < 256 { f.code.live().bytecode[i.pc + 3] } else { 0 };
                 let root = self.state.root;
+                let guard = unsafe { &*(*self.state.vm).iter_guard } as *const crate::layout::IterGuard;
+                let fast = match i.ic {
+                    RT_ITERATOR_OPEN => iter_desc(guard, 0, i.reg2, top),
+                    k if is_iterator_close(k) => {
+                        let quiet = k == crate::intrinsics::ITERATOR_CLOSE_QUIET as u32;
+                        iter_desc(guard, 1 + quiet as u64, i.reg2, top)
+                    }
+                    _ => None,
+                };
                 let prop = Prop::Intrinsic {
-                    desc: rt_intrinsic_desc(i.ic, i.reg2, n, top),
+                    desc: fast.unwrap_or_else(|| rt_intrinsic_desc(i.ic, i.reg2, n, top)),
+                    iter: fast.is_some(),
                     epoch: root.live().field_deps.get(),
                     addr: root.live().field_deps.as_ptr() as u64,
                 };
@@ -21007,6 +21077,28 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An iterator descriptor keeps its `top` whole, from one register to
+    /// 256, and isn't made past that (the instruction is `rt_intrinsic`'s,
+    /// whose 16 bits hold it): cut to a byte, frames the runtime runs would
+    /// start inside the compiled frame's registers.
+    #[test]
+    fn iterator_descriptors_keep_their_top_or_are_not_made() {
+        let guard = crate::layout::IterGuard { fast: 1, family: 0 };
+        let g = &guard as *const crate::layout::IterGuard;
+        for top in [interp::HEADER + 1, interp::HEADER + 100, interp::HEADER + 256] {
+            for kind in 0..3 {
+                let d = iter_desc(g, kind, 7, top).expect("a top that fits");
+                assert_eq!(iter_desc_parts(d), (kind, 7, top));
+                assert_eq!(d & 0x0000_FFFF_FFFF_FFF8, g as u64);
+            }
+        }
+        for top in [interp::HEADER, interp::HEADER + 257, 267 + interp::HEADER, 1000] {
+            assert_eq!(iter_desc(g, 0, 7, top), None, "top {top}");
+        }
+        let d = rt_intrinsic_desc(RT_ITERATOR_OPEN, 7, 1, 1000);
+        assert_eq!(d >> 32, 1000);
+    }
 
     fn fnv1a(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))

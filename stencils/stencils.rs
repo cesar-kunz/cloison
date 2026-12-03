@@ -89,7 +89,7 @@ use value::{NumberTag, Value};
 mod layout;
 
 use layout::{
-    CARD, COLOR, CONS_MIN, EVAC, DirectSite, GRANULE, SLICE, FIELD_ANY, FIELD_INT, FIELD_NUM, HEADER_WORDS, HeapPtrs, InstanceOfEntry,
+    CARD, COLOR, CONS_MIN, EVAC, DirectSite, GRANULE, SLICE, FIELD_ANY, FIELD_INT, FIELD_NUM, HEADER_WORDS, HeapPtrs, InstanceOfEntry, IterGuard,
     LARGE, MegaEntry, MegaStore, NO_ELEMENTS, PUSH_WAYS, PushCache, ShapeHead, VALUES, YOUNG, card_mark, cell,
     Class, EXTERNAL, FAR, FROZEN, LENGTH_READ_ONLY, MAPPED, SEALED, SPARSE, FUNC_OFF, EXIT_CODE_OFF, Upvalue, class, color_byte, elems_cap, header, header_word, meta_load, meta_store, payload_cell, store_word, props_cap, set_header_word, dispatch_slot,
     mega_index, mega_pair, shape_of, class_kind,
@@ -186,6 +186,7 @@ unsafe extern "C" {
     fn cloison_rt_delete_global();
     fn cloison_rt_set_keyed();
     fn cloison_rt_intrinsic();
+    fn cloison_rt_iter();
 }
 
 /// Call runtime function `$f` with two boxed arguments; returns the raw
@@ -7156,6 +7157,124 @@ stencil!("rt_intrinsic"; |s| {
     leave_after_call!(s, r);
     next!(s)
 });
+
+/// The VM register in memory after the one the register hole names (the
+/// second of `IteratorOpen`'s state).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn load_m1(regs: *mut Value) -> Value {
+    unsafe { *mem(regs).add(1) }
+}
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn store_m1(regs: *mut Value, v: Value) {
+    unsafe { *mem(regs).add(1) = v }
+}
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_m1(regs: *mut Value) -> Value {
+    unsafe { load_m_at(regs.cast::<u8>().add(8)) }
+}
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_m1(regs: *mut Value, v: Value) {
+    unsafe { store_m_at(regs.cast::<u8>().add(8), v) }
+}
+
+// `IteratorNext` of an array's state (`[array, index]`, in the registers
+// in memory from the register hole, see `symbol::iterator_next`): its
+// element, the index stepped, when the index is an int32 below the
+// elements' count and the element no hole (a far array's isn't one:
+// `FAR`, tested with the class). Anything else, through the runtime as
+// `rt_intrinsic` (an index past the elements is the end, a hole an
+// inherited element).
+// target x86_64 iter_next: 18 now 22 the index stored through a `lea`, the class compared as a word (`cmp bx`) after the `and`, the index moved for the element load (`mov r11d, eax`); ideal `mov rax, [r13+s]; test rax, (tag|2); jne; movzx ecx, word [rax+class]; and; cmp ecx, ARRAY; jne; mov rcx, [r13+s+8]; cmp rcx, r14; jb; cmp ecx, [rax+len]; jae; mov rdx, [rax+elems]; mov rdx, [rdx+rcx*8]; test rdx, rdx; je; inc ecx; or rcx, r14; mov [r13+s+8], rcx` then `mov r12, rdx` (judged 2026-12-03)
+// target aarch64 iter_next: 18 now 20 as x86-64, `ldrh` the class and flags (`ccmp` for the index test), the second register's address in an `add` for its load and store (judged 2026-12-03)
+stencil_slow!("iter_next"; |s| {
+    let a = load_m(s.regs);
+    let i = load_m1(s.regs);
+    if !is_cell_g(s.tag, a) || pop_class_flags_far(a) != class::ARRAY as u16 || !s.tag.is_int32(i) {
+        slow!(s)
+    }
+    let o = a.to_bits() as *mut u8;
+    let k = int(i) as u32;
+    if k >= (*header(o)).elems_len {
+        slow!(s)
+    }
+    let v = *((*header(o)).elems.cast::<Value>()).add(k as usize);
+    if v == Value::EMPTY {
+        slow!(s)
+    }
+    // (Boxed with the tag register: `or`, no `movabs`.)
+    store_m1(s.regs, Value::from_bits(s.tag.to_bits() | (k + 1) as u64));
+    s.acc = v;
+    next!(s)
+}; |s| {
+    let r = Value::from_bits(rt_call_at!(s, cloison_rt_intrinsic, Value::from_bits(imm64()), Value::UNDEFINED));
+    s.acc = r;
+    leave_after_call!(s, r);
+    next!(s)
+});
+
+/// The VM's `IterGuard` an `iter_open` or `iter_close` descriptor
+/// (`imm64`, `jit::iter_desc`) names in its bits 3 to 47.
+#[inline(always)]
+fn iter_guard() -> *const IterGuard {
+    (imm64() & 0x0000_FFFF_FFFF_FFF8) as *const IterGuard
+}
+
+// `IteratorOpen` of a plain array (one of the family the VM's `IterGuard`
+// names: `Array.prototype` its prototype, no property of its own) while
+// the builtins iterate arrays: its state the array and index 0 (see
+// `symbol::fast_open`). Anything else through the runtime
+// (`cloison_rt_iter`), leaving after it as `rt_intrinsic` does.
+// target x86_64 iter_open: 14 now 15 the guard's address masked out of the descriptor (`movabs; and`, 1 more); ideal `mov rax, [r13+s]; test rax, (tag|2); jne; movabs rcx, guard; cmp qword [rcx], 0; je; mov rax, [rax]; mov rax, [rax+family]; cmp rax, [rcx+8]; jne; mov qword [r13+s+8], r14` then `mov r12, undefined` (judged 2026-12-03)
+// target aarch64 iter_open: 15 now 18 as x86-64, the guard's address in 3 (`movz; movk; movk`) and masked (`and`), the second register's address in an `add` (judged 2026-12-03)
+stencil_slow!("iter_open"; |s| {
+    let a = load_m(s.regs);
+    let g = iter_guard();
+    if !is_cell_g(s.tag, a) || (*g).fast == 0 || (*shape_of(a.to_bits() as *const u8)).family != (*g).family {
+        slow!(s)
+    }
+    // (Index 0 boxed: the tag register itself.)
+    store_m1(s.regs, Value::from_bits(s.tag.to_bits()));
+    s.acc = Value::UNDEFINED;
+    next!(s)
+}; |s| {
+    // (Each stencil keeps its own helper: LLVM would merge these.)
+    core::arch::asm!("/* iter_open */", options(nomem, nostack, preserves_flags));
+    let r = Value::from_bits(rt_call_at!(s, cloison_rt_iter, Value::from_bits(imm64()), Value::UNDEFINED));
+    s.acc = r;
+    leave_after_call!(s, r);
+    next!(s)
+});
+
+// `iterator_close` and `iterator_close_quiet` of `IteratorOpen`'s state:
+// nothing to do if it is done (`undefined`), or an array's while no
+// iterator prototype has `return` (the VM's `IterGuard`). Anything else
+// through the runtime (`cloison_rt_iter`), as `iter_open`.
+// target x86_64 iter_close: 12 now 14 the guard's address masked out of the descriptor (`movabs; movabs; and`, 2 more); ideal `mov rax, [r13+s]; cmp rax, undefined; je done; test rax, (tag|2); jne; cmp byte [rax+class], ARRAY; jne; movabs rcx, guard; cmp qword [rcx], 0; je` then `mov r12, undefined` (judged 2026-12-03)
+// target aarch64 iter_close: 13 now 16 as x86-64, the guard's address in 3 and masked (judged 2026-12-03)
+stencil_slow!("iter_close"; |s| {
+    let a = load_m(s.regs);
+    if a != Value::UNDEFINED && !(is_cell_g(s.tag, a) && (*cell(a)).class == class::ARRAY && (*iter_guard()).fast != 0) {
+        slow!(s)
+    }
+    s.acc = Value::UNDEFINED;
+    next!(s)
+}; |s| {
+    core::arch::asm!("/* iter_close */", options(nomem, nostack, preserves_flags));
+    let r = Value::from_bits(rt_call_at!(s, cloison_rt_iter, Value::from_bits(imm64()), Value::UNDEFINED));
+    s.acc = r;
+    leave_after_call!(s, r);
+    next!(s)
+});
+
+/// Cell `a`'s class and, above it, its `FAR` flag, in one load.
+#[inline(always)]
+unsafe fn pop_class_flags_far(a: Value) -> u16 {
+    unsafe { (&raw const (*cell(a)).class).cast::<u16>().read() & (0xff | (FAR as u16) << 8) }
+}
 
 /// The site in `site`'s table (`jit::Dispatch`) for callee `key` (the
 /// function, or its code for a site bound by code), if it has an entry and

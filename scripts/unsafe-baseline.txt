@@ -18,7 +18,7 @@
 12 src/intrinsics.rs
 2 src/iterator.rs
 1 src/jit/rx.rs
-399 src/jit.rs
+400 src/jit.rs
 1 src/js/ast.rs
 1 src/js/mod.rs
 2 src/json.rs
@@ -41,5 +41,5 @@
 43 src/typed.rs
 1 src/value.rs
 184 src/vm.rs
-187 stencils/stencils.rs
+197 stencils/stencils.rs
 233 (Obj::from_ptr bridges)

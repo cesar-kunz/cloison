@@ -1826,6 +1826,12 @@ pub struct Vm {
     /// prototypes, which entering it swaps in without bumping the epoch.
     pub(crate) iter_bits: u8,
     pub(crate) iter_epoch: Option<u32>,
+    /// The protector's bits for arrays, as compiled code checks them (see
+    /// `layout::IterGuard`): boxed, at an address the code embeds.
+    /// Its family is the current realm's `array_shape`'s, which the realm
+    /// keeps; entering another realm clears the guard.
+    // gc: compared (compiled code compares an array's family with it, never follows it)
+    pub(crate) iter_guard: Box<crate::layout::IterGuard>,
     // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) a_writable: Atom,
     // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
@@ -2150,6 +2156,7 @@ impl Vm {
             a_return: Atom(0),
             iter_bits: 0,
             iter_epoch: None,
+            iter_guard: Box::new(crate::layout::IterGuard { fast: 0, family: 0 }),
             a_writable: Atom(0),
             a_enumerable: Atom(0),
             a_configurable: Atom(0),
@@ -3885,6 +3892,7 @@ impl Vm {
     /// slot, which code kept running would still rely on, unasked.
     pub(crate) fn prototypes_changed(&mut self) {
         self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        self.iter_guard.fast = 0;
         self.jit_proto_epoch = self.jit_proto_epoch.wrapping_add(1);
         self.relied_slots.clear();
         self.bump_code_epoch();
@@ -3948,6 +3956,7 @@ impl Vm {
             self.prototypes_changed();
         } else {
             self.proto_epoch = self.proto_epoch.wrapping_add(1);
+            self.iter_guard.fast = 0;
         }
     }
 

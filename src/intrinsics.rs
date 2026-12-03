@@ -249,6 +249,10 @@ const fn const_id(name: &str) -> u8 {
 
 /// `pattern_skip`'s id.
 pub(crate) const PATTERN_SKIP: u8 = const_id("pattern_skip");
+/// `iterator_close`'s id.
+pub(crate) const ITERATOR_CLOSE: u8 = const_id("iterator_close");
+/// `iterator_close_quiet`'s id.
+pub(crate) const ITERATOR_CLOSE_QUIET: u8 = const_id("iterator_close_quiet");
 
 fn arg(a: &[Value], i: usize) -> Value {
     a.get(i).copied().unwrap_or(Value::UNDEFINED)

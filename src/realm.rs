@@ -310,6 +310,8 @@ pub(crate) fn enter(vm: &mut Vm, r: u32) -> u32 {
             swap(vm, &mut *to);
         }
         vm.realm = r;
+        // (Its arrays are another family; the protector's bits are its own.)
+        vm.iter_guard.fast = 0;
     }
     old
 }

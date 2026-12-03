@@ -1840,6 +1840,12 @@ fn typed_with(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     if !(i >= 0.0 && ta_length(o).is_some_and(|n| i < n as f64)) {
         return Err(Error::range_error("Invalid typed array index"));
     }
+    // (Each other element copied by Set(A, Pk, Get(O, Pk)) (step 11): one
+    // past a length the conversions shrank reads undefined, which a
+    // BigInt kind's ToBigInt rejects, and a Number kind stores as NaN.)
+    if kind_of(o).is_big() && ta_length(o).is_none_or(|n| n < len) {
+        return Err(Error::type_error("Cannot convert undefined to a BigInt"));
+    }
     // raw: filled where nothing collects, then returned.
     let out = create_same(vm, o, len)?.raw();
     for k in 0..len {

@@ -70,10 +70,12 @@ fn arg(a: &[Value], i: usize) -> Value {
     a.get(i).copied().unwrap_or(Value::UNDEFINED)
 }
 
-/// ToIntegerOrInfinity.
+/// ToIntegerOrInfinity (7.1.5): never -0 (step 2 makes it +0, and a
+/// truncation to zero is mathematical, `𝔽(truncate(ℝ(number)))`), which
+/// a value passed on would show (`splice(0, -0)`'s ArraySpeciesCreate).
 fn to_integer(v: Value) -> f64 {
     let d = to_number(v);
-    if d.is_nan() { 0.0 } else { d.trunc() }
+    if d.is_nan() { 0.0 } else { d.trunc() + 0.0 }
 }
 
 /// A relative index argument (`slice`'s): `default` if undefined, else

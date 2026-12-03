@@ -3152,7 +3152,8 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                     ic = index_at(code, pc + 2);
                 }
                 Op::LdaConstant if vm => imm = index_at(code, pc + 1) as i32,
-                // Its register: where the `arguments` go.
+                // Its register: where the `arguments` go. (`imm`: the
+                // function's parameter count, which `decoded` sets.)
                 Op::CreateArguments if vm => reg = code[pc + 1],
                 // The nested function's index in `imm`.
                 Op::CreateClosure if vm => imm = index_at(code, pc + 1) as i32,
@@ -3167,6 +3168,9 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 Op::Call | Op::CallUndefined | Op::Construct if vm => {
                     (reg, reg2, imm) = (code[pc + 1], code[pc + 2], code[pc + 3] as i32);
                     ic = index_at(code, pc + 4);
+                    // A tail call: the interpreter's, which reuses the
+                    // frame (see `interp::op_tail_call`).
+                    bail |= matches!(Op::from_u8(code[pc]), Some(Op::TailCall | Op::TailCallUndefined));
                     // `g` and `x`: the runtime passes the arguments.
                     if forward {
                         imm = 1;
@@ -3249,7 +3253,9 @@ fn unswap_backward_jumps(insns: &mut [Insn]) {
 /// every register operand is read, but the destinations of `Star` and
 /// `Mov`, and it covers instructions the JIT doesn't compile (which
 /// [`reg_live_in`] doesn't), and a `CreateClosure` reads the registers
-/// its closure captures (`closures`: the function's nested codes). Live
+/// its closure captures (`closures`: the function's nested codes), and
+/// `arguments` or a rest parameter the `nparams` parameters' registers
+/// (which hold the arguments in a frame a tail call reused). Live
 /// into the first: what the function may read before writing, when called
 /// (see [`Lowering::entry_live`]). An instruction in a `try` may go on at
 /// its handler (`handlers`, as `Code::handlers`), which the interpreter
@@ -3259,6 +3265,7 @@ fn bytecode_live(
     insns: &[Insn],
     closures: &[*const crate::vm::Code],
     handlers: &[(u32, u32, u32)],
+    nparams: usize,
 ) -> Vec<RegSet> {
     use crate::bytecode::Operand;
     // Per instruction: registers read, and the register written.
@@ -3306,6 +3313,13 @@ fn bytecode_live(
                 Op::Mov => {
                     rs_add(&mut reads, regs[0]);
                     Some(regs[1])
+                }
+                // (In a frame a tail call reused, the arguments are the
+                // parameters' registers: see `interp::frame_args`.)
+                Op::CreateArguments | Op::CreateMappedArguments | Op::CreateRest => {
+                    regs.iter().for_each(|&r| rs_add(&mut reads, r));
+                    (1..=nparams.min(255)).for_each(|r| rs_add(&mut reads, r));
+                    None
                 }
                 Op::Call | Op::CallUndefined | Op::Construct => {
                     let n = count + usize::from(op == Op::Call);
@@ -7734,6 +7748,17 @@ fn reg_live_in_reads(
             if insn.op == Op::SetKeyed && !insn.bail {
                 rs_add(&mut reads, insn.reg2 as usize);
             }
+            // The compiled function's own `arguments` (not an inlined
+            // frame's, made from its call's) reads its parameters'
+            // registers: in a frame a tail call reused, they hold its
+            // arguments (`interp::frame_args`), which must not be dropped
+            // as dead (the entry's zeroing of dead registers made them
+            // `EMPTY`, read as holes).
+            if insn.op == Op::CreateArguments && insn.frame == 0 && insn.native != 10 && !insn.bail {
+                for r in 1..=(insn.imm.clamp(0, 255) as usize) {
+                    rs_add(&mut reads, r);
+                }
+            }
             // The interpreter runs a bailed instruction and the rest of the
             // function, which may read any register: each must hold its
             // value there, so a register with a store of a non-int32 isn't
@@ -11759,7 +11784,9 @@ impl Caches {
             return l.clone();
         }
         let d = self.decoded(code);
-        let live = unsafe { bytecode_live(&(*code).bytecode, &d.0, &(*code).closures, &(*code).handlers) };
+        let live = unsafe {
+            bytecode_live(&(*code).bytecode, &d.0, &(*code).closures, &(*code).handlers, (*code).nparams as usize)
+        };
         let pcs: Box<[u32]> = d.0.iter().map(|i| i.pc as u32).collect();
         debug_assert!(pcs.is_sorted());
         let l = Rc::new(PcLive { pcs, sets: RegSets::pack(&live) });
@@ -11790,7 +11817,12 @@ impl Caches {
         self.decoded
             .entry(code)
             .or_insert_with(|| {
-                let insns = decode(unsafe { &(*code).bytecode }, true);
+                let mut insns = decode(unsafe { &(*code).bytecode }, true);
+                // (`arguments` reads the parameters' registers in a frame
+                // a tail call reused: see `reg_live_in_reads`.)
+                for i in insns.iter_mut().filter(|i| i.op == Op::CreateArguments) {
+                    i.imm = code.live().nparams as i32;
+                }
                 let live = acc_liveness(&insns, &vec![true; insns.len()]).1;
                 // Each backward jump's range, by differences.
                 let mut d = vec![0i32; insns.len() + 1];

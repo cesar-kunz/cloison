@@ -516,6 +516,16 @@ define_ops! {
     /// a TypeError if `acc` is no object. (A class is an ordinary object:
     /// no trap runs.)
     SuperConstructor(),
+
+    // ---- Proper tail calls (`js::set_tail_calls`) ----
+    /// `Call` in tail position (ECMA-262 15.10.1 IsInTailPosition): the
+    /// callee's frame takes this one's place (PrepareForTailCall, 15.10.3),
+    /// when the interpreter can do that (see `interp::op_tail_call`);
+    /// otherwise a `Call`, which the `Return` after it ends. Laid out as
+    /// `Call`, its plain form.
+    TailCall(Reg, Reg, Count, AutoIc),
+    /// `CallUndefined` in tail position: see `TailCall`.
+    TailCallUndefined(Reg, Reg, Count, AutoIc),
 }
 
 /// Superinstructions of two instructions that `quicken` makes wherever
@@ -597,7 +607,8 @@ impl Op {
     /// The plain form of a loop opcode (`JumpLoop` → `Jump`, …) or of a
     /// superinstruction (`TestLessThanJumpIfTrue` → `TestLessThan`); any
     /// other opcode as is. They behave the same apart from counting
-    /// iterations or dispatching once less.
+    /// iterations or dispatching once less. (A tail call's is its call,
+    /// which it is but for the frame it reuses.)
     pub const fn plain(self) -> Op {
         match self {
             Op::JumpLoop => Op::Jump,
@@ -624,6 +635,8 @@ impl Op {
             Op::StarLdar | Op::StarLdarIncStar | Op::StarLdarDecStar => Op::Star,
             Op::StarGetNamed | Op::StarGetNamedStar => Op::Star,
             Op::GetNamedStar | Op::GetNamedStarGetNamed => Op::GetNamed,
+            Op::TailCall => Op::Call,
+            Op::TailCallUndefined => Op::CallUndefined,
             op => match pair(op) {
                 Some((first, _)) => first,
                 None => op,
@@ -733,6 +746,9 @@ pub fn quicken(code: &mut [u8]) {
             code[pc] = Op::StarLdar as u8;
         } else if next < code.len()
             && code[pc] == op as u8
+            // (Not a `Star` and a tail call, which `StarCall` would make a
+            // plain one.)
+            && !matches!(Op::from_u8(code[next]), Some(Op::TailCall | Op::TailCallUndefined))
             && let Some(q) = paired(op, Op::from_u8(code[next]).expect("bad opcode").plain())
         {
             code[pc] = q as u8;
@@ -912,7 +928,8 @@ impl Assembler {
         let kinds = op.operands();
         assert_eq!(kinds.len(), args.len(), "{op:?} takes {} operands", kinds.len());
         let start = self.code.len();
-        let mut op = op.plain();
+        // (A tail call as it is: it differs from its plain form.)
+        let mut op = if matches!(op, Op::TailCall | Op::TailCallUndefined) { op } else { op.plain() };
         for a in args {
             if let Arg::Label(l) = *a
                 && self.labels[l.0].is_some()

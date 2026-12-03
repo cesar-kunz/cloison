@@ -433,7 +433,7 @@ pub fn parse(src: &str) -> Result<Checked, String> {
             }
             // A call's argument window counts as used registers.
             if let [_, Arg::Reg(w), Arg::Count(c), ..] = args[..] {
-                let extra = usize::from(matches!(op, Op::Call | Op::CallApplyArguments));
+                let extra = usize::from(matches!(op.plain(), Op::Call | Op::CallApplyArguments));
                 nregs = nregs.max(w as usize + c as usize + extra);
             }
             a.emit(op, &args);
@@ -685,7 +685,7 @@ pub fn verify(m: &Module) -> Result<(), String> {
                 if next != Some(second) {
                     return err(at, format!("{op:?} not followed by a {second:?}"));
                 }
-            } else if op.plain() != op && !op.is_loop() {
+            } else if op.plain() != op && !op.is_loop() && !matches!(op, Op::TailCall | Op::TailCallUndefined) {
                 let next = at + op.size();
                 if !matches!(code.get(next).and_then(|&b| Op::from_u8(b)), Some(Op::JumpIfTrue | Op::JumpIfFalse)) {
                     return err(at, format!("{op:?} not followed by its jump"));
@@ -798,7 +798,8 @@ pub fn disassemble(m: &Module) -> String {
             let _ = writeln!(
                 out,
                 "{head:<8}{}{}{}",
-                op.plain().name(),
+                // (A tail call's own: it differs from its plain form.)
+                if matches!(op, Op::TailCall | Op::TailCallUndefined) { op.name() } else { op.plain().name() },
                 if args.is_empty() { "" } else { " " },
                 args.join(", ")
             );

@@ -450,6 +450,13 @@ pub struct Code {
     pub kind: u8,
     /// Its code starts with `LdaNewTarget`.
     pub uses_new_target: bool,
+    /// Its code finds its arguments through its frame's header
+    /// (`interp::frame_args`, from the caller's call instruction): it makes
+    /// `arguments` or a rest parameter, or passes its arguments on (see
+    /// `interp::tail_callee`).
+    pub frame_args: bool,
+    /// It passes its arguments on (`CallApplyArguments`).
+    pub forwards_args: bool,
     /// Its source text (see `asm::FunctionDef::text`, [`Code::text_units`]).
     pub(crate) text: Option<(std::rc::Rc<str>, u32, u32)>,
     /// Register count, `r0` (`this`) and the parameters included.
@@ -7729,6 +7736,8 @@ impl Vm {
             length: nparams,
             kind: 0,
             uses_new_target: false,
+            frame_args: false,
+            forwards_args: false,
             text: None,
             nregs: 1 + nparams,
             ics: Default::default(),
@@ -8519,6 +8528,8 @@ impl Vm {
                         (*c).compound_keys = f.compound_keys.into_boxed_slice();
                         (*c).arguments_escape = f.arguments_escape;
                         (*c).simple_parameters = f.simple_parameters;
+                        (*c).frame_args = scan.frame_args;
+                        (*c).forwards_args = scan.forwards_args;
                         (*c).interpreted = interpreted;
                         c.live().calls_left.set(calls_left);
                         c.live().loop_budget.set(loop_budget);
@@ -8538,6 +8549,8 @@ impl Vm {
                     length: f.length,
                     kind: f.kind,
                     uses_new_target,
+                    frame_args: scan.frame_args,
+                    forwards_args: scan.forwards_args,
                     text: f.text.clone(),
                     nregs: f.nregs,
                     ics: Default::default(),
@@ -9355,6 +9368,10 @@ struct Scan {
     /// expressions' loops entered 100,000 to 200,000 times each: +8%
     /// instructions).
     prologue_exits: bool,
+    /// See [`Code::frame_args`].
+    frame_args: bool,
+    /// See [`Code::forwards_args`].
+    forwards_args: bool,
     /// Whether it has an `Intrinsic` (or `IteratorOpen`, `IteratorNext`),
     /// which compiled code exits at. With a loop too, or if small (see
     /// [`INTRINSIC_ENTRY_SIZE`]), its calls are not entered compiled until
@@ -9373,11 +9390,21 @@ impl Scan {
             needs_frame: false,
             mapped_arguments: false,
             prologue_exits: false,
+            frame_args: false,
+            forwards_args: false,
             intrinsic: false,
             ops: 0,
         };
         for (op, cold) in ops(f) {
             s.ops += 1;
+            s.frame_args |= matches!(
+                op,
+                crate::bytecode::Op::CreateArguments
+                    | crate::bytecode::Op::CreateMappedArguments
+                    | crate::bytecode::Op::CreateRest
+                    | crate::bytecode::Op::CallApplyArguments
+            );
+            s.forwards_args |= op == crate::bytecode::Op::CallApplyArguments;
             // (An intrinsic on an error's path alone: as if not there.)
             if cold {
                 continue;
@@ -9407,6 +9434,10 @@ impl Scan {
                     | crate::bytecode::Op::CreateMappedArguments
                     | crate::bytecode::Op::AsyncStart
                     | crate::bytecode::Op::Yield
+                    // (Its fallback reuses the frame, which must be the
+                    // interpreter's.)
+                    | crate::bytecode::Op::TailCall
+                    | crate::bytecode::Op::TailCallUndefined
                     // `IteratorOpen` and `IteratorNext` are intrinsics too.
                     | crate::bytecode::Op::Intrinsic
                     | crate::bytecode::Op::IteratorOpen

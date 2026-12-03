@@ -1060,7 +1060,7 @@ handlers! {
         let vm = frame_vm(regs);
         let w = reg(pc, 2, regs);
         let mut spread = Vec::new();
-        let (args, argc) = frame_args(&mut *vm, regs, &mut spread);
+        let (args, argc) = forwarded_args(&mut *vm, regs, &mut spread);
         if let Some(fo) = unwrap_apply(vm, *reg(pc, 1, regs), *w) {
             // (`enter!` boxes `this` as the callee wants.)
             let that = *w.add(1);
@@ -2106,6 +2106,70 @@ handlers! {
             enter_fast!(fo, this, args, *pc.add(3) as usize, CONSTRUCT, Op::Construct.size(), first_construct)
         }
         tail!(slow_construct, acc)
+    }
+
+    // A call in tail position (ECMA-262 15.10.1, with tail calls on: see
+    // `js::set_tail_calls`): PrepareForTailCall (15.10.3), the callee run
+    // in this frame, which it returns from to this frame's caller, so that
+    // tail recursion runs in constant space. A callee whose frame can't
+    // take this one's place (see `tail_callee`) is called as `Call` calls
+    // it, and the `Return` after returns its result.
+    fn op_tail_call(pc, acc, regs, tag) {
+        if let Some(fo) = tail_callee(tag, regs, *reg(pc, 1, regs), *pc.add(3) as usize) {
+            if !callee_noted!(regs, ic_at(regs, pc, 4), fo) {
+                tail!(note_again, Value::UNDEFINED)
+            }
+            let w = reg(pc, 2, regs);
+            if !reuse_frame(regs, fo, *w, w.add(1), *pc.add(3) as usize) {
+                tail!(call_overflow, Value::EMPTY)
+            }
+            tail!(tail_enter, Value::UNDEFINED)
+        }
+        tail!(op_call, acc)
+    }
+
+    fn op_tail_call_undefined(pc, acc, regs, tag) {
+        if let Some(fo) = tail_callee(tag, regs, *reg(pc, 1, regs), *pc.add(3) as usize) {
+            if !callee_noted!(regs, ic_at(regs, pc, 4), fo) {
+                tail!(note_again, Value::UNDEFINED)
+            }
+            // Sloppy mode: `this` is the global object; strict: `undefined`.
+            let this = if (*fo.code()).strict { Value::UNDEFINED } else { object_value((*frame_vm(regs)).global) };
+            if !reuse_frame(regs, fo, this, reg(pc, 2, regs), *pc.add(3) as usize) {
+                tail!(call_overflow, Value::EMPTY)
+            }
+            tail!(tail_enter, Value::UNDEFINED)
+        }
+        tail!(op_call_undefined, acc)
+    }
+
+    /// The frame `regs` a tail call reused (`reuse_frame`), entered: as
+    /// `enter_fast!` and `enter_slow` enter a new one, but its caller may be
+    /// native code (no return pc), its own caller's.
+    fn tail_enter(pc, acc, regs, tag) {
+        let callee: *const Code = header(regs, CODE);
+        let left = callee.live().calls_left.get() - 1;
+        callee.live().calls_left.set(left);
+        if !callee.live().strict {
+            *regs = sloppy_this(frame_vm(regs), *regs);
+        }
+        if left < 0 {
+            let caller: *mut Value = header(regs, CALLER);
+            let ret: *const u8 = header(regs, RET_PC);
+            let e = enter_compiled(regs);
+            match e.kind {
+                ENTER_RETURNED if ret.is_null() => return e.acc,
+                ENTER_RETURNED => jump_to!(ret, e.acc, caller),
+                ENTER_RESUME => jump_to!(e.pc, e.acc, e.regs),
+                // (Inside the caller's call instruction, as `op_unwind`
+                // goes on in callers.)
+                ENTER_ERROR if ret.is_null() => return Value::EMPTY,
+                ENTER_ERROR => unwind_from!(ret.sub(1), caller),
+                ENTER_UNWIND => unwind_from!(e.pc.sub(1), e.regs),
+                _ => {}
+            }
+        }
+        jump_to!(callee.live().bytecode.as_ptr(), Value::UNDEFINED, regs)
     }
 
     // ---- Slow paths ----
@@ -4639,6 +4703,8 @@ static TABLE: Table = {
     t[Op::Call as usize] = op_call;
     t[Op::CallUndefined as usize] = op_call_undefined;
     t[Op::Construct as usize] = op_construct;
+    t[Op::TailCall as usize] = op_tail_call;
+    t[Op::TailCallUndefined as usize] = op_tail_call_undefined;
     t[Op::TestLessThanJumpIfTrue as usize] = op_test_less_than_jump_if_true;
     t[Op::TestEqualJumpIfTrue as usize] = op_test_equal_jump_if_true;
     t[Op::TestEqualSmiJumpIfTrue as usize] = op_test_equal_smi_jump_if_true;
@@ -4858,6 +4924,12 @@ pub(crate) const CONSTRUCT: u64 = 1;
 /// `regs[-FLAGS]` of a frame whose registers open upvalues point to: its
 /// return (or an unwind past it) closes them.
 const CAPTURED: u64 = 2;
+/// `regs[-FLAGS]` of a frame a tail call reused for a callee that finds its
+/// arguments through its frame's header (`Code::frame_args`): they are its
+/// parameters' registers as the frame starts, their count in the bits from
+/// [`TAILED_ARGC`] on (see `frame_args`).
+const TAILED: u64 = 4;
+const TAILED_ARGC: u32 = 8;
 
 /// A pointer kept in a frame header slot.
 #[inline(always)]
@@ -5249,6 +5321,21 @@ pub(crate) unsafe fn frame_callee(regs: *mut Value) -> *mut Object {
 
 pub(crate) unsafe fn frame_args(vm: &mut Vm, regs: *mut Value, spread: &mut Vec<Value>) -> (*const Value, usize) {
     unsafe {
+        // (Read before anything writes the parameters: see `tail_callee`.)
+        let flags = (*regs.sub(FLAGS)).to_bits();
+        if flags & TAILED != 0 {
+            return (regs.add(1).cast_const(), (flags >> TAILED_ARGC) as usize);
+        }
+        forwarded_args(vm, regs, spread)
+    }
+}
+
+/// [`frame_args`] of a frame that passes its arguments on
+/// (`CallApplyArguments`), which a tail call never reuses (see
+/// `tail_callee`): those of the caller's call, without `frame_args`'s
+/// test (box2d's `apply(this, arguments)`: 0.25% more instructions).
+pub(crate) unsafe fn forwarded_args(vm: &mut Vm, regs: *mut Value, spread: &mut Vec<Value>) -> (*const Value, usize) {
+    unsafe {
         let ret: *const u8 = header(regs, RET_PC);
         let caller: *mut Value = header(regs, CALLER);
         if ret.is_null() || caller.is_null() {
@@ -5268,7 +5355,7 @@ pub(crate) unsafe fn frame_args(vm: &mut Vm, regs: *mut Value, spread: &mut Vec<
                 (spread.as_ptr(), spread.len())
             }
             // The caller's own arguments, passed on.
-            Some(Op::CallApplyArguments) if unwrap_apply(vm, fv, this).is_some() => frame_args(vm, caller, spread),
+            Some(Op::CallApplyArguments) if unwrap_apply(vm, fv, this).is_some() => forwarded_args(vm, caller, spread),
             Some(Op::Call | Op::CallApplyArguments) => (caller.add(w + 1).cast_const(), n),
             _ => (caller.add(w).cast_const(), n),
         }
@@ -5492,6 +5579,93 @@ unsafe fn push_frame(
             core::arch::asm!("", options(nomem, nostack, preserves_flags));
         }
         new
+    }
+}
+
+/// The bytecode function `f` if a tail call of it with `argc` arguments
+/// from frame `regs` may reuse the frame (see `op_tail_call`): its code
+/// compiled (not a stub, whose `CompileLazy` doesn't know yet), its
+/// caches made (as `enter_fast!` needs: the call made once), an ordinary
+/// function, an arrow function or a method (a class constructor throws, a
+/// generator's frame is its object's); and the frame not a `new` one's,
+/// whose result `Return` makes from `this`. One that finds its arguments
+/// through its frame's header (`Code::frame_args`) finds them in the
+/// frame (`TAILED`) rather than in its caller's call: so they must all be
+/// parameters, and it must not pass them on (`Code::forwards_args`, which
+/// may be after a parameter's store; `arguments` and a rest parameter are
+/// made in the prologue, before).
+#[inline(always)]
+unsafe fn tail_callee(tag: NumberTag, regs: *mut Value, f: Value, argc: usize) -> Option<Obj> {
+    unsafe {
+        if !is_cell(tag, f) {
+            return None;
+        }
+        let fo = Obj::from_ptr(as_object(f));
+        if fo.class() != Class::Function {
+            return None;
+        }
+        let c = fo.code().live();
+        // (A function of another realm: an ordinary call, whose entry
+        // runs it in its realm, see `enter_compiled`.)
+        let vm = &*frame_vm(regs);
+        let ok = c.kind <= 1
+            && (vm.realms.is_empty() || c.realm == vm.realm || c.realm == crate::realm::NONE)
+            && (!c.frame_args || !c.forwards_args && argc <= c.nparams as usize)
+            && c.lazy.is_none()
+            && c.ics_if_made().is_some()
+            && (*regs.sub(FLAGS)).to_bits() & CONSTRUCT == 0;
+        ok.then_some(fo)
+    }
+}
+
+/// Frame `regs` made the frame of a tail call of `fo` (see `tail_callee`)
+/// with `this` and `argc` arguments at `args` (registers of the frame), as
+/// `push_frame` makes one: what `Return` does as a frame ends (its loop
+/// budget kept, its captured registers closed), then the callee's
+/// registers and header but for where it returns, which stays. False,
+/// with nothing changed, if the callee's registers don't fit.
+#[inline(always)]
+unsafe fn reuse_frame(regs: *mut Value, fo: Obj, this: Value, args: *const Value, argc: usize) -> bool {
+    unsafe {
+        let vm = frame_vm(regs);
+        let callee: *const Code = fo.code();
+        let n = callee.live().nregs as usize;
+        if !fits(regs, n, (*vm).stack_end) {
+            return false;
+        }
+        let code = frame_code(regs);
+        let left = (*regs.sub(BUDGET)).to_bits() as i64;
+        if left != code.live().loop_budget.get() {
+            code.live().loop_budget.set(left);
+        }
+        if (*regs.sub(FLAGS)).to_bits() & CAPTURED != 0 {
+            (*vm).close_upvalues(regs);
+        }
+        // The arguments into the parameters, in the order that reads each
+        // before it is overwritten (they may overlap), then `this`.
+        let k = argc.min(callee.live().nparams as usize);
+        let to = regs.add(1);
+        if args >= to.cast_const() {
+            for i in 0..k {
+                *to.add(i) = *args.add(i);
+            }
+        } else {
+            for i in (0..k).rev() {
+                *to.add(i) = *args.add(i);
+            }
+        }
+        *regs = this;
+        for i in 1 + k..n {
+            *regs.add(i) = Value::UNDEFINED;
+        }
+        *regs.sub(BUDGET) = Value::from_bits(callee.live().loop_budget.get() as u64);
+        clear_osr(regs);
+        set_header(regs, CODE, callee);
+        set_header(regs, ICS, callee.live().ics_if_made().expect("caches made (see `tail_callee`)"));
+        let flags = if callee.live().frame_args { TAILED | (argc as u64) << TAILED_ARGC } else { 0 };
+        *regs.sub(FLAGS) = Value::from_bits(flags);
+        set_header(regs, FUNC, fo.ptr());
+        true
     }
 }
 
@@ -6007,7 +6181,7 @@ pub(crate) unsafe fn call_from_jit(
         let mut forwarded = Vec::new();
         let mut pair: [Value; 2];
         let op = if op == Op::CallApplyArguments {
-            let (a, n) = frame_args(vm, regs, &mut forwarded);
+            let (a, n) = forwarded_args(vm, regs, &mut forwarded);
             if let Some(fo) = unwrap_apply(vm, fv, this) {
                 (fv, this) = (object_value(fo.ptr()), *args);
                 (args, argc) = (a.cast_mut(), n);

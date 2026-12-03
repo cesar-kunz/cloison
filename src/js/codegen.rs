@@ -1585,6 +1585,31 @@ fn references<'a>(f: &'a Function<'_>) -> Vec<&'a str> {
     out
 }
 
+/// Push the callees (by address) of the calls in tail position in `e`,
+/// the value a `return` returns: ECMA-262 15.10.2 HasCallInTailPosition's
+/// expression rules. A call (a member call, a tagged template), an optional
+/// chain's last call, the branches of `?:`, the right operands of `&&`,
+/// `||`, `??` and `,` (parentheses are gone); nothing else (`new`,
+/// `super(…)`, a call inside another expression).
+fn tail_callees(e: &Expr, out: &mut Vec<usize>) {
+    // (A list of what is left to look at, not recursion: the nesting is
+    // the source's.)
+    let mut todo = vec![e];
+    while let Some(e) = todo.pop() {
+        match &e.kind {
+            ExprKind::Call(f, _) => out.push(std::ptr::from_ref::<Expr>(f) as usize),
+            ExprKind::Chain(c) => {
+                if let ExprKind::Call(f, _) = &c.kind {
+                    out.push(std::ptr::from_ref::<Expr>(f) as usize);
+                }
+            }
+            ExprKind::Cond(_, a, b) => todo.extend([*a, *b]),
+            ExprKind::Logical(_, _, r) | ExprKind::Nullish(_, r) | ExprKind::Comma(_, r) => todo.push(r),
+            _ => {}
+        }
+    }
+}
+
 /// Whether `s` is the `try` statement of a statement list with `using`
 /// declarations (see `ast::USING_CATCH`).
 fn using_try(s: &Stmt) -> bool {
@@ -2815,6 +2840,10 @@ struct Gen<'a> {
     in_try: u32,
     /// The `try` statements being compiled, outermost first.
     trys: Vec<TryCtx<'a>>,
+    /// The callees (by address) of the calls in tail position in the
+    /// `return` statement being compiled, which are tail calls (see
+    /// [`Gen::tail_position`]).
+    tail: Vec<usize>,
     /// The variables holding the objects of the `with` statements
     /// enclosing the code being compiled, outermost first: names are
     /// looked up in them first (see [`Gen::with_lookup`]).
@@ -2938,6 +2967,7 @@ impl<'a> Gen<'a> {
             handlers: Vec::new(),
             compound_keys: Vec::new(),
             in_try: 0,
+            tail: Vec::new(),
             // (A direct `eval`'s function: its scope object first, as a
             // `with`'s, for the names the eval'd code may declare; those of
             // each enclosing one, where it is among the `with`s: see
@@ -3516,7 +3546,7 @@ impl<'a> Gen<'a> {
         }
         // A call's argument window counts as used registers.
         if let [_, Arg::Reg(w), Arg::Count(c), ..] = args[..] {
-            let extra = usize::from(matches!(op, Op::Call | Op::CallApplyArguments));
+            let extra = usize::from(matches!(op.plain(), Op::Call | Op::CallApplyArguments));
             self.nregs = self.nregs.max(w as usize + c as usize + extra);
         }
         self.asm.emit(op, args);
@@ -5064,7 +5094,8 @@ impl<'a> Gen<'a> {
 
     /// `name(args)` inside `with` statements: a method call on the object
     /// that has `name`, else an ordinary call.
-    fn with_call(&mut self, name: &str, args: &[Expr], pos: Pos) -> R<()> {
+    /// With `tail`, a tail call (see [`Gen::tail_position`]).
+    fn with_call(&mut self, name: &str, args: &[Expr], tail: bool, pos: Pos) -> R<()> {
         let n = u8::try_from(args.len()).or_else(|_| unsupported(pos, "more than 255 arguments"));
         let spread = self.args_array_needed(args);
         // (Only a `with`'s object is the call's `this`: with none, only
@@ -5119,20 +5150,22 @@ impl<'a> Gen<'a> {
         for (i, a) in args.iter().enumerate() {
             self.into(a, first + i as u8)?;
         }
+        let (call, call_undefined) =
+            if tail { (Op::TailCall, Op::TailCallUndefined) } else { (Op::Call, Op::CallUndefined) };
         let Some(m) = method else {
             let ic = self.auto_ic(Op::CallUndefined.name());
-            self.emit(Op::CallUndefined, &[Arg::Reg(c), Arg::Reg(first), Arg::Count(n), ic]);
+            self.emit(call_undefined, &[Arg::Reg(c), Arg::Reg(first), Arg::Count(n), ic]);
             return Ok(());
         };
         let (plain, done) = (self.label(), self.label());
         self.ldar(m);
         self.jump_if(Jmp::False, plain);
         let ic = self.auto_ic(Op::Call.name());
-        self.emit(Op::Call, &[Arg::Reg(c), Arg::Reg(w.unwrap()), Arg::Count(n), ic]);
+        self.emit(call, &[Arg::Reg(c), Arg::Reg(w.unwrap()), Arg::Count(n), ic]);
         self.jump(done);
         self.bind(plain);
         let ic = self.auto_ic(Op::CallUndefined.name());
-        self.emit(Op::CallUndefined, &[Arg::Reg(c), Arg::Reg(first), Arg::Count(n), ic]);
+        self.emit(call_undefined, &[Arg::Reg(c), Arg::Reg(first), Arg::Count(n), ic]);
         self.bind(done);
         Ok(())
     }
@@ -6489,6 +6522,7 @@ impl<'a> Gen<'a> {
     /// consecutive ones after it; a single argument already in a register
     /// is passed in place.
     fn call(&mut self, f: &Expr, args: &[Expr], new: bool, pos: Pos) -> R<()> {
+        let tail = !new && self.tail.contains(&(std::ptr::from_ref(f) as usize));
         // `o.m?.()`: the method (with `o` its `this`) checked.
         let (f, optional) = match &f.kind {
             ExprKind::Optional(m)
@@ -6597,6 +6631,32 @@ impl<'a> Gen<'a> {
                 self.args_array(args, src, pos)?;
             } else {
                 self.into(&args[0], src)?;
+            }
+            // In tail position (with tail calls on), a call of what isn't
+            // the builtin `eval`, which isn't a direct eval (ECMA-262
+            // 13.3.6.1 steps 6.a, 9), is a tail call (EvaluateCall,
+            // 13.3.6.2 step 7), with `this` as below (`EVAL_THIS`); its
+            // result returned as the `return` would. (Not with the
+            // arguments in an array.)
+            if tail && !packed {
+                let (direct, window) = (self.label(), self.temp);
+                self.intrinsic("is_eval", fr, 1);
+                self.jump_if(Jmp::True, direct);
+                let ic = self.auto_ic(Op::Call.name());
+                match receiver {
+                    Some(rr) => {
+                        let w = self.alloc(pos)?;
+                        self.alloc(pos)?;
+                        self.mov(rr, w);
+                        self.mov(src, w + 1);
+                        self.emit(Op::TailCall, &[Arg::Reg(fr), Arg::Reg(w), Arg::Count(1), ic]);
+                    }
+                    None => self.emit(Op::TailCallUndefined, &[Arg::Reg(fr), Arg::Reg(src), Arg::Count(1), ic]),
+                }
+                self.emit(Op::Return, &[]);
+                self.bind(direct);
+                // (The direct eval's operands follow `src`.)
+                self.temp = window;
             }
             let packed = if packed { EVAL_ARGS } else { 0 };
             // A strict script's own: an indirect one's, strict (its
@@ -7080,7 +7140,8 @@ impl<'a> Gen<'a> {
                 self.into(a, w + 1 + i as u8)?;
             }
             let ic = self.auto_ic(Op::Call.name());
-            self.emit(Op::Call, &[Arg::Reg(c), Arg::Reg(w), Arg::Count(n), ic]);
+            let op = if tail { Op::TailCall } else { Op::Call };
+            self.emit(op, &[Arg::Reg(c), Arg::Reg(w), Arg::Count(n), ic]);
             self.temp = mark;
             return Ok(());
         }
@@ -7088,7 +7149,7 @@ impl<'a> Gen<'a> {
             && !new
             && self.in_with(n)
         {
-            return self.with_call(n, args, pos);
+            return self.with_call(n, args, tail, pos);
         }
         let method = !new && is_method(f);
         // `g.apply(x, arguments)` passing the frame's arguments on. (Never
@@ -7158,10 +7219,12 @@ impl<'a> Gen<'a> {
         let op = match (new, method) {
             _ if forward => Op::CallApplyArguments,
             (true, _) => Op::Construct,
+            (false, true) if tail => Op::TailCall,
+            (false, false) if tail => Op::TailCallUndefined,
             (false, true) => Op::Call,
             (false, false) => Op::CallUndefined,
         };
-        let ic = self.auto_ic(op.name());
+        let ic = self.auto_ic(op.plain().name());
         self.emit(op, &[Arg::Reg(c), Arg::Reg(w), Arg::Count(n), ic]);
         Ok(())
     }
@@ -7812,6 +7875,25 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
+    /// Whether a `return` here is in tail position (ECMA-262 15.10.1
+    /// IsInTailPosition, with tail calls on: see `js::set_tail_calls`):
+    /// strict code, in a function neither a generator nor async (nor a
+    /// class constructor, whose frame a tail call couldn't reuse), and in
+    /// no `try` block, `catch` block followed by `finally`, `for … of`
+    /// (whose iterator closes after) or block with `using` declarations
+    /// (15.10.2 HasCallInTailPosition): the statements whose code runs
+    /// after the return value is computed, which are those `trys` lists.
+    /// The others' (`if`, loops, `switch`, labels, blocks, a `catch` with
+    /// no `finally`, a `finally`) are in tail position.
+    fn tail_position(&self) -> bool {
+        super::tail_calls()
+            && self.f.strict
+            && !self.eval
+            && function_kind(self.f) <= 1
+            && self.trys.is_empty()
+            && self.in_try == 0
+    }
+
     /// A generator's start, once its parameters are set: its generator
     /// object made, and returned (see `Op::InitialYield`).
     fn initial_yield(&mut self) -> R<()> {
@@ -8423,6 +8505,12 @@ impl<'a> Gen<'a> {
             }
             StmtKind::Return(e) => {
                 match e {
+                    Some(e) if self.tail_position() => {
+                        tail_callees(e, &mut self.tail);
+                        let r = self.value(e);
+                        self.tail.clear();
+                        r?
+                    }
                     Some(e) => self.value(e)?,
                     None => self.emit(Op::LdaUndefined, &[]),
                 }

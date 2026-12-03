@@ -13,7 +13,7 @@
 243 src/gc.rs
 15 src/generator.rs
 49 src/heap.rs
-128 src/interp.rs
+134 src/interp.rs
 2 src/intl/mod.rs
 12 src/intrinsics.rs
 2 src/iterator.rs
@@ -42,4 +42,4 @@
 1 src/value.rs
 184 src/vm.rs
 187 stencils/stencils.rs
-231 (Obj::from_ptr bridges)
+232 (Obj::from_ptr bridges)

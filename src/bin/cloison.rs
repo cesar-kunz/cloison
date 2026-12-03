@@ -21,6 +21,10 @@
 //! and code is compiled for it (see `js::set_html_dda`); test262's runs
 //! pass it.
 //!
+//! `--tail-calls`: strict code's calls in tail position don't grow the
+//! stack, as ECMA-262 15.10 says and only JavaScriptCore does (see
+//! `js::set_tail_calls`); test262's runs pass it.
+//!
 //! `CLOISON_TIME` set: also prints, to stderr, the milliseconds from compiling
 //! to completion (wall clock; process startup excluded, as V8's in-process
 //! timings exclude Node's: see `scripts/tiers.sh`).
@@ -127,6 +131,10 @@ fn main() -> ExitCode {
                 cloison::js::set_html_dda(true);
                 args.remove(0);
             }
+            "--tail-calls" => {
+                cloison::js::set_tail_calls(true);
+                args.remove(0);
+            }
             "--array-density" if args.len() > 2 => {
                 let Some(d) = cloison::far::Density::parse(&args[1]) else {
                     eprintln!("--array-density: D[,D'[,W[,P]]], fractions (1/8, 0.125) and bytes (64k, 1m, inf)");
@@ -143,7 +151,7 @@ fn main() -> ExitCode {
         [flag, p] if flag == "--dump" => (true, p),
         _ => {
             eprintln!(
-                "usage: cloison [--dump] FILE.js|FILE.asm\n       cloison [--prelude SCRIPT] [--module] [--no-block] [--strict-global-check] [--array-density D[,D'[,W[,P]]]] FILE"
+                "usage: cloison [--dump] FILE.js|FILE.asm\n       cloison [--prelude SCRIPT] [--module] [--no-block] [--strict-global-check] [--tail-calls] [--array-density D[,D'[,W[,P]]]] FILE"
             );
             return ExitCode::from(2);
         }

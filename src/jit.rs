@@ -613,7 +613,7 @@ pub(crate) fn compiling() -> bool {
 /// An `instanceof` site's cache (`Prop::InstanceOf`): two entries, the
 /// latest first.
 type InstanceOfCache = [std::cell::Cell<InstanceOfEntry>; 2];
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 
 /// The JIT's maps and sets, keyed by small integers and pointers, use
@@ -9621,6 +9621,9 @@ pub struct JitCode {
     /// (see `gc::KeptCells`).
     #[allow(dead_code)]
     kept: crate::gc::KeptCells,
+    /// A repeat, not charged against its function's budget (see
+    /// `JitFunction::note_repeat`).
+    repeat: std::cell::Cell<bool>,
 }
 
 /// How a run of [`JitCode`] ended.
@@ -11405,6 +11408,7 @@ impl JitCode {
             forks,
             snap: None,
             kept: if cur.is_null() { Default::default() } else { unsafe { (*cur).heap.kept_since(kept_from) } },
+            repeat: std::cell::Cell::new(false),
         };
         for &k in &code.self_sites {
             unsafe { (*vm_sites[k].get()).entry = code.entry_addr() };
@@ -11498,6 +11502,12 @@ pub struct JitStats {
     /// Times its compiled code was retired at a collection: idle, or
     /// referring to a cell nothing else reached (`retire_functions`).
     pub retirements: u32,
+    /// Compilations that repeated an earlier one, not counted in
+    /// `compiles` (see `JitFunction::note_repeat`).
+    pub repeats: u32,
+    /// Every compilation of a VM function, repeats and retired ones
+    /// included: what tells a call site its callee compiled again.
+    pub compilations: u32,
 }
 
 /// When to tier up from the interpreter. The default: 1000 loop back edges
@@ -11562,8 +11572,9 @@ struct Budget {
     size: usize,
     versions: usize,
     reserve: u32,
-    /// A start refused for good gets `regrants` compilations more, one
-    /// each `regrant_calls` calls after (`CLOISON_JIT_REGRANTS`,
+    /// A function out of compilations still hot gets `regrants` more, one
+    /// after `regrant_calls` calls interpreted (or loop entries refused,
+    /// or exits), twice as many before each next (`CLOISON_JIT_REGRANTS`,
     /// `CLOISON_JIT_REGRANT_CALLS`; see [`JitFunction::regrant`]).
     regrants: u32,
     regrant_calls: u32,
@@ -11584,7 +11595,7 @@ fn budget() -> &'static Budget {
             size: var("CLOISON_JIT_COMPILE_SIZE", option_env!("CLOISON_JIT_COMPILE_SIZE"), 400).max(1) as usize,
             versions: var("CLOISON_JIT_VERSIONS", option_env!("CLOISON_JIT_VERSIONS"), 4).max(1) as usize,
             reserve: var("CLOISON_JIT_RESERVE_CALLS", option_env!("CLOISON_JIT_RESERVE_CALLS"), 1000),
-            regrants: var("CLOISON_JIT_REGRANTS", option_env!("CLOISON_JIT_REGRANTS"), 1),
+            regrants: var("CLOISON_JIT_REGRANTS", option_env!("CLOISON_JIT_REGRANTS"), 8),
             regrant_calls: var("CLOISON_JIT_REGRANT_CALLS", option_env!("CLOISON_JIT_REGRANT_CALLS"), 10_000)
                 .clamp(1, i32::MAX as u32),
         }
@@ -11924,10 +11935,23 @@ struct VmState {
     /// failed, exiting or fitting no version (see `JitFunction::late_miss`).
     spent: bool,
     late: (u32, u32),
-    /// Compilations granted to a start refused for good (see
-    /// [`JitFunction::regrant`]), and the budget's cap raised so.
+    /// Compilations granted to a function out of them (see
+    /// [`JitFunction::regrant`]), the budget's cap raised so, and the loop
+    /// entries refused and exits since the last one (see
+    /// [`JitFunction::refused`]).
     regrants: u32,
     extra: u32,
+    refused: u32,
+    /// The calls the interpreter counts down for a regrant now (see
+    /// [`JitFunction::regrant_calls_left`]).
+    calls_waited: u32,
+    /// What each compilation so far compiled (see
+    /// [`JitFunction::note_repeat`]), those not charged as repeats, and
+    /// whether the current lowering was made after the epochs moved (not
+    /// after an exit only).
+    compiled: HashSet<u64>,
+    repeats: u32,
+    epoch_moved: bool,
     /// Exits at instructions compiled code doesn't run, other than calls
     /// (see `vm_finish`).
     bails: u32,
@@ -12032,11 +12056,10 @@ const SOFT_EXITS: u32 = 1;
 const MAX_BAIL_EXITS: u32 = 3;
 /// See `vm_finish`.
 const MAX_LATE_EXITS: u32 = 16;
-/// Calls a start refused for good waits before compiling again (see
-/// [`JitFunction::regrant`]).
-pub(crate) fn regrant_calls() -> i32 {
-    budget().regrant_calls as i32
-}
+/// A loop entry refused counts as this many calls towards a regrant (see
+/// [`JitFunction::regrant`]): it follows 1,000 back edges interpreted
+/// (`TIER_BACK_EDGES`).
+const LOOP_REGRANT_WEIGHT: u32 = 10;
 
 /// The compilations a function lowered to `n` instructions gets, in VM
 /// frames over the program's run: up to [`Budget::compiles`] (32), fewer
@@ -12318,9 +12341,9 @@ fn cooling(coolings: &mut u32, out_of_compiles: bool) -> u32 {
 }
 
 /// How many times `callee` has been compiled (0 if it is being compiled
-/// now: its state is borrowed).
+/// now: its state is borrowed), repeats included (`JitStats::compilations`).
 fn callee_compiles(callee: *const crate::vm::Code) -> u32 {
-    callee.live().jit.try_borrow().ok().and_then(|f| f.as_ref().map(|f| f.stats.compiles)).unwrap_or(0)
+    callee.live().jit.try_borrow().ok().and_then(|f| f.as_ref().map(|f| f.stats.compilations)).unwrap_or(0)
 }
 
 /// Exits of a direct callee before its call site stops calling directly.
@@ -13075,6 +13098,9 @@ pub fn count_report() -> String {
 }
 
 pub static COMPILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Compilations of VM functions that repeated an earlier one (see
+/// `JitFunction::note_repeat`), over the process (`CLOISON_JIT_TIME`).
+pub static REPEATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Lowered instructions compiled (inlined frames' included), and passes of
 /// [`infer`] over them, over the process (`CLOISON_JIT_TIME`).
 pub static COMPILED_INSNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -17908,7 +17934,9 @@ impl JitFunction {
         let before = versions.len();
         self.stats.retirements += 1;
         versions.extend(self.versions.drain().flat_map(|(_, vs)| vs).map(|(_, c)| c));
-        let left = self.stats.compiles.saturating_sub((versions.len() - before) as u32);
+        // (Repeats were never charged: see `note_repeat`.)
+        let charged = versions[before..].iter().filter(|c| !c.repeat.get()).count();
+        let left = self.stats.compiles.saturating_sub(charged as u32);
         let base = *self.retired_base.get_or_insert(left);
         self.stats.compiles = left.min(base);
         self.fits.get_mut().clear();
@@ -18005,6 +18033,11 @@ impl JitFunction {
             bails: 0,
             regrants: 0,
             extra: 0,
+            refused: 0,
+            calls_waited: 0,
+            compiled: HashSet::default(),
+            repeats: 0,
+            epoch_moved: false,
             no_entry: HashSet::default(),
             bad_results: 0,
             cool: 0,
@@ -18071,17 +18104,20 @@ impl JitFunction {
             let spent = self.spent(pc);
             let vm = self.vm.as_mut().unwrap();
             if spent {
-                if vm.epoch != epoch || vm.field_epoch != field_epoch {
-                    return None;
+                let same = vm.epoch == epoch && vm.field_epoch == field_epoch;
+                let found = if same { unsafe { self.fitting_version(pc, acc, regs) } } else { None };
+                // A loop still hot: once in a while, one compilation more
+                // (see `regrant`), compiled below.
+                if found.is_some() || pc == 0 || !self.refused(LOOP_REGRANT_WEIGHT, false) {
+                    // (Not while the start's reserved compilation waits for
+                    // its calls: see `spent`.)
+                    if same && found.is_none() && pc == 0 && self.spent_for_good() {
+                        self.late_miss(false);
+                    }
+                    return found.and_then(|found| fits_stack(found, regs, stack_end));
                 }
-                let found = unsafe { self.fitting_version(pc, acc, regs) };
-                // (Not while the start's reserved compilation waits for its
-                // calls: see `spent`.)
-                if found.is_none() && pc == 0 && self.spent_for_good() {
-                    self.late_miss(false);
-                }
-                return found.and_then(|found| fits_stack(found, regs, stack_end));
             }
+            let vm = self.vm.as_mut().unwrap();
             // First compile: hot right away if inlining is what hot code
             // would bring (see `inlining_pays`).
             if vm.tier == Tier::Warm && !vm.classified {
@@ -18137,6 +18173,9 @@ impl JitFunction {
         // keyed by, moves only with prototypes compiled code relied on.)
         let low = lower(vm, unsafe { (*vm.vm).proto_epoch });
         vm.dirty = false;
+        // (Not the first lowering's: the epochs it compares were never
+        // the function's.)
+        vm.epoch_moved = self.stats.lowers > 1 && (vm.epoch != epoch || vm.field_epoch != field_epoch);
         // With no versions left, nothing new uses the call sites: a new
         // snapshot gives new versions unbound ones, so direct calls bind to
         // the callee's current versions.
@@ -18289,6 +18328,7 @@ impl JitFunction {
             return Some((code.clone(), self.nregs));
         }
         self.stats.compiles += 1;
+        self.stats.compilations += 1;
         self.note_spent();
         let vm = self.vm.as_ref().unwrap();
         let exit_live = vm.snap.exit_live.unpack();
@@ -18319,6 +18359,7 @@ impl JitFunction {
         };
         code.snap = Some(vm.snap.clone());
         code.log(vm.root, 0);
+        self.note_repeat(&code, 0, &state);
         let code = code.into_rc();
         self.fits.get_mut().clear();
         self.versions.entry(entry).or_default().push((state, code.clone()));
@@ -18434,37 +18475,128 @@ impl JitFunction {
         Some(fits.collect())
     }
 
-    /// Account for an exit of `code` (prepared at entry `pc`): at an int32
-    /// operation, the instruction is widened (as in [`JitFunction::run`]);
-    /// at a property access or an inlined call's guard, the exit counts
-    /// towards giving the access or the inlining up; at a bail, towards
-    /// giving the entry up; at the check of a call's result, the call loses
-    /// its prediction. Any exit makes the next entry lower the function
-    /// again. Returns the exit's frame and bytecode offset.
-    /// Whether a start refused for good may compile again: once
-    /// ([`Budget::regrants`]), after [`Budget::regrant_calls`] calls
-    /// interpreted since (`run_new_frame` counts them).
-    pub(crate) fn can_regrant(&self) -> bool {
-        !self.too_large && self.vm.as_ref().is_some_and(|vm| vm.regrants < budget().regrants)
+    /// The calls interpreted a function refused for good waits for before
+    /// compiling again (`run_new_frame` counts them down), `None` if it
+    /// won't: [`Budget::regrant_calls`], twice as many after each regrant,
+    /// up to [`Budget::regrants`] of them.
+    pub(crate) fn regrant_wait(&self) -> Option<i32> {
+        let vm = self.vm.as_ref()?;
+        if self.too_large || vm.regrants >= budget().regrants {
+            return None;
+        }
+        let wait = u64::from(budget().regrant_calls) << vm.regrants.min(31);
+        Some(wait.min(i32::MAX as u64) as i32)
     }
 
-    /// One compilation more for a start refused for good: the calls since
-    /// have let its feedback settle. TypeScript's `preCollectTypes` spent
-    /// its 32 compilations in its first 50,000 calls, then ran its
-    /// 597,000 others interpreted.
-    pub(crate) fn regrant(&mut self) -> bool {
-        if !self.can_regrant() {
+    /// The calls a start refused for good counts down before its regrant
+    /// (`not_compiled`): what is left of [`regrant_wait`](Self::regrant_wait)
+    /// after the loop entries and exits counted meanwhile (`refused`),
+    /// `None` if no regrant is left. The calls are counted in with
+    /// [`calls_refused`](Self::calls_refused) when they run out.
+    pub(crate) fn regrant_calls_left(&mut self) -> Option<i32> {
+        let wait = self.regrant_wait()?;
+        let vm = self.vm.as_mut().unwrap();
+        let left = (wait as u32).saturating_sub(vm.refused).max(1);
+        vm.calls_waited = left;
+        Some(left as i32)
+    }
+
+    /// A start refused for good whose calls' countdown ran out: they count
+    /// towards a regrant (see `refused`), which they complete unless one
+    /// came meanwhile.
+    pub(crate) fn calls_refused(&mut self) -> bool {
+        let n = self.vm.as_mut().map_or(0, |vm| std::mem::take(&mut vm.calls_waited));
+        n > 0 && self.refused(n, true)
+    }
+
+    /// Out of compilations, calls refused at the start (`start`), a loop
+    /// entry refused (`weight` [`LOOP_REGRANT_WEIGHT`]) or an exit (1):
+    /// whether, with those since the last regrant, the function compiles
+    /// once more (see `regrant`). One count for all three: a regrant
+    /// waits for [`regrant_wait`](Self::regrant_wait) calls or their
+    /// equivalent, whatever they were.
+    fn refused(&mut self, weight: u32, start: bool) -> bool {
+        let Some(wait) = self.regrant_wait() else {
+            return false;
+        };
+        let vm = self.vm.as_mut().unwrap();
+        vm.refused = vm.refused.saturating_add(weight);
+        if vm.refused < wait as u32 {
+            return false;
+        }
+        self.regrant(start)
+    }
+
+    /// One compilation more for a function out of compilations still hot:
+    /// its start refused for good, a loop's entry refused, or its code
+    /// exiting, many times (see `refused`). The calls or iterations since
+    /// have let its feedback settle, and its exits are counted in the
+    /// lowering. TypeScript's `preCollectTypes` spent its 32 compilations
+    /// in its first 50,000 calls, then ran its 597,000 others
+    /// interpreted; pdf.js's `fillRgb` and `quantizeAndInverse`, out of
+    /// compilations after field-type changes, held 17% of its time
+    /// interpreted. Each regrant waits twice as long as the one before,
+    /// so a function whose code keeps exiting compiles a few times more
+    /// over a run, not once every few calls.
+    /// Only a regrant for calls refused at the start (`start`) lets the
+    /// start be entered again after its bails or failed calls
+    /// (`no_entry`, `late_miss`).
+    fn regrant(&mut self, start: bool) -> bool {
+        if self.regrant_wait().is_none() {
             return false;
         }
         let compiles = self.stats.compiles;
         let vm = self.vm.as_mut().unwrap();
         vm.regrants += 1;
         vm.extra = (compiles + 1).saturating_sub(max_compiles(vm.root_len));
-        vm.no_entry.remove(&0);
-        vm.late = (0, 0);
+        if start {
+            vm.no_entry.remove(&0);
+            vm.late = (0, 0);
+        }
+        vm.refused = 0;
+        vm.calls_waited = 0;
         vm.dirty = true;
+        // Calls try the start again (`run_new_frame`), not counting down
+        // to a regrant of their own meanwhile.
+        vm.root.live().calls_interpret.set(false);
         self.note_spent();
         true
+    }
+
+    /// `code`, just compiled for the entry at bytecode offset `pc` and the
+    /// types `state` after the epochs moved (`VmState::epoch_moved`): if it
+    /// is what an earlier compilation there gave for those types (the same
+    /// stencils), it is a repeat, not
+    /// charged against the budget, up to half as many repeats as the
+    /// budget has compilations. The epochs move for the whole program
+    /// (field types, prototypes or shapes some code relied on), and the
+    /// function's code, dropped, is mostly compiled again as it was: 66%
+    /// of pdf.js's compilations repeat an earlier one, 36% of
+    /// TypeScript's; `fillRgb` spent its 32 so, alternating between two
+    /// versions, then ran interpreted. A repeat after an exit is charged:
+    /// the code exits again (Octane TypeScript, +1.5% instructions with
+    /// those not charged). Measured (instructions): SiYuan −4.4%, pdf.js
+    /// −1.4%, Sass −2.3%, PCjs −1.3%; uncapped, TiddlyWiki (whose freezes
+    /// drop all compiled code 413,000 times) compiled 8,500 repeats, its
+    /// JIT time 2.2 s → 3.7 s (capped: 4,400, 2.9 s).
+    fn note_repeat(&mut self, code: &JitCode, pc: usize, state: &TypeState) {
+        let Some(vm) = self.vm.as_mut() else {
+            return;
+        };
+        let mut h = FxHasher::default();
+        h.add(pc as u64);
+        h.add(code.len as u64);
+        h.write(code.stencils.as_bytes());
+        state.hash(&mut h);
+        let seen = !vm.compiled.insert(h.finish());
+        if seen && vm.epoch_moved && vm.repeats < max_compiles(vm.root_len) / 2 {
+            vm.repeats += 1;
+            self.stats.compiles -= 1;
+            self.stats.repeats += 1;
+            code.repeat.set(true);
+            REPEATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.note_spent();
+        }
     }
 
     /// Whether the function is out of compilations now (`VmState::spent`).
@@ -18494,6 +18626,13 @@ impl JitFunction {
         }
     }
 
+    /// Account for an exit of `code` (prepared at entry `pc`): at an int32
+    /// operation, the instruction is widened (as in [`JitFunction::run`]);
+    /// at a property access or an inlined call's guard, the exit counts
+    /// towards giving the access or the inlining up; at a bail, towards
+    /// giving the entry up; at the check of a call's result, the call loses
+    /// its prediction. Any exit makes the next entry lower the function
+    /// again. Returns the exit's frame and bytecode offset.
     fn vm_finish(&mut self, code: &JitCode, pc: usize, record: usize) -> (usize, usize) {
         self.stats.exits += 1;
         let after_call = record & AFTER_CALL as usize != 0;
@@ -18540,7 +18679,31 @@ impl JitFunction {
             return (call.frame as usize, call.pc);
         }
         let was_dirty = std::mem::replace(&mut vm.dirty, true);
-        let out_of_compiles = self.stats.compiles >= vm.max_compiles();
+        let mut out_of_compiles = self.stats.compiles >= vm.max_compiles();
+        // Out of compilations, the versions stay and exit: often enough,
+        // one compilation more (see `regrant`). jsnes's `emulate` exited
+        // 60 million times at two named loads its fourth and last
+        // compilation had cases for. Only exits a lowering again may
+        // change (below: a guard's, a property access's, an operation's
+        // that widens), not a bail's or a runtime access's.
+        if out_of_compiles && !after_call && Rc::ptr_eq(snap, &vm.snap) {
+            let fixable = hoisted
+                || snap.exit_at(frame, exit_pc).is_some_and(|k| {
+                    let i = &snap.insns[k];
+                    !i.bail
+                        && (i.guard != 0
+                            || i.native != 0
+                            || if i.is_property() {
+                                !matches!(vm.props.get(k), Some(Prop::Runtime))
+                            } else {
+                                !i.is_call()
+                            })
+                });
+            if fixable && self.refused(1, false) {
+                out_of_compiles = false;
+            }
+        }
+        let vm = self.vm.as_mut().unwrap();
         // The function may have been lowered differently since (a nested
         // entry recompiled it): then only resume. So, while it cools, for
         // code still running from before the exit that started it: what
@@ -18805,6 +18968,7 @@ impl JitFunction {
                     (actual.clone(), seen)
                 };
                 self.stats.compiles += 1;
+                self.stats.compilations += 1;
                 self.note_spent();
                 let code = {
                     let none = Props::default();
@@ -18855,7 +19019,8 @@ impl JitFunction {
                 };
                 if let Some(vm) = &self.vm {
                     code.snap = Some(vm.snap.clone());
-                    code.log(vm.root, self.insns[entry].pc);
+                    code.log(vm.root, pc);
+                    self.note_repeat(&code, pc, &state);
                 }
                 let vs = self.versions.entry(entry).or_insert(keep);
                 vs.push((state, code.into_rc()));
@@ -19160,7 +19325,7 @@ unsafe fn vm_prepare_entry(
             }
             return Err(VmRun::Interpret);
         }
-        let compiles = f.stats.compiles;
+        let compiles = f.stats.compilations;
         let prepared = unsafe {
             f.vm_prepare(
                 pc,
@@ -19176,7 +19341,7 @@ unsafe fn vm_prepare_entry(
         // named `CLOISON_JIT_DUMP_FN` if set (`name`, or `name:line:col`
         // as `CLOISON_JIT_LOG` prints it); a `%n` in the name is the
         // compilation's number, for a file each.
-        if f.stats.compiles != compiles
+        if f.stats.compilations != compiles
             && let Some(c) = f.last_code()
             && let Ok(path) = std::env::var("CLOISON_JIT_DUMP")
             && std::env::var("CLOISON_JIT_DUMP_FN")

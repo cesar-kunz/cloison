@@ -221,9 +221,10 @@ fn main() -> ExitCode {
                     ms(&cloison::jit::COMPILE_NS)
                 );
                 eprintln!(
-                    "lowers {} compiles {}",
+                    "lowers {} compiles {} repeats {}",
                     cloison::jit::LOWERS.load(std::sync::atomic::Ordering::Relaxed),
-                    cloison::jit::COMPILES.load(std::sync::atomic::Ordering::Relaxed)
+                    cloison::jit::COMPILES.load(std::sync::atomic::Ordering::Relaxed),
+                    cloison::jit::REPEATS.load(std::sync::atomic::Ordering::Relaxed)
                 );
                 let n = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
                 eprintln!(

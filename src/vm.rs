@@ -9343,10 +9343,10 @@ impl Vm {
         jit.as_ref().map_or(0, |f| f.bound_direct_calls())
     }
 
-    /// `function`'s JIT counters, if it was compiled (for tests).
+    /// `function`'s JIT counters, if it was compiled (for tests): those of
+    /// the first function of that name the JIT has state for.
     pub fn jit_stats(&self, function: &str) -> Option<crate::jit::JitStats> {
-        let code = self.codes.iter().find(|c| c.name == function)?;
-        Some(code.jit.borrow().as_ref()?.stats)
+        self.codes.iter().filter(|c| c.name == function).find_map(|c| c.jit.borrow().as_ref().map(|f| f.stats))
     }
 
     /// The runs that started with the VM elsewhere than where its code was

@@ -3036,7 +3036,7 @@ impl Native {
         pieces.push(piece("rx_fail"));
         pieces.push(piece("rx_nomatch"));
         pieces.extend(backs);
-        let native = rx::Code::assemble(&pieces);
+        let native = rx::Code::assemble(&pieces)?;
         for (k, r) in runs.iter_mut().enumerate() {
             r.back = native.at[nomatch + 1 + k];
         }

@@ -1577,8 +1577,9 @@ fn rt_has(a: Value, b: Value, for_in: bool) -> u64 {
     reading(vm, |vm| crate::intrinsics::for_in_has(vm, b, a).map_or(0, |r| Value::from_bool(r).to_bits()))
 }
 
-/// ToBoolean of a string or a BigInt (`jtotrue` and `jtofalse`'s helpers
-/// tell the rest themselves). The one runtime call whose result compiled
+/// ToBoolean of a string, a BigInt or (the `_dda` stencils') a native
+/// function (`jtotrue` and `jtofalse`'s helpers tell the rest
+/// themselves). The one runtime call whose result compiled
 /// code uses with no way to leave, and so not under [`unwinding`]: it
 /// can't panic. `interp::to_boolean` reads the cell's class and its
 /// length (a cons string's without flattening it, a BigInt's digits'),
@@ -5374,6 +5375,10 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             let class = |s: u64| unsafe { (*(s as *const Shape)).class };
             let name = match st.acc {
                 I32 | F64 => Some("number"),
+                // (A native function's shape doesn't tell one with the
+                // [[IsHTMLDDA]] internal slot, "undefined": none exists
+                // unless `js::set_html_dda`.)
+                Ty::Obj(s) | Ty::Ext(s) if class(s) == crate::object::Class::Native && crate::js::html_dda() => None,
                 Ty::Obj(s) | Ty::Ext(s) => Some(match class(s) {
                     crate::object::Class::String => "string",
                     crate::object::Class::Symbol => "symbol",
@@ -5725,6 +5730,14 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             out.acc = Any;
             ("test_in", "")
         }
+        // `==` of values the types don't tell, with an [[IsHTMLDDA]] object
+        // about (`js::set_html_dda`): to the interpreter, as the stencils'
+        // `loose_eq_fast` takes `null` and an object for unequal (the check
+        // would cost every program).
+        Op::TestEqual if crate::js::html_dda() && pair_case(st.acc, reg).is_empty() => {
+            out.acc = Any;
+            return Sel::new("bail", "", out);
+        }
         Op::TestLessThan | Op::TestEqual => {
             out.acc = Any;
             let base = if insn.op == Op::TestLessThan { "test_lt" } else { "test_eq" };
@@ -5734,8 +5747,16 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         // takes no special case: `stencil_for` boxes it for the generic test.
         Op::JumpIfTrue => ("jtrue", ""),
         Op::JumpIfFalse => ("jfalse", ""),
-        Op::JumpIfToBooleanTrue => ("jtotrue", num_case(st.acc)),
-        Op::JumpIfToBooleanFalse => ("jtofalse", num_case(st.acc)),
+        // With an [[IsHTMLDDA]] object about (`js::set_html_dda`), the
+        // `_dda` stencils, which ask the runtime of a native function too
+        // (the others take every one for true: bound functions are common).
+        Op::JumpIfToBooleanTrue | Op::JumpIfToBooleanFalse => {
+            let to_true = insn.op == Op::JumpIfToBooleanTrue;
+            match num_case(st.acc) {
+                "" if crate::js::html_dda() => (if to_true { "jtotrue_dda" } else { "jtofalse_dda" }, ""),
+                case => (if to_true { "jtotrue" } else { "jtofalse" }, case),
+            }
+        }
         // Property accesses. A receiver known to be a number has no
         // properties the cache could describe, one no definition reaches
         // may share an int32's slot: leave them to the interpreter. But a
@@ -8727,6 +8748,8 @@ impl Fusion<'_> {
                 let r = insns[i].reg;
                 let loc = self.homes[r as usize].loc();
                 match pair_case(st.acc, st.regs[r as usize]) {
+                    // (Left to `select`, which leaves it to the interpreter.)
+                    "" if insns[i].op == Op::TestEqual && crate::js::html_dda() => return None,
                     "" => {
                         if let Some(b) = box_acc_piece(st.acc) {
                             steps.push(step(b.stencil.stencil().name.to_string(), 0, 0));

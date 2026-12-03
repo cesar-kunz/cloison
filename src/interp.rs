@@ -4066,15 +4066,21 @@ pub(crate) fn generic_less_than(a: Value, b: Value) -> bool {
 /// ECMAScript ToBoolean.
 pub(crate) fn to_boolean(v: Value) -> bool {
     if let Some(d) = v.as_number() {
-        d != 0.0 && !d.is_nan()
-    } else if let Some(n) = crate::vm::string_len(v) {
-        // (Its length, not its units: a cons string isn't flattened to
-        // tell, which allocates. Compiled code relies on nothing here
-        // panicking: see `jit::cloison_rt_to_boolean`.)
-        n != 0
-    } else {
-        // Objects are truthy, BigInts but 0n.
-        v == Value::TRUE || v.is_cell() && !(is_bigint(v) && Obj::of(v).elems_len() == 0)
+        return d != 0.0 && !d.is_nan();
+    }
+    if !v.is_cell() {
+        return v == Value::TRUE;
+    }
+    let o = Obj::of(v);
+    match o.class() {
+        // A string's length, not its units: a cons string isn't flattened
+        // to tell, which allocates. (Compiled code relies on nothing here
+        // panicking: see `jit::cloison_rt_to_boolean`.) A BigInt but 0n.
+        Class::String | Class::BigInt => o.elems_len() != 0,
+        // Objects are true but one with the [[IsHTMLDDA]] internal slot
+        // (ECMA-262 B.3.6.1).
+        Class::Native => !crate::props::native_is_html_dda(o),
+        _ => true,
     }
 }
 
@@ -4107,9 +4113,11 @@ pub(crate) fn loose_equals(a: Value, b: Value) -> Result<bool, Error> {
     if let Some(r) = strings_equal(a, b) {
         return Ok(r);
     }
+    // (An object with the [[IsHTMLDDA]] internal slot is equal to both:
+    // ECMA-262 B.3.6.2.)
     let nullish = |v: Value| v.is_null() || v.is_undefined();
     if nullish(a) || nullish(b) {
-        return Ok(nullish(a) && nullish(b));
+        return Ok(nullish(a) && nullish(b) || crate::props::is_html_dda(if nullish(a) { b } else { a }));
     }
     if is_bigint(a) || is_bigint(b) {
         let (x, y) = if is_bigint(a) { (a, b) } else { (b, a) };

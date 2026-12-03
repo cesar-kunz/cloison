@@ -122,6 +122,19 @@ pub(crate) fn is_callable(v: Value) -> bool {
     v.is_cell() && matches!(Obj::of(v).class(), Class::Function | Class::Native)
 }
 
+/// Whether native function object `o` (of class `Native`) has the
+/// [[IsHTMLDDA]] internal slot (ECMA-262 B.3.6): test262's
+/// `$262.IsHTMLDDA`, which exists only with `js::set_html_dda`.
+#[inline]
+pub(crate) fn native_is_html_dda(o: Obj) -> bool {
+    o.code().live().html_dda
+}
+
+/// Whether `v` is an object with the [[IsHTMLDDA]] internal slot.
+pub(crate) fn is_html_dda(v: Value) -> bool {
+    v.is_cell() && Obj::of(v).class() == Class::Native && native_is_html_dda(Obj::of(v))
+}
+
 /// Whether `v` is an object (not a primitive: strings are cells too).
 pub(crate) fn is_object(v: Value) -> bool {
     v.is_cell() && !matches!(Obj::of(v).class(), Class::String | Class::Symbol | Class::BigInt)

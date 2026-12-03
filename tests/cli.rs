@@ -404,6 +404,62 @@ fn the_strict_global_check_resolves_before_the_value() {
     }
 }
 
+/// `--is-html-dda`: `$262.IsHTMLDDA` is an object with the [[IsHTMLDDA]]
+/// internal slot (ECMA-262 B.3.6): `typeof` gives "undefined" (B.3.6.3),
+/// ToBoolean false (B.3.6.1), `==` finds it equal to `null` and
+/// `undefined` (B.3.6.2), a literal one or one in a variable; `===`, `??`,
+/// `?.` and a default parameter take it as the object it is; called, it
+/// gives `null`. Compiled or not, from a call site typed by its shape or
+/// not. Without the flag `$262` has no `IsHTMLDDA`.
+#[test]
+fn an_is_html_dda_object_emulates_undefined() {
+    let src = r#"
+        var D = $262.IsHTMLDDA;
+        function t(x) {
+          var u, n = null;
+          var r = [typeof x, !x, x ? 1 : 0, x == null, null == x, x == undefined, x != null,
+                   x == u, n == x, x != n, x === undefined, x === null, x ?? "nullish",
+                   x?.length, (function (a = 5) { return a; })(x) === x, typeof x == "undefined"];
+          if (x) r.push("if"); else r.push("else");
+          return r.join();
+        }
+        var a, b, c;
+        for (var i = 0; i < 3000; i++) { a = t(D); b = t(Math.max); c = t(function () {}); }
+        var o = { f: D };
+        function mono(o) { var x = o.f; return [typeof x, !x, x == null].join(); }
+        var m;
+        for (var i = 0; i < 3000; i++) m = mono(o);
+        print([a, b, c, m, D(), D(""), D === D, Object.is(D, undefined)].join("|"));
+    "#;
+    let fn_ = |f: &str| format!("function,false,1,false,false,false,true,false,false,true,false,false,{f},");
+    let expected = format!(
+        "undefined,true,0,true,true,true,false,true,true,false,false,false,function IsHTMLDDA() {{ [native code] }},0,true,true,else|\
+         {}2,true,false,if|{}0,true,false,if|undefined,true,true|||true|false",
+        fn_("function max() { [native code] }"),
+        fn_("function () {}"),
+    );
+    for no_jit in [false, true] {
+        let path = std::env::temp_dir().join(format!("cloison-cli-html-dda-{}.js", std::process::id()));
+        std::fs::write(&path, src).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_cloison"));
+        c.arg("--is-html-dda").arg(&path);
+        if no_jit {
+            c.env("CLOISON_NO_JIT", "1");
+        }
+        let out = c.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{expected}\nundefined\n"),
+            "no JIT {no_jit}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let path = std::env::temp_dir().join(format!("cloison-cli-no-html-dda-{}.js", std::process::id()));
+    std::fs::write(&path, r#"print("IsHTMLDDA" in $262);"#).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cloison")).arg(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "false\nundefined\n");
+}
+
 /// A view's constructor reads its buffer's length seq-cst: once it has
 /// seen another agent's grow of `sab2`, that agent's grow of `sab1` before
 /// reaches `sab1`'s views too, an element past the old length included

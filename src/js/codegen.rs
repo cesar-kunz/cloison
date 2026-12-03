@@ -4152,6 +4152,39 @@ impl<'a> Gen<'a> {
 
     /// `acc` = intrinsic `name` of registers `first..first + n` (see
     /// `crate::intrinsics`).
+    /// `v`, the value of a property whose key is in register `k`: an
+    /// anonymous function or class named after the key once made
+    /// (ECMA-262 NamedEvaluation, as 13.2.5.5 PropertyDefinitionEvaluation
+    /// and 15.7.10 ClassFieldDefinitionEvaluation use it); in `acc`.
+    fn named_value(&mut self, v: &Expr, k: u8) -> R<()> {
+        match &v.kind {
+            ExprKind::Function(f) if self.p.functions[*f].name.is_none() => {
+                let mark = self.temp;
+                let r = self.alloc(v.pos)?;
+                self.closure(*f);
+                self.star(r);
+                self.name_function(r, k, v.pos)?;
+                self.ldar(r);
+                self.temp = mark;
+            }
+            ExprKind::Class(c) if self.p.functions[c.constructor].name.is_none() => self.class(c, Some(k), v.pos)?,
+            _ => self.value(v)?,
+        }
+        Ok(())
+    }
+
+    /// Function `f` named after the property key in register `k`.
+    fn name_function(&mut self, f: u8, k: u8, pos: Pos) -> R<()> {
+        let mark = self.temp;
+        let t = self.alloc(pos)?;
+        self.mov(f, t);
+        let kr = self.alloc(pos)?;
+        self.mov(k, kr);
+        self.intrinsic("name_function", t, 2);
+        self.temp = mark;
+        Ok(())
+    }
+
     fn intrinsic(&mut self, name: &str, first: u8, n: u8) {
         let id = crate::intrinsics::id(name);
         self.emit(Op::Intrinsic, &[Arg::Count(id), Arg::Reg(first), Arg::Count(n)]);
@@ -5635,7 +5668,7 @@ impl<'a> Gen<'a> {
                 }
                 self.temp = mark;
             }
-            Class(c) => self.class(c, e.pos)?,
+            Class(c) => self.class(c, None, e.pos)?,
             Yield(Some(x), true) if self.f.is_async => self.async_yield_star(x, e.pos)?,
             Yield(Some(x), true) => self.yield_star(x, e.pos)?,
             // An `await`: a `yield` the promises the coroutine waits on
@@ -5729,6 +5762,22 @@ impl<'a> Gen<'a> {
                 self.intrinsic("super_get", h, 3);
                 self.temp = mark;
             }
+            // A class field with a computed key, `[this, k, v]`: `v` named
+            // after the key `k` if an anonymous function or class.
+            Intrinsic(NAMED_FIELD, args) => {
+                let mark = self.temp;
+                let first = self.temp as u8;
+                let [this, k, v] = &args[..] else { unreachable!() };
+                for a in [this, k] {
+                    let r = self.alloc(e.pos)?;
+                    self.into(a, r)?;
+                }
+                let r = self.alloc(e.pos)?;
+                self.named_value(v, first + 1)?;
+                self.star(r);
+                self.intrinsic("define_field", first, 3);
+                self.temp = mark;
+            }
             Intrinsic(name, args) => {
                 let mark = self.temp;
                 let first = self.temp as u8;
@@ -5799,16 +5848,8 @@ impl<'a> Gen<'a> {
                                     }
                                     // (An anonymous function or class named
                                     // after the key.)
-                                    Function(f) if self.p.functions[f].name.is_none() => {
-                                        self.value(v)?;
-                                        "define_named_field"
-                                    }
-                                    Class(ref c) if self.p.functions[c.constructor].name.is_none() => {
-                                        self.value(v)?;
-                                        "define_named_field"
-                                    }
                                     _ => {
-                                        self.value(v)?;
+                                        self.named_value(v, kr)?;
                                         "define_field"
                                     }
                                 };
@@ -5838,14 +5879,9 @@ impl<'a> Gen<'a> {
                                 }
                                 self.star(kr);
                                 let vr = self.alloc(e.pos)?;
-                                let anonymous = match v.kind {
-                                    Function(f) => self.p.functions[f].name.is_none(),
-                                    Class(ref c) => self.p.functions[c.constructor].name.is_none(),
-                                    _ => false,
-                                };
-                                self.value(v)?;
+                                self.named_value(v, kr)?;
                                 self.star(vr);
-                                self.intrinsic(if anonymous { "define_named_field" } else { "define_field" }, t, 3);
+                                self.intrinsic("define_field", t, 3);
                                 self.temp = mark;
                             }
                             // `__proto__: v`: the prototype set (not
@@ -7108,7 +7144,13 @@ impl<'a> Gen<'a> {
     /// A class: its constructor, its prototype (`class_setup`), its
     /// methods defined on them, its home objects' and inner binding's
     /// variables set; the constructor in `acc`.
-    fn class(&mut self, c: &Class, pos: Pos) -> R<()> {
+    ///
+    /// An anonymous class named after the property key in register `key`
+    /// (`Gen::named_value`) is named once made, before its elements are
+    /// defined and its static ones run (ECMA-262 15.7.14
+    /// ClassDefinitionEvaluation: SetFunctionName comes first, and a
+    /// static `name` method or field of the class then replaces it).
+    fn class(&mut self, c: &Class, key: Option<u8>, pos: Pos) -> R<()> {
         // (New bindings before the closures capturing them are made.)
         self.fresh_binding(&c.home, false, pos)?;
         self.fresh_binding(&c.home_static, false, pos)?;
@@ -7143,6 +7185,9 @@ impl<'a> Gen<'a> {
         let f = self.alloc(pos)?;
         self.closure(c.constructor);
         self.star(f);
+        if let Some(k) = key {
+            self.name_function(f, k, pos)?;
+        }
         self.intrinsic("class_setup", h, 2);
         let p = self.alloc(pos)?;
         self.star(p);

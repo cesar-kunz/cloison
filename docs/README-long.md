@@ -127,7 +127,7 @@ instruction.
 
 ## Standards support
 
-test262 at d53ebc8, every test under `built-ins`, `language` and
+test262 at b0d6185, every test under `built-ins`, `language` and
 `annexB` (not `intl402` or `staging`), run as its `INTERPRETING.md`
 says: in both strict and sloppy mode unless flagged, negative tests in
 their phase, async tests to completion, module tests as modules (the
@@ -137,21 +137,21 @@ untagged test counts as ES5 (`scripts/test262-editions.py`):
 
 | edition | passed | tests | ratio |
 |---|---:|---:|---:|
-| ES5 (untagged) | 17,066 | 17,067 | 99.9% |
+| ES5 (untagged) | 17,083 | 17,084 | 99.9% |
 | ES2015 | 9,197 | 9,197 | 100.0% |
-| ES2016 | 100 | 100 | 100.0% |
+| ES2016 | 101 | 101 | 100.0% |
 | ES2017 | 741 | 741 | 100.0% |
 | ES2018 | 4,735 | 4,825 | 98.1% |
 | ES2019 | 161 | 161 | 100.0% |
 | ES2020 | 2,020 | 2,020 | 100.0% |
-| ES2021 | 630 | 630 | 100.0% |
-| ES2022 | 5,374 | 5,374 | 100.0% |
+| ES2021 | 633 | 633 | 100.0% |
+| ES2022 | 5,476 | 5,476 | 100.0% |
 | ES2023 | 284 | 284 | 100.0% |
 | ES2024 | 843 | 843 | 100.0% |
-| ES2025 | 998 | 998 | 100.0% |
-| ES2026 | 745 | 745 | 100.0% |
-| Stage 3 proposals | 5,650 | 5,650 | 100.0% |
-| **all** | **48,544** | **48,635** | **99.8%** |
+| ES2025 | 1,016 | 1,016 | 100.0% |
+| ES2026 | 753 | 753 | 100.0% |
+| Stage 3 proposals | 5,681 | 5,681 | 100.0% |
+| **all** | **48,724** | **48,815** | **99.8%** |
 
 ES2018's 90 failures are property escapes' tests of code points
 Unicode 18 assigns: cloison's tables are Unicode 18's, this test262's

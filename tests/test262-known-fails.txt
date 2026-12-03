@@ -1,4 +1,4 @@
-# test262 d53ebc8b1931d9f1541e43d59650776e4b766248
+# test262 b0d6185d13764bb1aef168218a1a034d646a70a3
 # The tests under test/ that fail; see scripts/test262-check.py.
 # annexB/language/function-code/block-decl-func-skip-arguments.js predates
 # the current spec (since ES2018, B.3.2.1 hoists a block function named

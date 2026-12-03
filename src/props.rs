@@ -546,23 +546,31 @@ impl Vm {
         far.sort_unstable_by_key(|&(i, _)| i);
         let far_enum = |i: u32| far.binary_search_by_key(&i, |&(j, _)| j).ok().is_none_or(|at| far[at].1);
         out.extend(indices.into_iter().map(|i| (Key::Index(i), far_enum(i))));
-        // The properties without slots (see `own_property`).
+        // The properties without slots (see `own_property`). A function's
+        // `length` and `name` are its first (OrdinaryFunctionCreate's
+        // SetFunctionLength, then SetFunctionName, before MakeConstructor's
+        // `prototype`), and redefining a property keeps its place in
+        // OrdinaryOwnPropertyKeys (10.1.11.1 step 3): listed here even once
+        // a slot holds them, unless deleted (a property added again after a
+        // delete is a new one, listed with the slots).
         let flags = o.flags();
-        // (Not those a slot redefined: listed with the slots.)
+        let function = matches!(class, Class::Function | Class::Native);
+        // (Enumerable only once a slot made it so.)
+        let slot_enum = |a: Atom| s.lookup(a).is_some_and(|k| s.attrs()[k as usize] & DONT_ENUM == 0);
+        let first_length = function && flags & FN_LENGTH_DELETED == 0;
+        let first_name = function && flags & FN_NAME_DELETED == 0;
         let length = Self::string_of(o).is_some() || class == Class::Array;
-        if (length || matches!(class, Class::Function | Class::Native) && flags & FN_LENGTH_DELETED == 0)
-            && s.lookup(self.a_length).is_none()
-        {
-            out.push((Key::Name(self.a_length), false));
+        if first_length || length && s.lookup(self.a_length).is_none() {
+            out.push((Key::Name(self.a_length), first_length && slot_enum(self.a_length)));
         }
-        if matches!(class, Class::Function | Class::Native)
-            && flags & FN_NAME_DELETED == 0
-            && s.lookup(self.a_name).is_none()
-        {
-            out.push((Key::Name(self.a_name), false));
+        if first_name {
+            out.push((Key::Name(self.a_name), slot_enum(self.a_name)));
         }
         for (k, &name) in s.keys().iter().enumerate() {
             if sparse && index_of_name(self.atom_name(name)).is_some() {
+                continue;
+            }
+            if first_length && name == self.a_length || first_name && name == self.a_name {
                 continue;
             }
             // (Symbols' keys apart: see `symbol::own_symbol_keys`.)

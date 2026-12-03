@@ -1,7 +1,7 @@
 // A pattern of 6,000 class-and-character units: its compiled code takes
 // over 1 MiB on arm64, where a piece's conditional branch to the failure
-// piece at the end reaches 1 MiB at most; patching it panicked. Too far
-// to reach, the pattern is matched interpreted.
+// piece at the end reaches 1 MiB at most; patching it panicked. The far
+// ones go through veneers, `b`s within their reach.
 // expect: 50,0,true
 
 var s = "ab".repeat(6000);

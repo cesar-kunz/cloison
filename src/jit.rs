@@ -41,6 +41,9 @@
 //! [      into compiled code itself, inline)                              ]
 //! ```
 //!
+//! Code larger than its short branches reach (arm64's `b.cond`, ±1 MiB)
+//! gets islands of veneers between its pieces ([`Islands`]).
+//!
 //! Most stencils come from family templates: `build.rs` stores one template
 //! per family of slot variants (on x86-64, per REX class) plus the
 //! positions of its register fields, and [`Instance::copy_to`] writes the
@@ -1652,6 +1655,31 @@ mod arch {
     /// `super::code_limit`): its jumps and calls are rel32, ±2 GiB.
     pub const MAX_CODE: usize = i32::MAX as usize;
 
+    /// No branch between pieces is shorter than rel32 (see
+    /// `super::Islands`).
+    pub const SHORT_REACH: usize = MAX_CODE;
+
+    /// Bytes of [`write_jump`]'s jump.
+    pub const JUMP_LEN: usize = 5;
+
+    /// Whether relocation `r_type` is a short branch's: none is.
+    pub fn short_branch(_: u32) -> bool {
+        false
+    }
+
+    /// Whether the branch of [`direct_call`]'s code at `code` is short:
+    /// none is.
+    pub fn short_link(_: &[u8]) -> bool {
+        false
+    }
+
+    /// Write a `jmp rel32` at `at` to `to`: false if out of reach.
+    #[must_use]
+    pub fn write_jump(buf: &mut [u8], at: usize, to: usize) -> bool {
+        buf[at] = 0xE9;
+        link_raw(buf, at + 5, to)
+    }
+
     /// Bytes of a counting prefix (see `count_prefix` in the parent).
     pub const COUNT_PREFIX: usize = 13;
 
@@ -2063,12 +2091,34 @@ mod arch {
 
     /// The most bytes one function's code may take (see
     /// `super::code_limit`): `b` and `bl` reach ±128 MiB (`adrp` ±4 GiB).
-    /// A conditional branch (`b.cond`, `cbz`; the stencils' `tbz` are
-    /// widened to `b.cond` by `build.rs`) reaches only ±1 MiB, and its
-    /// targets (exits, helpers, edge stubs) are in the cold part, after
-    /// all the hot code: code past 1 MiB may have one out of reach, which
-    /// `patch` and `link_raw` tell.
     pub const MAX_CODE: usize = 1 << 27;
+
+    /// A conditional branch (`b.cond`, `cbz`; the stencils' `tbz` are
+    /// widened to `b.cond` by `build.rs`) reaches ±1 MiB, and the hot
+    /// code's go to the cold part, after all of it: larger code gets
+    /// veneers (`super::Islands`).
+    pub const SHORT_REACH: usize = 1 << 20;
+
+    /// Bytes of [`write_jump`]'s `b`.
+    pub const JUMP_LEN: usize = 4;
+
+    /// Whether relocation `r_type` is a short branch's (19 or 14 bits).
+    pub fn short_branch(r_type: u32) -> bool {
+        matches!(r_type, R_AARCH64_CONDBR19 | R_AARCH64_TSTBR14)
+    }
+
+    /// Whether the branch of [`direct_call`]'s code at `code` is short:
+    /// not a `b` (see [`link_raw`]).
+    pub fn short_link(code: &[u8]) -> bool {
+        read(code) & 0xFC00_0000 != 0x1400_0000
+    }
+
+    /// Write a `b` at `at` to `to`: false if out of reach.
+    #[must_use]
+    pub fn write_jump(buf: &mut [u8], at: usize, to: usize) -> bool {
+        write(&mut buf[at..], 0x1400_0000);
+        link_raw(buf, at, to)
+    }
 
     /// No counting prefix on arm64 (see `count_prefix` in the parent).
     pub const COUNT_PREFIX: usize = 0;
@@ -9208,11 +9258,11 @@ unsafe fn call_entry(f: *const u8, acc: Value, regs: *mut Value, ctx: *mut u32) 
 }
 
 /// The most bytes of code one compilation may lay out: [`arch::MAX_CODE`],
-/// the reach of its unconditional branches. Larger code isn't compiled,
-/// nor code where a branch can't reach its target (`arch::patch`,
-/// `arch::link_raw`: on arm64, a hot `b.cond` to its exit in the cold
-/// part, past 1 MiB): the function runs in the interpreter (see
-/// [`JitFunction::too_large`]). Tests lower it per thread ([`CODE_LIMIT`]).
+/// the reach of its unconditional branches (shorter ones go through
+/// [`Islands`]). Larger code isn't compiled, nor code where a branch still
+/// can't reach its target (`arch::patch`, `arch::link_raw` tell): the
+/// function runs in the interpreter (see [`JitFunction::too_large`]).
+/// Tests lower it per thread ([`CODE_LIMIT`]).
 fn code_limit() -> usize {
     #[cfg(test)]
     if let Some(n) = CODE_LIMIT.get() {
@@ -9225,17 +9275,238 @@ fn code_limit() -> usize {
 thread_local! {
     /// A lower [`code_limit`] for this thread's compilations, for tests.
     static CODE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// A lower [`short_reach`] for this thread's compilations, for tests:
+    /// islands in small code.
+    static SHORT_REACH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The veneers this thread's compilations made, for tests.
+    static VENEERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The reach of the shortest branches pieces have to other pieces:
+/// [`arch::SHORT_REACH`] (arm64's `b.cond` and `cbz`, ±1 MiB; none on
+/// x86-64). Code larger than that gets [`Islands`].
+fn short_reach() -> usize {
+    #[cfg(test)]
+    if let Some(n) = SHORT_REACH.get() {
+        return n;
+    }
+    arch::SHORT_REACH
+}
+
+/// Veneer islands, for code larger than its short branches reach
+/// ([`short_reach`]): on arm64 the hot code's `b.cond` and `cbz` go to its
+/// exits, edge stubs and helpers, in the cold part after all of it, and a
+/// compiled pattern's pieces to its failure piece at the end. An island, at
+/// a piece's start every eighth of the reach, holds a `b` (±128 MiB) to
+/// each far target of the short branches before it, which branch to that
+/// veneer instead; it starts with a `b` over itself, for the code falling
+/// into it. Positions are laid out without islands, then moved past the
+/// islands before them ([`Islands::map`]): code within the reach has none,
+/// and its layout is what it was without them.
+///
+/// Within the reach every short branch fits: a branch with a veneer is
+/// about two eighths from it at most (an eighth of code, and an island of
+/// at most one veneer per instruction of it); one without, less than a
+/// quarter from its target in the layout without islands, has in between
+/// at most the islands of that quarter and two eighths more of code, half
+/// the reach. (`arch::patch` checks every one anyway.)
+#[derive(Default)]
+struct Islands {
+    /// Each island's place in the layout without islands (a piece's
+    /// start), and the bytes of the islands up to it and its own.
+    at: Vec<usize>,
+    upto: Vec<usize>,
+    /// Each island's veneers' targets, in the layout without islands.
+    targets: Vec<Vec<usize>>,
+    /// A short branch's field, in the layout without islands: its island
+    /// and veneer there.
+    veneer: HashMap<usize, (u32, u32)>,
+}
+
+impl Islands {
+    /// Islands for code of `len` bytes (laid out without islands) whose
+    /// pieces start at `starts` (in order), with short branches `branches`
+    /// (field, target).
+    fn plan(len: usize, starts: &[usize], branches: &[(usize, usize)]) -> Islands {
+        let reach = short_reach();
+        if len <= reach {
+            return Islands::default();
+        }
+        let spacing = reach / 8;
+        let mut places = Vec::new();
+        let mut last = 0;
+        for &s in starts {
+            if s >= last + spacing {
+                places.push(s);
+                last = s;
+            }
+        }
+        let Some(end) = places.len().checked_sub(1) else {
+            return Islands::default();
+        };
+        // Each far branch's veneer, in the first island after it (or the
+        // last), once per target there.
+        let mut targets: Vec<Vec<usize>> = vec![Vec::new(); places.len()];
+        let mut slot: HashMap<(usize, usize), u32> = HashMap::default();
+        let mut veneer = HashMap::default();
+        for &(f, t) in branches {
+            if f.abs_diff(t) < reach / 4 {
+                continue;
+            }
+            let i = places.partition_point(|&p| p <= f).min(end);
+            let k = *slot.entry((i, t)).or_insert_with(|| {
+                targets[i].push(t);
+                targets[i].len() as u32 - 1
+            });
+            veneer.insert(f, (i as u32, k));
+        }
+        // The islands with veneers.
+        let mut renumber = vec![0u32; places.len()];
+        let mut isl = Islands { veneer, ..Islands::default() };
+        let mut total = 0;
+        for (i, ts) in targets.into_iter().enumerate() {
+            if ts.is_empty() {
+                continue;
+            }
+            renumber[i] = isl.at.len() as u32;
+            total += Islands::size(ts.len());
+            isl.at.push(places[i]);
+            isl.upto.push(total);
+            isl.targets.push(ts);
+        }
+        for v in isl.veneer.values_mut() {
+            v.0 = renumber[v.0 as usize];
+        }
+        isl
+    }
+
+    /// The bytes of an island of `n` veneers: a jump over it, then theirs,
+    /// aligned (so is what follows).
+    fn size(n: usize) -> usize {
+        (arch::JUMP_LEN * (1 + n)).next_multiple_of(arch::CODE_ALIGN)
+    }
+
+    /// Where offset `pre` of the layout without islands is: past the
+    /// islands at or before it (one at a piece's start comes before it).
+    fn map(&self, pre: usize) -> usize {
+        if self.at.is_empty() {
+            return pre;
+        }
+        let i = self.at.partition_point(|&a| a <= pre);
+        pre + if i == 0 { 0 } else { self.upto[i - 1] }
+    }
+
+    /// The bytes all islands add.
+    fn extra(&self) -> usize {
+        self.upto.last().copied().unwrap_or(0)
+    }
+
+    /// Where island `i` starts.
+    fn start(&self, i: usize) -> usize {
+        self.at[i] + if i == 0 { 0 } else { self.upto[i - 1] }
+    }
+
+    /// The veneer the short branch with its field at `pre` (in the layout
+    /// without islands) goes through, if any: where it is.
+    fn veneer(&self, pre: usize) -> Option<usize> {
+        if self.veneer.is_empty() {
+            return None;
+        }
+        let &(i, k) = self.veneer.get(&pre)?;
+        Some(self.start(i as usize) + arch::JUMP_LEN * (1 + k as usize))
+    }
+
+    /// The veneers there are.
+    #[cfg(test)]
+    fn veneers(&self) -> usize {
+        self.veneer.len()
+    }
+
+    /// Write the islands into `buf`, the code: false if a jump doesn't
+    /// reach.
+    #[must_use]
+    fn write(&self, buf: &mut [u8]) -> bool {
+        let mut reach = true;
+        for (i, ts) in self.targets.iter().enumerate() {
+            let at = self.start(i);
+            reach &= arch::write_jump(buf, at, at + Islands::size(ts.len()));
+            for (k, &t) in ts.iter().enumerate() {
+                reach &= arch::write_jump(buf, at + arch::JUMP_LEN * (1 + k), self.map(t));
+            }
+        }
+        reach
+    }
+}
+
+/// The `Star` before instruction `i`, if emitted on its own with no code
+/// since (instructions with no code don't change the `acc` register): of
+/// `JitCode::compile_region`, where each instruction's pieces end
+/// (`plain_end`, for instructions emitted plainly), which instructions
+/// are jump targets, and the hot pieces so far. A scan back over
+/// straight-line code, quadratic in it: out of line, over the slices
+/// zipped (no bounds checks), the next instruction's register read once.
+/// (Inline in `compile_region`, its loop took 7% more instructions as the
+/// function grew around it; this one takes a third fewer: tier-1
+/// compiling a constructor of 50,000 statements, 77 billion
+/// instructions, now 57.)
+#[inline(never)]
+fn star_before(
+    insns: &[Insn],
+    plain_end: &[Option<usize>],
+    is_target: &[bool],
+    hot: &[Piece],
+    i: usize,
+) -> Option<usize> {
+    let reg = insns.get(i + 1)?.reg;
+    let back = plain_end[..i].iter().zip(&is_target[1..=i]).zip(&insns[..i]).enumerate().rev();
+    for (j, ((end, &target), insn)) in back {
+        let end = (*end)?;
+        if target {
+            return None;
+        }
+        if insn.op == Op::Star && insn.reg == reg {
+            return hot[end..].iter().all(|p| p.len() == 0).then_some(j);
+        }
+    }
+    None
+}
+
+/// A stencil piece to copy (see `JitCode::compile_region`): the stencil,
+/// its bytes, where, its piece, continuation, branch target, and the hot
+/// piece whose helper it calls.
+type Job<'a> = (Instance, usize, usize, &'a Piece, usize, usize, Option<usize>);
+
+/// The short branches of `jobs`' stencils to places in the code, in the
+/// layout without islands (`place_of` gives a relocation's): (field,
+/// target). (Out of line: only code larger than their reach needs them.)
+#[inline(never)]
+fn short_branches<'a>(
+    jobs: impl Iterator<Item = Job<'a>>,
+    place_of: impl Fn(Instance, Sym, &Piece, usize, usize, Option<usize>) -> Option<usize>,
+) -> Vec<(usize, usize)> {
+    let mut branches = Vec::new();
+    for (s, n, at, p, cont, jump, key) in jobs {
+        for r in s.stencil().relocs.iter().filter(|r| (r.0 as usize) < n && arch::short_branch(r.1 as u32)) {
+            if let Some(t) = place_of(s, r.2, p, cont, jump, key) {
+                branches.push((at + r.0 as usize, t.wrapping_add_signed(r.3 as isize)));
+            }
+        }
+    }
+    branches
 }
 
 /// Machine code for one entry into a bytecode function.
 pub struct JitCode {
     mem: ExecMem,
     entry: usize,
-    /// Bytes of hot code, from the start (excluding cold code).
+    /// Bytes of hot code (excluding cold code, and veneers: see
+    /// [`Islands`]).
     main_len: usize,
+    /// Where the hot code ends: `main_len`, past the islands among it.
+    main_end: usize,
     /// Bytes of out-of-line code off the hot path that isn't an exit:
-    /// edge stubs, `__slow` helpers and runtime-call wrappers (what Maglev
-    /// calls deferred code).
+    /// edge stubs, `__slow` helpers, runtime-call wrappers (what Maglev
+    /// calls deferred code) and veneers.
     ool_len: usize,
     /// Bytes of exit stubs (spills, then the exit to the interpreter).
     exit_len: usize,
@@ -10238,11 +10509,7 @@ impl JitCode {
 
             // The `Star` before, if emitted on its own with no code since.
             // (Instructions with no code don't change the `acc` register.)
-            let star_before = (0..i)
-                .rev()
-                .take_while(|&j| plain_end[j].is_some() && !is_target[j + 1])
-                .find(|&j| insns[j].op == Op::Star && insns.get(i + 1).is_some_and(|t| t.reg == insns[j].reg))
-                .filter(|&j| hot[plain_end[j].unwrap()..].iter().all(|p| p.len() == 0));
+            let star_before = star_before(insns, &plain_end, &is_target, &hot, i);
             let fused = match star_before.and_then(|j| Some((j, fusion.star_smi_compare(j, i)?))) {
                 Some((j, f)) => {
                     // The `Star` is dead too if nothing reads its register
@@ -10746,10 +11013,8 @@ impl JitCode {
         let len = pos;
         // Too large for its branches to reach across (`arch::MAX_CODE`):
         // not compiled, left to the interpreter; as code where a branch
-        // doesn't reach its target (`reach` below). (A constructor of
-        // 50,000 property stores took 2 MiB on arm64, where a hot `b.cond`
-        // reaches its exit, in the cold part, 1 MiB away at most.) The
-        // cells kept for it are given back: no code embeds them.
+        // doesn't reach its target (`reach` below). The cells kept for it
+        // are given back: no code embeds them.
         let give_back = || {
             if !cur.is_null() {
                 drop(unsafe { (*cur).heap.kept_since(kept_from) });
@@ -10759,13 +11024,97 @@ impl JitCode {
             give_back();
             return None;
         }
+
+        let resolve = |t: Target, next: usize| match t {
+            Target::Next => next,
+            Target::Label(i) => label(i as usize),
+            Target::Stub(s) => stub_ats[s as usize][0],
+            Target::Piece(k) => hot_at[k as usize],
+            Target::AfterPiece(k) => code_at[k as usize] + hot[k as usize].len(),
+        };
+        // Resolved continuation and branch target of each hot piece; its
+        // helpers share them.
+        let hot_targets: Vec<(usize, usize)> = hot
+            .iter()
+            .zip(&code_at)
+            .map(|(p, &at)| (resolve(p.cont, at + p.len()), resolve(p.jump, at + p.len())))
+            .collect();
+        // The stencils to copy, hot pieces, helpers, then cold pieces (see
+        // `Job`), for planning islands, when there are any: the copy goes
+        // through them in loops of its own, below.
+        let jobs = || {
+            let hot_jobs = hot.iter().enumerate().filter(|(_, p)| p.raw == 0).map(|(k, p)| {
+                let (cont, jump) = hot_targets[k];
+                (p.stencil, p.len(), code_at[k], p, cont, jump, Some(k))
+            });
+            let helper_jobs = helper_list.iter().map(|&(k, h, at)| {
+                let (cont, jump) = hot_targets[k];
+                (h, h.stencil().code.len(), at, &hot[k], cont, jump, Some(k))
+            });
+            let cold = stubs.iter().zip(&stub_ats).chain(exits.iter().map(|(_, s)| s).zip(&exit_ats));
+            let cold_jobs = cold.flat_map(|(seq, ats)| {
+                seq.iter()
+                    .zip(ats)
+                    .filter(|(p, _)| p.raw == 0)
+                    .map(|(p, &at)| (p.stencil, p.len(), at, p, resolve(p.cont, at + p.len()), 0, None))
+            });
+            hot_jobs.chain(helper_jobs).chain(cold_jobs)
+        };
+        // Where a relocation to a place in the code goes, in the layout
+        // without islands.
+        let place_of = |s: Instance, sym: Sym, p: &Piece, cont: usize, jump: usize, key: Option<usize>| match sym {
+            Sym::Continue => Some(cont),
+            Sym::JumpTarget => Some(jump),
+            Sym::Exit => {
+                let exit = if s.stencil().name == "exit" { EXIT_TAIL } else { p.exit as usize };
+                Some(*exit_at.get(&exit).unwrap_or_else(|| panic!("no exit {} for {}", p.exit, s.stencil().name)))
+            }
+            Sym::Rt(rt) => Some(tramp_at[&rt]),
+            Sym::Slow => Some(helper_at[&key.expect("helper reference outside a hot piece")]),
+            _ => None,
+        };
+        // Code larger than its short branches reach: islands of veneers.
+        let islands = if len > short_reach() {
+            let starts: Vec<usize> = hot_at
+                .iter()
+                .chain(stub_ats.iter().flatten())
+                .chain(exit_ats.iter().flatten())
+                .chain(helper_list.iter().map(|(_, _, at)| at))
+                .chain(wrappers.iter().map(|(at, ..)| at))
+                .copied()
+                .collect();
+            let mut branches = short_branches(jobs(), place_of);
+            for (k, s, to_cold, to_hot) in &raw_links {
+                let (h, c) = (code_at[*k], stub_ats[*s][0]);
+                let (hot_code, cold_code) = (&raws[hot[*k].raw as usize - 1], &raws[stubs[*s][0].raw as usize - 1]);
+                branches.extend(
+                    to_cold.iter().filter(|&&(f, _)| arch::short_link(&hot_code[f..])).map(|&(f, t)| (h + f, c + t)),
+                );
+                branches.extend(
+                    to_hot.iter().filter(|&&(f, _)| arch::short_link(&cold_code[f..])).map(|&(f, t)| (c + f, h + t)),
+                );
+            }
+            Islands::plan(len, &starts, &branches)
+        } else {
+            Islands::default()
+        };
+        #[cfg(test)]
+        VENEERS.set(VENEERS.get() + islands.veneers());
+        // (Veneers count as out-of-line code, wherever their islands are,
+        // as in `CLOISON_JIT_LOG=pieces`.)
+        let ool_len = stubs_len + helpers_len + (len - wrappers_at) + islands.extra();
+        let len = len + islands.extra();
+        if len > code_limit() {
+            give_back();
+            return None;
+        }
         let mut reach = true;
-        let ool_len = stubs_len + helpers_len + (len - wrappers_at);
-        let mut mem = ExecMem::new(pos);
+        let mut mem = ExecMem::new(len);
         let base = mem.ptr as u64;
         let buf = mem.bytes();
         for (at, code, _) in &wrappers {
-            buf[*at..*at + code.len()].copy_from_slice(code);
+            let at = islands.map(*at);
+            buf[at..at + code.len()].copy_from_slice(code);
         }
         // Profiling: with `CLOISON_PERF_MAP` set, name every piece in
         // `/tmp/perf-<pid>.map`, so `perf report` shows time per stencil.
@@ -10782,7 +11131,7 @@ impl JitCode {
             // samples of the piece at the same address.
             let mut sym = |at: usize, len: usize, name: &str| {
                 if len > 0 {
-                    map.push_str(&format!("{:x} {len:x} jit:{prefix}{name}\n", base as usize + at));
+                    map.push_str(&format!("{:x} {len:x} jit:{prefix}{name}\n", base as usize + islands.map(at)));
                 }
             };
             for (p, &at) in hot.iter().zip(&code_at) {
@@ -10834,38 +11183,34 @@ impl JitCode {
             for p in exits.iter().flat_map(|(_, s)| s) {
                 add("exit", name(p).to_string(), p.len());
             }
+            add("ool", "veneers".to_string(), islands.extra());
             let list: Vec<String> = sizes.iter().map(|((kind, n), (len, k))| format!("{kind}:{n}={len}/{k}")).collect();
             eprintln!("pieces {}", list.join(" "));
         }
 
-        let resolve = |t: Target, next: usize| match t {
-            Target::Next => next,
-            Target::Label(i) => label(i as usize),
-            Target::Stub(s) => stub_ats[s as usize][0],
-            Target::Piece(k) => hot_at[k as usize],
-            Target::AfterPiece(k) => code_at[k as usize] + hot[k as usize].len(),
-        };
-        // Copy the first `len` bytes of `s` to `at` and patch it: register
-        // fields of a family template, operands from `p`, continuation and
-        // branch target at the given offsets, and the helper of hot piece
-        // `key`.
+        // Copy the raw pieces (direct calls) and link them, through veneers
+        // where short branches need them.
         let raw_pieces =
             hot.iter().zip(&code_at).chain(stubs.iter().zip(&stub_ats).flat_map(|(s, ats)| s.iter().zip(ats)));
         for (p, &at) in raw_pieces.filter(|(p, _)| p.raw != 0) {
             let code = &raws[p.raw as usize - 1];
+            let at = islands.map(at);
             buf[at..at + code.len()].copy_from_slice(code);
         }
         for (k, s, to_cold, to_hot) in &raw_links {
             let (h, c) = (code_at[*k], stub_ats[*s][0]);
-            for &(f, t) in to_cold {
-                reach &= arch::link_raw(buf, h + f, c + t);
-            }
-            for &(f, t) in to_hot {
-                reach &= arch::link_raw(buf, c + f, h + t);
+            let links = to_cold.iter().map(|&(f, t)| (h + f, c + t)).chain(to_hot.iter().map(|&(f, t)| (c + f, h + t)));
+            for (f, t) in links {
+                let to = islands.veneer(f).unwrap_or_else(|| islands.map(t));
+                reach &= arch::link_raw(buf, islands.map(f), to);
             }
         }
+        // Copy the first `len` bytes of `s` to `at` (in the layout without
+        // islands) and patch it: register fields of a family template,
+        // operands from `p`, continuation and branch target at the given
+        // offsets, and the helper of hot piece `key`.
         let mut emit = |s: Instance, len: usize, at: usize, p: &Piece, cont: usize, jump: usize, key: Option<usize>| {
-            s.copy_to(&mut buf[at..], len);
+            s.copy_to(&mut buf[islands.map(at)..], len);
             for r in s.stencil().relocs.iter().filter(|r| (r.0 as usize) < len) {
                 let value = match r.2 {
                     Sym::HoleImm => p.imm as u32 as u64,
@@ -10898,19 +11243,9 @@ impl JitCode {
                         v
                     }
                     Sym::HoleReg => p.reg as u64 * size_of::<Value>() as u64,
-                    Sym::Continue => base + cont as u64,
-                    Sym::JumpTarget => base + jump as u64,
-                    Sym::Exit => {
-                        let exit = if s.stencil().name == "exit" { EXIT_TAIL } else { p.exit as usize };
-                        base + *exit_at
-                            .get(&exit)
-                            .unwrap_or_else(|| panic!("no exit {} for {}", p.exit, s.stencil().name))
-                            as u64
-                    }
-                    Sym::Rt(rt) => base + tramp_at[&rt] as u64,
-                    Sym::Slow => {
-                        let k = key.expect("helper reference outside a hot piece");
-                        base + helper_at[&k] as u64
+                    sym => {
+                        let t = place_of(s, sym, p, cont, jump, key).expect("a place in the code");
+                        base + islands.map(t) as u64
                     }
                 };
                 let field = at + r.0 as usize;
@@ -10921,16 +11256,16 @@ impl JitCode {
                     let has_g3 = relocs.iter().any(|q| q.0 == r.0 + 4 && q.1 == 269 && q.2 == r.2);
                     assert!(has_g3 || value >> 48 == 0, "64-bit hole {value:#x} past 48 bits");
                 }
-                reach &= arch::patch(&mut buf[field..], r.1 as u32, value, r.3 as i64, base + field as u64);
+                // A short branch to a veneer: there, with no addend.
+                let (value, addend) = match islands.veneer(field) {
+                    Some(v) => (base + v as u64, 0),
+                    None => (value, r.3 as i64),
+                };
+                let at = islands.map(field);
+                reach &= arch::patch(&mut buf[at..], r.1 as u32, value, addend, base + at as u64);
             }
         };
-        // Resolved continuation and branch target of each hot piece; its
-        // helpers share them.
-        let hot_targets: Vec<(usize, usize)> = hot
-            .iter()
-            .zip(&code_at)
-            .map(|(p, &at)| (resolve(p.cont, at + p.len()), resolve(p.jump, at + p.len())))
-            .collect();
+        // (In plain loops, as `jobs` gives them: its chain costs.)
         for (k, p) in hot.iter().enumerate() {
             if p.raw != 0 {
                 continue;
@@ -10948,6 +11283,7 @@ impl JitCode {
                 emit(p.stencil, p.len(), at, p, resolve(p.cont, at + p.len()), 0, None);
             }
         }
+        reach &= islands.write(buf);
         // A branch out of reach: the code is dropped. (The shapes it gives
         // objects stay pinned, as code compiled and dropped leaves them.)
         if !reach {
@@ -10957,10 +11293,11 @@ impl JitCode {
         if prefix > 0 {
             for (p, &at) in hot.iter().zip(&hot_at) {
                 let name = if p.raw != 0 { "direct_call" } else { p.stencil.stencil().name };
+                let at = islands.map(at);
                 arch::count_prefix(&mut buf[at..at + prefix], piece_counter(name, p.len()));
             }
         }
-
+        let entry_at = islands.map(entry_at);
         mem.seal();
         JIT_HOT_BYTES.fetch_add(main_len as u64, std::sync::atomic::Ordering::Relaxed);
         JIT_OOL_BYTES.fetch_add(ool_len as u64, std::sync::atomic::Ordering::Relaxed);
@@ -10974,6 +11311,7 @@ impl JitCode {
             mem,
             entry: entry_at,
             main_len,
+            main_end: islands.map(main_len),
             ool_len,
             exit_len,
             len,
@@ -11048,7 +11386,7 @@ impl JitCode {
 
     /// The hot machine code, for inspection.
     pub fn main_code(&self) -> &[u8] {
-        &self.code()[..self.main_len]
+        &self.code()[..self.main_end]
     }
 
     /// All its machine code: hot, cold and wrappers.
@@ -17554,9 +17892,6 @@ impl JitFunction {
         // Field types read while lowering and compiling are this function's.
         let _compiling = Compiling::of(self.vm.as_ref().expect("a VM function").root);
         self.used.set(true);
-        if self.too_large {
-            return None;
-        }
         {
             let vm = self.vm.as_mut().expect("a VM function");
             vm.late.0 += u32::from(vm.spent && pc == 0);
@@ -17569,8 +17904,9 @@ impl JitFunction {
             {
                 return fits_stack(found, regs, stack_end);
             }
+            // (A function too large has no versions: not on the path above.)
             let vm = self.vm.as_mut().unwrap();
-            if vm.no_entry.contains(&pc) {
+            if self.too_large || vm.no_entry.contains(&pc) {
                 return None;
             }
             // Out of compilations: the versions there are still run, unless
@@ -19963,11 +20299,10 @@ mod tests {
         assert!(Props::default().is_empty() && !packed.is_empty());
     }
 
-    /// Code too large for its branches to reach across ([`code_limit`];
-    /// on arm64, a hot `b.cond` to its exit past 1 MiB: a constructor of
-    /// 50,000 property stores panicked there) isn't compiled: the function
-    /// runs interpreted, to the same result, and isn't compiled again.
-    /// Under a limit lowered for this thread, as small as any code.
+    /// Code too large for its branches to reach across, even through
+    /// veneers ([`code_limit`], 128 MiB on arm64), isn't compiled: the
+    /// function runs interpreted, to the same result, and isn't compiled
+    /// again. Under a limit lowered for this thread, as small as any code.
     #[test]
     fn code_past_the_branch_reach_runs_interpreted() {
         let src = "function f(o, n) {
@@ -19996,6 +20331,87 @@ mod tests {
         assert_eq!(w, v);
         assert!(v.is_some());
         assert!(too_large && versions == 0 && compiles == 1, "{too_large} {versions} {compiles}");
+    }
+
+    /// Islands put a veneer within reach of each short branch far from its
+    /// target, and leave the others in reach: under a reach of 1 KiB, code
+    /// of 16-byte pieces, each with a branch to the end and one to the
+    /// piece after the next. Code within the reach gets none.
+    #[test]
+    fn islands_keep_short_branches_in_reach() {
+        let reach = 1024;
+        SHORT_REACH.set(Some(reach));
+        let len = 64 << 10;
+        let starts: Vec<usize> = (0..len).step_by(16).collect();
+        let branches: Vec<(usize, usize)> =
+            starts.iter().flat_map(|&s| [(s + 4, len - 16), (s + 8, (s + 32).min(len - 16))]).collect();
+        assert_eq!(Islands::plan(reach, &starts, &branches).extra(), 0);
+        let isl = Islands::plan(len, &starts, &branches);
+        SHORT_REACH.set(None);
+        assert!(isl.extra() > 0 && isl.veneers() >= len / 16 - reach / 16);
+        for &(f, t) in &branches {
+            let to = isl.veneer(f).unwrap_or_else(|| isl.map(t));
+            assert!(isl.map(f).abs_diff(to) < reach, "{f} -> {t}: {} -> {to}", isl.map(f));
+        }
+        for (i, ts) in isl.targets.iter().enumerate() {
+            let at = isl.start(i);
+            assert!(at.is_multiple_of(arch::CODE_ALIGN) && isl.map(isl.at[i]) == at + Islands::size(ts.len()));
+            for &t in ts {
+                assert!((at + arch::JUMP_LEN).abs_diff(isl.map(t)) < 1 << 27);
+            }
+        }
+        assert!(starts.windows(2).all(|w| isl.map(w[0]) + 16 <= isl.map(w[1])));
+    }
+
+    /// Code larger than its short branches reach runs compiled, through
+    /// veneers (arm64: `b.cond` and `cbz` to exits, helpers, direct calls'
+    /// cold parts, a pattern's failure piece), to the same results as
+    /// without: under a reach lowered to 256 bytes for this thread, islands
+    /// in nearly every gap between pieces. (No short branches on x86-64:
+    /// the same code there.)
+    #[test]
+    fn code_with_islands_runs_compiled() {
+        let src = "function h(x) { return x * 2 + 1; }
+            function f(o, n) {
+                var s = 0;
+                for (var i = 0; i < n; i++) {
+                    o.a = i; o.b = h(i);
+                    s += o.a * o.b;
+                    if (o.a % 7 == 3) s += /a+b[cd]*e/.test('xx' + 'a'.repeat(i % 5) + 'bdde') ? 1 : 0;
+                }
+                return s;
+            }
+            var t = 0;
+            for (var k = 0; k < 60; k++) t += f({a: 0, b: 0}, 100 + k);
+            for (var k = 0; k < 5; k++) t += f({b: 0.5, a: 0, c: 1}, 50 + k);
+            t += f({a: 0, b: 0}, 70000);
+            t";
+        let m = crate::js::compile(src).unwrap();
+        let run = |reach: Option<usize>| {
+            SHORT_REACH.set(reach);
+            VENEERS.set(0);
+            let mut vm = crate::vm::Vm::new();
+            vm.set_tier_back_edges(1);
+            let v = vm.run_raw(&m).unwrap().as_number();
+            SHORT_REACH.set(None);
+            let code = vm.codes.iter().find(|c| c.name == "f").unwrap();
+            let jit = code.jit.borrow();
+            let f = jit.as_ref().expect("f prepared for the JIT");
+            // Its bytes: hot, out-of-line (veneers included) and exits, all
+            // but the alignment before the cold part and the wrappers.
+            for (_, c) in f.versions.values().flatten() {
+                let parts = c.main_len + c.ool_len + c.exit_len;
+                assert!(parts <= c.len && c.len < parts + 2 * arch::CODE_ALIGN, "{parts} of {}", c.len);
+                assert!(c.main_len <= c.main_end && c.main_code().len() == c.main_end);
+            }
+            (v, f.too_large, f.versions.values().map(Vec::len).sum::<usize>(), VENEERS.get())
+        };
+        let (v, too_large, versions, veneers) = run(None);
+        assert!(v.is_some() && !too_large && versions > 0 && veneers == 0);
+        let (w, too_large, versions, veneers) = run(Some(256));
+        assert_eq!(w, v);
+        assert!(!too_large && versions > 0, "f not compiled");
+        assert_eq!(veneers > 0, cfg!(target_arch = "aarch64"), "{veneers} veneers");
     }
 
     /// A pc-relative field out of its reach is told, not patched with a

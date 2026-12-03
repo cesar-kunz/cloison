@@ -8492,6 +8492,7 @@ fn acc_liveness(insns: &[Insn], reach: &[bool]) -> (Vec<bool>, Vec<bool>) {
                 | Op::LdaHole
                 | Op::GetNamed
                 | Op::LdaGlobal
+                | Op::LdaUpvalue
                 | Op::Call
                 | Op::CallUndefined
                 | Op::Construct
@@ -11508,6 +11509,10 @@ pub struct JitStats {
     /// Every compilation of a VM function, repeats and retired ones
     /// included: what tells a call site its callee compiled again.
     pub compilations: u32,
+    /// Entries (in a VM) that found no compiled code to run
+    /// (`VmRun::NotCompiled`), left to the interpreter: refused, out of
+    /// compilations with no version that fits, or short of native stack.
+    pub refused: u32,
 }
 
 /// When to tier up from the interpreter. The default: 1000 loop back edges
@@ -11929,8 +11934,18 @@ struct VmState {
     property_exits: HashMap<(usize, usize), u32>,
     callee_exits: HashMap<(usize, usize), u32>,
     /// Exits through a bail per entry; past [`MAX_BAIL_EXITS`] the entry is
-    /// left to the interpreter.
+    /// left to the interpreter. Those in an inlined frame count instead
+    /// per call site (its parent's code and the call's offset) and
+    /// instruction of the callee (code, bytecode offset), with the
+    /// `entries` at the last: [`MAX_INLINE_BAILS`] of them, each within
+    /// [`INLINE_BAIL_WINDOW`] entries of the one before, and the site goes
+    /// into `no_inline`, not inlined anymore.
     bail_exits: HashMap<usize, u32>,
+    inline_bails: HashMap<(usize, usize, usize, usize), (u32, u32)>,
+    no_inline: HashSet<(usize, usize)>,
+    /// Entries into compiled code (`vm_prepare_fast`, `vm_prepare`),
+    /// wrapping.
+    entries: u32,
     /// Out of compilations (`spent`): call entries since, and those that
     /// failed, exiting or fitting no version (see `JitFunction::late_miss`).
     spent: bool,
@@ -11994,6 +12009,12 @@ impl VmState {
         max_compiles(self.root_len) + self.extra
     }
 
+    /// Whether the call at `pc` of `code` is no longer inlined: its
+    /// callee's inlined frame bailed there too often (see `vm_finish`).
+    fn uninlined(&self, code: *const crate::vm::Code, pc: usize) -> bool {
+        self.no_inline.contains(&(code as usize, pc))
+    }
+
     /// For compiling warm code, its heat's address; 0 when hot.
     fn heat_addr(&self) -> u64 {
         match self.tier {
@@ -12054,6 +12075,11 @@ const MAX_PROPERTY_EXITS: u32 = 4;
 /// and compiled code goes on (`Insn::soft`), short of giving it up.
 const SOFT_EXITS: u32 = 1;
 const MAX_BAIL_EXITS: u32 = 3;
+/// Bails at one instruction of a callee's inlined frame after which the
+/// call site it was inlined at isn't inlined anymore, if each came within
+/// [`INLINE_BAIL_WINDOW`] entries of the one before (see `vm_finish`).
+const MAX_INLINE_BAILS: u32 = 3;
+const INLINE_BAIL_WINDOW: u32 = 64;
 /// See `vm_finish`.
 const MAX_LATE_EXITS: u32 = 16;
 /// A loop entry refused counts as this many calls towards a regrant (see
@@ -12107,7 +12133,9 @@ struct InlineFrame {
     /// Where its registers start, in registers from the compiled frame's.
     base: usize,
     parent: usize,
-    /// Where the parent resumes after the call, in its bytecode.
+    /// The call (or accessor's access) in the parent that it was inlined
+    /// for, and where the parent resumes after it, in its bytecode.
+    call_pc: usize,
     ret_pc: usize,
     /// The call's arguments: the first one's register (renamed into the
     /// compiled frame) and their count, for the callee's `arguments`.
@@ -13174,6 +13202,7 @@ fn lower_frames(state: &mut VmState, epoch: u32) -> Lowered {
                 func: std::ptr::null_mut(),
                 base: 0,
                 parent: 0,
+                call_pc: 0,
                 ret_pc: 0,
                 args: (0, 0),
                 extra: 0,
@@ -15613,6 +15642,7 @@ impl Lowering<'_> {
                             if self.state.tier != Tier::Warm
                                 && self.out.frames.len() < 255
                                 && (depth < MAX_INLINE_DEPTH || self.small_leaf(fo))
+                                && !self.state.uninlined(f.code, i.pc)
                                 && !self.nullable_this(&c, fo)
                                 && self.inlinable(frame, fo, n as usize)
                             {
@@ -16378,6 +16408,7 @@ impl Lowering<'_> {
         if (depth >= MAX_INLINE_DEPTH && !self.small_leaf(ic.holder) && !self.trampoline(ic.holder))
             || self.out.frames.len() >= 255
             || self.state.callee_exits.get(&(f.code as usize, i.pc)).is_some_and(|&n| n >= MAX_PROPERTY_EXITS)
+            || self.state.uninlined(f.code, i.pc)
         {
             return None;
         }
@@ -17450,6 +17481,7 @@ impl Lowering<'_> {
             let fo = as_object(fv);
             self.call_in_loop = self.in_loop(f.code, i.pc);
             let inline = !(depth >= MAX_INLINE_DEPTH && !self.small_leaf(fo)
+                || self.state.uninlined(f.code, i.pc)
                 || self.forwards(Obj::from_ptr(fo).code())
                 || !self.inlinable(frame, fo, 0));
             if !inline && (f.extra as usize) < ACCESSOR_EXTRA {
@@ -17799,6 +17831,7 @@ impl Lowering<'_> {
             func: if by_code { std::ptr::null_mut() } else { fo },
             base,
             parent: frame,
+            call_pc: i.pc,
             ret_pc: i.pc + i.op.size(),
             args: (i.reg2 + u8::from(i.op == Op::Call), i.imm as u8),
             extra,
@@ -18028,6 +18061,9 @@ impl JitFunction {
             property_exits: HashMap::default(),
             callee_exits: HashMap::default(),
             bail_exits: HashMap::default(),
+            inline_bails: HashMap::default(),
+            no_inline: HashSet::default(),
+            entries: 0,
             spent: false,
             late: (0, 0),
             bails: 0,
@@ -18083,6 +18119,7 @@ impl JitFunction {
         {
             let vm = self.vm.as_mut().expect("a VM function");
             vm.late.0 += u32::from(vm.spent && pc == 0);
+            vm.entries = vm.entries.wrapping_add(1);
             // The common case, entering at every call: nothing to redo, and
             // a version that fits the live values, found without allocating.
             if !vm.dirty
@@ -18438,6 +18475,9 @@ impl JitFunction {
         let vs = self.fits.borrow().get(&pc).cloned()?;
         let found = fits_stack(unsafe { self.fitting_of(&vs, acc, regs) }?, regs, stack_end)?;
         self.used.set(true);
+        if let Some(vm) = self.vm.as_mut() {
+            vm.entries = vm.entries.wrapping_add(1);
+        }
         if pc != 0 {
             self.stats.osr_entries += 1;
         }
@@ -18771,6 +18811,40 @@ impl JitFunction {
                 vm.bails += 1;
                 if !vm.bails.is_power_of_two() {
                     vm.dirty = was_dirty;
+                }
+            }
+            // In an inlined frame: counted per call site and instruction,
+            // not toward the entry. At `MAX_INLINE_BAILS` in a row, each
+            // within `INLINE_BAIL_WINDOW` entries of the one before, the
+            // site is given up, its callee called, lowered again at once.
+            // (jsnes's `onFrame` inlined the headless canvas's
+            // `function() { fold(id + 1, arguments) }`, which left at its
+            // `arguments` at each call: after three such bails its loop was
+            // refused for good, 485k entries.) Per instruction, so that
+            // calls that hadn't run yet, each leaving once and compiled
+            // after, don't give up the site; in a row, so that a rare path
+            // doesn't: the callee called would leave there too, and after
+            // a few exits be called through the runtime (a two-line `add`
+            // whose rare branch left once every 6M calls ran 10 times
+            // slower so). Each site is given up once, and the sites are
+            // those of the function and what it inlines: bounded. Out of
+            // compilations (no lowering comes), or still bailing from a
+            // site given up, the entry counts it. (The cases of a
+            // polymorphic call share its site: all of them are given up.)
+            if frame != 0 && !out_of_compiles {
+                let f = snap.frames[frame];
+                let site = (snap.frames[f.parent].code as usize, f.call_pc);
+                let entries = vm.entries;
+                let (n, last) =
+                    vm.inline_bails.entry((site.0, site.1, f.code as usize, exit_pc)).or_insert((0, entries));
+                *n = if entries.wrapping_sub(*last) <= INLINE_BAIL_WINDOW { *n + 1 } else { 1 };
+                *last = entries;
+                if *n < MAX_INLINE_BAILS {
+                    return (frame, exit_pc);
+                }
+                if vm.no_inline.insert(site) {
+                    vm.dirty = true;
+                    return (frame, exit_pc);
                 }
             }
             let n = vm.bail_exits.entry(pc).or_insert(0);
@@ -19360,9 +19434,12 @@ unsafe fn vm_prepare_entry(
             Some((code, frame)) => VmRun::Exit(unsafe { materialize(vm, regs, &code, frame, pc, acc) }),
             None => {
                 // Refused for good: calls stop trying (`run_new_frame`).
+                let mut jit = code.jit.borrow_mut();
+                let f = jit.as_mut().unwrap();
+                f.stats.refused += 1;
                 let field_epoch = vm.field_epoch.wrapping_add(code.field_deps.get());
                 let epochs = (vm.jit_proto_epoch(), field_epoch);
-                if pc == 0 && code.jit.borrow().as_ref().unwrap().never_entered(epochs) {
+                if pc == 0 && f.never_entered(epochs) {
                     code.calls_interpret.set(true);
                 }
                 VmRun::NotCompiled
@@ -20229,6 +20306,8 @@ pub fn census(vm: &crate::vm::Vm) -> (Vec<(&'static str, usize)>, Vec<(&'static 
                 + map(&v.property_exits)
                 + map(&v.callee_exits)
                 + map(&v.bail_exits)
+                + map(&v.inline_bails)
+                + set(&v.no_inline)
                 + set(&v.no_entry)
                 + vec(&v.int_upvalues)
                 + size_of::<VmState>();

@@ -224,8 +224,8 @@ pub(crate) fn install(vm: &mut Vm) {
         let f = vm.get_atom_b(object_value(g.ptr()), a).unwrap().take();
         vm.add_property_with(number, a, f, DONT_ENUM);
     }
-    // A function's `caller` and `arguments`: accessors that throw (as
-    // strict functions' do; sloppy ones' don't exist here).
+    // A function's `caller` and `arguments`: accessors that throw, but
+    // for a sloppy function's `caller` (see `legacy_caller_of`).
     let thrower = vm.native_function("", throw_type_error, 0, any, false);
     vm.thrower = thrower.ptr();
     // (%ThrowTypeError% is frozen.)
@@ -2428,6 +2428,97 @@ fn throw_type_error(_: &mut Vm, _: Value, _: Args<'_>) -> Result<Value> {
     Err(Error::type_error(
         "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
     ))
+}
+
+/// Whether `pair` is `Function.prototype`'s `caller` accessor and `this`
+/// a sloppy ordinary function: the legacy `f.caller` of the functions
+/// that may have one.
+///
+/// ECMA-262's 17.1 (Forbidden Extensions) lets an implementation give a
+/// non-strict function a `caller` that is never a strict function, and
+/// test262 requires `Function.prototype`'s `caller` and `arguments`
+/// accessors, its 10.2.4 AddRestrictedFunctionProperties, to be
+/// %ThrowTypeError%. The engines follow the proposal "Legacy reflection
+/// features for functions" (claudepache/es-legacy-function-reflection on
+/// GitHub): a `caller` getter on `Function.prototype` for the functions it
+/// allows (non-strict, with a [[Construct]], of the realm: here an
+/// ordinary function whose `Function.prototype` is this realm's), which
+/// throws for the others, and a setter that does nothing. So `f.caller`
+/// gets and sets as theirs do, while the accessors stay %ThrowTypeError%
+/// for every other receiver, and when called themselves. (Not
+/// `f.arguments`, which still throws: the arguments a frame was called
+/// with stay in its caller's registers only until compiled code that
+/// inlined it exits, see `jit::materialize`, and a frame doesn't say
+/// whether it was.)
+///
+/// (By its pair, for the paths that found the accessor in a slot:
+/// `Vm::call_getter` and `Vm::call_setter`. The others found it as an own
+/// property: [`legacy_caller_at`].)
+#[cold]
+#[inline(never)]
+pub(crate) fn legacy_caller_of(vm: &mut Vm, pair: Value, this: Value) -> bool {
+    if !legacy_caller_allowed(vm, this) {
+        return false;
+    }
+    let fp = vm.function_prototype_obj();
+    let a = vm.intern_name("caller");
+    fp.shape().live().lookup(a).is_some_and(|slot| vm.is_accessor(fp, slot) && fp.field(slot) == pair)
+}
+
+/// [`legacy_caller_of`] for an accessor found as `holder`'s own property
+/// `key`: through `Vm::call_getter_at` and `Vm::call_setter_at`, the
+/// [[Get]] and [[Set]] that read descriptors (`Reflect.get`,
+/// `Reflect.set`, `super.caller`, a proxy's target's).
+#[cold]
+#[inline(never)]
+pub(crate) fn legacy_caller_at(vm: &mut Vm, holder: Obj, key: crate::vm::Key, this: Value) -> bool {
+    legacy_caller_allowed(vm, this)
+        && holder == vm.function_prototype_obj()
+        && key == crate::vm::Key::Name(vm.intern_name("caller"))
+}
+
+/// Whether `this` is a function that may have a legacy `caller`: an
+/// ordinary sloppy function of the current realm, the accessor's (see
+/// [`legacy_caller_of`]; the proposal's
+/// IsAllowedReceiverFunctionForCallerAndArguments, step 3).
+fn legacy_caller_allowed(vm: &Vm, this: Value) -> bool {
+    if !crate::props::is_object(this) {
+        return false;
+    }
+    let f = Obj::of(this);
+    if f.class() != Class::Function {
+        return false;
+    }
+    // (Kind 0: an ordinary function, not an arrow, a method, a class, a
+    // generator nor an async function.)
+    let code = f.code().live();
+    !code.strict && code.kind == 0 && in_current_realm(vm, code)
+}
+
+/// Whether code `code` is the current realm's.
+fn in_current_realm(vm: &Vm, code: &crate::vm::Code) -> bool {
+    vm.realms_empty() || code.realm == vm.realm
+}
+
+/// `f.caller` of a function [`legacy_caller_of`] allows: the function that
+/// called its innermost frame running (through a native's call too, as
+/// the engines do), if non-strict and neither a generator nor an async
+/// function, and of the current realm (the proposal's get
+/// Function.prototype.caller, steps 12 and 13); else null. Null too where
+/// the frames can't tell, which 17.1
+/// allows: a frame compiled code called, or a read of `f.caller` from
+/// compiled code (see `interp::active_frame_of`).
+#[cold]
+#[inline(never)]
+pub(crate) fn legacy_caller(vm: &Vm, f: Obj) -> Value {
+    let Some(g) = crate::interp::active_frame_of(vm, f).and_then(crate::interp::calling_function) else {
+        return Value::NULL;
+    };
+    let code = g.code().live();
+    if code.strict || matches!(code.kind, 4..=6) || !in_current_realm(vm, code) {
+        return Value::NULL;
+    }
+    object_value(g.ptr())
 }
 
 fn number_is_integer(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {

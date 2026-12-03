@@ -269,7 +269,7 @@ unsafe fn run(vm: &mut Vm, f: Obj, saved: *mut Value, pc: usize, v: Value) -> Re
             return Err(Error::range_error("Maximum call stack size exceeded"));
         }
         let new = top.add(crate::interp::HEADER);
-        write_frame_header(vm, new, code, std::ptr::null(), std::ptr::null_mut(), 0);
+        write_frame_header(vm, new, code, std::ptr::null(), crate::interp::maker(vm), 0);
         crate::interp::set_frame_function(new, f.ptr());
         for i in 0..n {
             let r = *saved.add(i);

@@ -490,7 +490,7 @@ pub(crate) fn generic_get(vm: &mut Vm, o: Value, key: Key, receiver: Value) -> R
         if let Some(d) = vm.own_property(cur, key) {
             if d.is_accessor() {
                 return match d.get.filter(|g| !g.is_undefined()) {
-                    Some(g) => vm.call_b(g, receiver, &[]).map(Fresh::take),
+                    Some(g) => vm.call_getter_at(g, cur, key, receiver),
                     None => Ok(Value::UNDEFINED),
                 };
             }
@@ -539,7 +539,7 @@ pub(crate) fn generic_set(vm: &mut Vm, o: Value, key: Key, v: Value, receiver: V
     match found {
         Some(d) if d.is_accessor() => match d.set.filter(|s| !s.is_undefined()) {
             Some(s) => {
-                vm.call_b(s, receiver, &[v])?.take();
+                vm.call_setter_at(s, cur, key, receiver, v)?;
                 Ok(true)
             }
             None => Ok(false),

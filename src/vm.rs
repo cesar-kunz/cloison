@@ -1284,6 +1284,11 @@ pub struct Vm {
     /// The frame that left the interpreter to tier up.
     // gc: rust (a frame's registers, on the VM stack)
     pub(crate) osr_regs: *mut Value,
+    /// The interpreter's frame whose runtime call runs now, if no JS ran
+    /// since it began (see `interp::with_top_acc` and `Vm::run_js`; null
+    /// otherwise), for the legacy `f.caller` (`interp::active_frame_of`).
+    // gc: rust (a frame's registers, on the VM stack)
+    pub(crate) interp_top: *mut Value,
     /// The native stack address below which compiled code makes no more
     /// calls on the native stack (see `interp::native_stack_low`).
     // gc: rust (a native stack address)
@@ -1979,6 +1984,7 @@ impl Vm {
             },
             tier_calls: 0,
             osr_regs: std::ptr::null_mut(),
+            interp_top: std::ptr::null_mut(),
             native_limit: 0,
             redo_call: false,
             conv_redo: false,
@@ -2480,8 +2486,11 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn run_js<R>(&mut self, f: impl FnOnce(&mut Vm) -> R) -> R {
         let was = std::mem::replace(&mut self.holding, false);
+        // (Nor is the interpreter's runtime call running: see
+        // `interp::active_frame_of`.)
+        let top = std::mem::replace(&mut self.interp_top, std::ptr::null_mut());
         let r = f(self);
-        self.holding = was;
+        (self.holding, self.interp_top) = (was, top);
         r
     }
 
@@ -4767,6 +4776,9 @@ impl Vm {
         if g.is_undefined() {
             return Ok(Value::UNDEFINED);
         }
+        if g == object_value(self.thrower) && crate::builtins::legacy_caller_of(self, pair, this) {
+            return Ok(crate::builtins::legacy_caller(self, Obj::of(this)));
+        }
         self.may_keep(this);
         crate::interp::call_function(self, g, this, &[])
     }
@@ -4775,12 +4787,38 @@ impl Vm {
     /// without one: sloppy mode).
     fn call_setter(&mut self, pair: Value, this: Value, value: Value) -> Result<()> {
         let s = unsafe { *Obj::of(pair).elems().add(1) };
+        // (The legacy `f.caller`'s setter does nothing: see
+        // `builtins::legacy_caller_of`.)
+        if s == object_value(self.thrower) && crate::builtins::legacy_caller_of(self, pair, this) {
+            return Ok(());
+        }
         if s.is_undefined() {
             self.store_failed = true;
             return Ok(());
         }
         self.may_keep(this);
         crate::interp::call_function(self, s, this, &[value]).map(|_| ())
+    }
+
+    /// `this.key` through getter `g` (not `undefined`), found as
+    /// `holder`'s own accessor `key`: what every [[Get]] that finds the
+    /// accessor by descriptor, not by slot (`call_getter`), calls it
+    /// through, for the legacy `f.caller` (see
+    /// `builtins::legacy_caller_at`).
+    pub(crate) fn call_getter_at(&mut self, g: Value, holder: Obj, key: Key, this: Value) -> Result<Value> {
+        if g == object_value(self.thrower) && crate::builtins::legacy_caller_at(self, holder, key, this) {
+            return Ok(crate::builtins::legacy_caller(self, Obj::of(this)));
+        }
+        self.call_b(g, this, &[]).map(Fresh::take)
+    }
+
+    /// `this.key = value` through setter `s` (not `undefined`), found as
+    /// `holder`'s own accessor `key`: [`Vm::call_getter_at`]'s [[Set]].
+    pub(crate) fn call_setter_at(&mut self, s: Value, holder: Obj, key: Key, this: Value, value: Value) -> Result<()> {
+        if s == object_value(self.thrower) && crate::builtins::legacy_caller_at(self, holder, key, this) {
+            return Ok(());
+        }
+        self.call_b(s, this, &[value]).map(|_| ())
     }
 
     /// `this` of a getter or setter about to run: if a mapped `arguments`

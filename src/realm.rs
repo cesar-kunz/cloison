@@ -131,6 +131,7 @@ impl Field for *const Code {}
 impl Field for i32 {}
 impl Field for bool {}
 impl Field for u8 {}
+impl Field for (u32, u32) {}
 impl Field for Option<u32> {}
 impl Field for (*const Shape, *const Shape) {
     fn shapes(&self, out: &mut Vec<*const Shape>) {
@@ -283,6 +284,7 @@ realm_fields! {
     strict_arguments_shape: *const Shape = NO_SHAPE => strict_arguments_shape;
     regexp_proto_shape: *const Shape = NO_SHAPE => regexp_proto_shape;
     regexp_slots: [i32; crate::vm::REGEXP_FNS] = [0; crate::vm::REGEXP_FNS] => regexp_slots;
+    regexp_relied: (u32, u32) = (0, 0) => regexp_relied;
     regexp_species_shapes: (*const Shape, *const Shape) = (NO_SHAPE, NO_SHAPE) => regexp_species_shapes;
     regexp_species_slots: [i32; 2] = [0; 2] => regexp_species_slots;
     regexp_species_getter: Value = Value::UNDEFINED => regexp_species_getter;

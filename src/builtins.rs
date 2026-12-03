@@ -3457,7 +3457,7 @@ fn string_match_all(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
         new_regexp(vm, &p, "g")?.root(&sc).v()
     };
     // (After the receiver's conversion, see `fast_after_conversions`.)
-    if converts(this, pattern) && !fast_after_conversions(vm, rv, 1, made)? {
+    if rechecks(this, made) && !fast_after_conversions(vm, rv, 1, made)? {
         let input = sc.root(this_string(vm, this, &s)).v();
         return generic_after_conversions(vm, rv, 1, made, input, Value::UNDEFINED);
     }
@@ -3520,19 +3520,26 @@ fn match_fast(vm: &mut Vm, this: Value, a: &[Value]) -> Result<Value> {
     {
         let sc = Scope::new(vm);
         let _held = sc.roots([rv.peek(), input]);
-        if converts(this, arg(a, 0)) && !fast_after_conversions(vm, rv.peek(), 0, made)? {
+        if rechecks(this, made) && !fast_after_conversions(vm, rv.peek(), 0, made)? {
             return generic_after_conversions(vm, rv.peek(), 0, made, input, Value::UNDEFINED);
         }
         match_with(vm, &s, rv.peek(), input).map(Fresh::take)
     }
 }
 
-/// Whether a String method's conversion of `this` or of a string
-/// `pattern` may have run user code (an object's `toString`), which may
-/// have changed what [`fast_after_conversions`] checks.
+/// Whether `match`, `matchAll` or `search` must check its RegExp with
+/// [`fast_after_conversions`]: the conversion of an object `this` may
+/// have run user code, which may have changed what it checks; and a
+/// RegExp `made` of a string pattern (of an object one too, converted)
+/// isn't checked before: those methods create it and
+/// Invoke(rx, @@match / @@matchAll / @@search, « S ») (22.1.3.13 step 5,
+/// 22.1.3.14 step 5, 22.1.3.21 step 5), which must observe a
+/// `RegExp.prototype` changed (its `Symbol.<k>` method, `exec`, the
+/// flags' getters). (The check is a few loads while `RegExp.prototype`
+/// keeps its shape, see [`pristine_for`].)
 #[inline(always)]
-fn converts(this: Value, pattern: Value) -> bool {
-    crate::props::is_object(this) || crate::props::is_object(pattern) && regexp_of(pattern).is_none()
+fn rechecks(this: Value, made: bool) -> bool {
+    made || crate::props::is_object(this)
 }
 
 /// Whether RegExp `rv`, which a String method's `Symbol.<k>` (`k` as
@@ -3542,6 +3549,7 @@ fn converts(this: Value, pattern: Value) -> bool {
 /// `split` of the species, see [`copies`]) come after them. `made`: the
 /// method's own RegExp, of a string pattern, which Invoke's lookup of
 /// `Symbol.<k>` must find the builtin method too.
+#[inline(always)]
 fn fast_after_conversions(vm: &mut Vm, rv: Value, k: usize, made: bool) -> Result<bool> {
     let fast = if made {
         pristine_for(vm, rv, Some(k))?
@@ -3643,7 +3651,7 @@ fn search_fast(vm: &mut Vm, this: Value, a: &[Value]) -> Result<Value> {
     let made = regexp_of(arg(a, 0)).is_none();
     let sc_rv = Scope::new(vm);
     let rv = as_regexp(vm, arg(&a, 0))?.root(&sc_rv);
-    if converts(this, arg(a, 0)) && !fast_after_conversions(vm, rv.peek(), 3, made)? {
+    if rechecks(this, made) && !fast_after_conversions(vm, rv.peek(), 3, made)? {
         let input = sc_rv.root(this_string(vm, this, &s)).v();
         return generic_after_conversions(vm, rv.peek(), 3, made, input, Value::UNDEFINED);
     }
@@ -4245,26 +4253,59 @@ pub(crate) fn pristine(vm: &mut Vm, rx: Value) -> Result<bool> {
 
 /// [`pristine`], and its `Symbol.<k>` method (`regexp_fns[1 + k]`) the
 /// builtin one too. Quick for a RegExp of the usual shape while
-/// `RegExp.prototype` keeps the shape it had when its methods were last
-/// found the builtin ones (the slots then read where they were).
+/// `RegExp.prototype` keeps the shape it had when its methods and
+/// getters were last all found the builtin ones, and the slots they were
+/// in stay relied on (`Vm::relied_slots`) since: a protector of that one
+/// prototype, as `symbol::protector` of all. `RegExp.prototype` is then
+/// a prototype, so that every store to one of its slots asks whether it
+/// is relied on, and storing another value in one (redefining an
+/// accessor stores a new getter-setter pair) moves `jit_proto_epoch`
+/// (which clears them). A change to another prototype costs nothing
+/// here.
 #[inline(always)]
 fn pristine_for(vm: &mut Vm, rx: Value, k: Option<usize>) -> Result<bool> {
     if !is_class(rx, Class::RegExp) {
         return Ok(false);
     }
-    unsafe {
-        let rp = vm.regexp_prototype;
-        if Obj::of(rx).shape() == vm.regexp_shapes.1 && Obj::from_ptr(rp).shape() == vm.regexp_proto_shape {
-            let at = |i: usize| *Object::slot(rp, vm.regexp_slots[i]);
-            let ok = |i: usize| at(i) == object_value(vm.regexp_fns[i]);
-            // (An accessor's slot holds its getter-setter pair.)
-            let getter_ok = |i: usize| *(*as_object(at(i))).elems.get() == object_value(vm.regexp_fns[i]);
-            return Ok(ok(0)
-                && k.is_none_or(|k| ok(1 + k) && (!copies(k) || ok(1)))
-                && (6..crate::vm::REGEXP_FNS).all(getter_ok));
+    if Obj::of(rx).shape() == vm.regexp_shapes.1 {
+        // SAFETY: the current realm's `RegExp.prototype`, a live object.
+        let rp = unsafe { Obj::from_ptr(vm.regexp_prototype) };
+        if rp.shape() == vm.regexp_proto_shape
+            && (vm.regexp_relied.0 == vm.jit_proto_epoch() || pristine_again(vm, rp, k))
+        {
+            return Ok(true);
         }
     }
     pristine_slow(vm, rx, k)
+}
+
+/// After `jit_proto_epoch` moved, which cleared the relied slots (any
+/// relied prototype's change, or code dropped), whether
+/// `RegExp.prototype`, of the shape [`pristine_slow`] last noted, still
+/// has the builtins `pristine_for(k)` needs in the slots it noted: the
+/// answer, without a lookup. Those slots are relied on again (all the
+/// builtins found in them) only after a number of such checks: a loop
+/// that changes a prototype each time around, as a delete from one,
+/// clears them each time.
+#[cold]
+#[inline(never)]
+fn pristine_again(vm: &mut Vm, rp: Obj, k: Option<usize>) -> bool {
+    // SAFETY: the slots `regexp_slots` locates are `rp`'s (of its shape
+    // then, which it still has), and an accessor's slot holds its
+    // getter-setter pair (from 6 on).
+    let at = |i: usize| unsafe { Object::slot(rp.ptr(), vm.regexp_slots[i]) };
+    let read = |i: usize| unsafe { if i >= 6 { *Obj::of(*at(i)).elems() } else { *at(i) } };
+    let ok = |i: usize| read(i) == object_value(vm.regexp_fns[i]);
+    if !(ok(0) && k.is_none_or(|k| ok(1 + k) && (!copies(k) || ok(1))) && (6..crate::vm::REGEXP_FNS).all(ok)) {
+        return false;
+    }
+    vm.regexp_relied.1 += 1;
+    if vm.regexp_relied.1 >= 64 && (1..6).all(ok) {
+        let slots: [usize; crate::vm::REGEXP_FNS] = std::array::from_fn(|i| at(i) as usize);
+        vm.relied_slots.extend(slots);
+        vm.regexp_relied = (vm.jit_proto_epoch(), 0);
+    }
+    true
 }
 
 /// Whether `Symbol.<k>` (`matchAll`, `split`) makes a copy of the
@@ -4303,18 +4344,24 @@ fn pristine_slow(vm: &mut Vm, rx: Value, k: Option<usize>) -> Result<bool> {
     if !(found(vm, 0) && k.is_none_or(|k| method(vm, k)) && (6..crate::vm::REGEXP_FNS).all(|i| found(vm, i))) {
         return Ok(false);
     }
-    // (Where the prototype's are, for the next time.)
-    let rp = vm.regexp_prototype;
-    let s = unsafe { Obj::from_ptr(rp) }.shape().live();
+    // (The prototype's all the builtins: relied on, for the next time.)
+    let rp = unsafe { Obj::from_ptr(vm.regexp_prototype) };
+    if crate::proxy::is_proxy(vm, rp) {
+        return Ok(true);
+    }
+    vm.make_prototype(rp);
+    let s = rp.shape().live();
     let mut slots = [0; crate::vm::REGEXP_FNS];
     for (i, slot) in slots.iter_mut().enumerate() {
         match s.lookup(vm.regexp_atoms[i]) {
-            Some(j) if builtin(vm, unsafe { Obj::from_ptr(rp) }, j, i) => *slot = s.location(j),
+            Some(j) if builtin(vm, rp, j, i) => *slot = s.location(j),
             _ => return Ok(true),
         }
     }
+    vm.relied_slots.extend(slots.iter().map(|&j| unsafe { Object::slot(rp.ptr(), j) } as usize));
     vm.regexp_slots = slots;
-    vm.regexp_proto_shape = unsafe { Obj::from_ptr(rp) }.shape();
+    vm.regexp_proto_shape = rp.shape();
+    vm.regexp_relied = (vm.jit_proto_epoch(), 0);
     Ok(true)
 }
 

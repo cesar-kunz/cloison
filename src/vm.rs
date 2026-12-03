@@ -1593,12 +1593,16 @@ pub struct Vm {
     /// Their keys: `exec`, `Symbol.match`, … (as `regexp_fns`).
     // gc: fixed (interned as the VM is made, before `atoms_fixed`: never pruned)
     pub(crate) regexp_atoms: [Atom; REGEXP_FNS],
-    /// `RegExp.prototype`'s shape when `regexp_fns` were last found its
-    /// properties, and their slots' locations there (see
-    /// `builtins::pristine`).
+    /// `RegExp.prototype`'s shape when `regexp_fns` were last all found
+    /// its properties, their slots' locations there (as `regexp_fns`),
+    /// and `jit_proto_epoch` when those slots were last put in
+    /// `relied_slots` (which only a move of it clears), with the checks
+    /// passed since they were cleared (see `builtins::pristine`). The
+    /// current realm's.
     // gc: realm
     pub(crate) regexp_proto_shape: *const crate::object::Shape,
     pub(crate) regexp_slots: [i32; REGEXP_FNS],
+    pub(crate) regexp_relied: (u32, u32),
     /// `RegExp.prototype`'s and `RegExp`'s shapes when the first's
     /// `constructor` and the second's `@@species` were last found the
     /// builtin ones, their slots' locations there and that getter (see
@@ -2049,6 +2053,7 @@ impl Vm {
             regexp_atoms: [Atom(0); REGEXP_FNS],
             regexp_proto_shape: std::ptr::null(),
             regexp_slots: [0; REGEXP_FNS],
+            regexp_relied: (0, 0),
             regexp_species_shapes: (std::ptr::null(), std::ptr::null()),
             regexp_species_slots: [0; 2],
             regexp_species_getter: Value::UNDEFINED,

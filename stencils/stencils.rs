@@ -5573,9 +5573,9 @@ macro_rules! property_location {
             s.acc = *(imm64b() as *const Value);
             next!(s)
         });
-        // target aarch64 set_own_g{}: 25 now 26 the guard (9), `str`, the barrier (15): cell test `tst; b.ne; cbz; tbnz #1`, young `ldrb; tbnz #7`, card mark cold (judged again 2026-10-26, with the write barrier; docs/arm64-targets.md)
+        // target aarch64 set_own_g{}: 25 now 27 the guard (9), `str`, the barrier (15): cell test `tst; b.ne; cbz; tbnz #1`, young `ldrb; tbnz #7`, card mark cold (judged again 2026-10-26, with the write barrier; docs/arm64-targets.md) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
         // target x86_64 set_own_g{},set_own_m: 24 now 27 the guard (7), `mov [rdi+off], r12`, the barrier (16) (`_m`: number store is the fall-through, 13; cell path 34; judged 2026-10-26)
-        // target aarch64 set_own_m: 26 now 27 (judged 2026-10-26)
+        // target aarch64 set_own_m: 26 now 28 (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
         stencil!("set_own_", loc!($loc); |s| {
             let Some(o) = guard_shape(s.tag, get!($loc, s)) else { exit!(s) };
             store_imm(o, s.acc);
@@ -5589,9 +5589,9 @@ macro_rules! property_location {
             barrier(s.tag, payload_cell(p), p.offset(imm() as isize), s.acc);
             next!(s)
         });
-        // target aarch64 set_tr_g{}: 29 now 30 the guard (9), the new shape (3), `str` it, `str` the value, the barrier (15) (judged again 2026-10-26, with the write barrier; docs/arm64-targets.md)
+        // target aarch64 set_tr_g{}: 29 now 31 the guard (9), the new shape (3), `str` it, `str` the value, the barrier (15) (judged again 2026-10-26, with the write barrier; docs/arm64-targets.md) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
         // target x86_64 set_tr_g{},set_tr_m: 26 now 29 the guard (7), new shape (2), `mov [rdi+off], r12`, the barrier (16) (`_m`: number store is the fall-through, 15; cell path 36; judged 2026-10-26)
-        // target aarch64 set_tr_m: 30 now 31 (judged 2026-10-26)
+        // target aarch64 set_tr_m: 30 now 32 (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
         stencil!("set_tr_", loc!($loc); |s| {
             let Some(o) = guard_shape(s.tag, get!($loc, s)) else { exit!(s) };
             set_shape(o, imm64b());
@@ -5903,8 +5903,8 @@ macro_rules! property_location {
             next!(s)
         });
         // target x86_64 set_own_nc_g{},set_own_nc_m: 17 now 21 (the count follows `barrier_asm`'s card mark, 4: the path without it is 17) `mov [rdi+off], r12`, the barrier: `test r12, r14; jnz; cmp r12, 0x20; jb; movabs; ...`, card mark cold (`_m`: number store is the fall-through, 6; cell path 27; judged 2026-10-26)
-        // target aarch64 set_own_nc_g{}: 16 now 21 `str`, the barrier (15): cell test `tst; b.ne; cbz; tbnz #1`, young `ldrb; tbnz #7`, card mark cold (judged 2026-10-26)
-        // target aarch64 set_own_nc_m: 17 now 22 `ldr x8, [x21, #k]`, then as `_g` (judged 2026-10-26)
+        // target aarch64 set_own_nc_g{}: 16 now 22 `str`, the barrier (15): cell test `tst; b.ne; cbz; tbnz #1`, young `ldrb; tbnz #7`, card mark cold (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
+        // target aarch64 set_own_nc_m: 17 now 23 `ldr x8, [x21, #k]`, then as `_g` (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
         stencil!("set_own_nc_", loc!($loc); |s| {
             let o = get!($loc, s).to_bits() as *mut u8;
             store_imm(o, s.acc);
@@ -5912,8 +5912,8 @@ macro_rules! property_location {
             next!(s)
         });
         // target x86_64 set_tr_nc_g{},set_tr_nc_m: 19 now 23 `movabs; mov [rdi], rax; mov [rdi+off], r12`, the barrier (16) (`_m`: number store is the fall-through, 8; cell path 29; judged 2026-10-26)
-        // target aarch64 set_tr_nc_g{}: 20 now 25 shape (3), `str`, `str`, the barrier (15) (judged 2026-10-26)
-        // target aarch64 set_tr_nc_m: 21 now 26 (judged 2026-10-26)
+        // target aarch64 set_tr_nc_g{}: 20 now 26 shape (3), `str`, `str`, the barrier (15) (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
+        // target aarch64 set_tr_nc_m: 21 now 27 (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
         stencil!("set_tr_nc_", loc!($loc); |s| {
             let o = get!($loc, s).to_bits() as *mut u8;
             set_shape(o, imm64b());
@@ -5923,8 +5923,8 @@ macro_rules! property_location {
         });
         // target x86_64 set_oop_nc_g{}: 17 fallthrough 24 `mov rax, [rdi+16]; mov [rax+off], r12`, the barrier in place (15) (number store is the fall-through, 6; cell path 27; judged 2026-10-26)
         // target x86_64 set_oop_nc_m: 18 fallthrough 25 (number store is the fall-through, 7; cell path 28; judged 2026-10-26)
-        // target aarch64 set_oop_nc_g{}: 17 now 26 `ldr x8, [x24, #16]; str`, the barrier on `x8>>4` (props is 8 mod 16: no `sub`), offset only in the cold card mark (judged 2026-10-26)
-        // target aarch64 set_oop_nc_m: 18 now 27 (judged 2026-10-26)
+        // target aarch64 set_oop_nc_g{}: 17 now 27 `ldr x8, [x24, #16]; str`, the barrier on `x8>>4` (props is 8 mod 16: no `sub`), offset only in the cold card mark (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
+        // target aarch64 set_oop_nc_m: 18 now 28 (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
         stencil!("set_oop_nc_", loc!($loc); |s| {
             let p = props(get!($loc, s).to_bits() as *mut u8);
             store_imm(p, s.acc);
@@ -5977,8 +5977,8 @@ macro_rules! property_location {
         });
         // target x86_64 set_tro_nc_g{}: 25 fallthrough 32 room (6: `props` null, its cell's capacity), shape (2), `mov rax, [rdi+16]; mov [rax+imm], r12`, the barrier in place (15) (number store is the fall-through, 12; cell path 35; judged 2026-10-28)
         // target x86_64 set_tro_nc_m: 26 fallthrough 33 (fall-through 13; cell path 36; judged 2026-10-28)
-        // target aarch64 set_tro_nc_g{}: 28 now 29 room (7: `props` null, its cell's capacity), shape (4), `ldr; str`, the barrier (15) (judged 2026-10-28)
-        // target aarch64 set_tro_nc_m: 29 now 30 (judged 2026-10-28)
+        // target aarch64 set_tro_nc_g{}: 28 now 30 room (7: `props` null, its cell's capacity), shape (4), `ldr; str`, the barrier (15) (judged 2026-10-28) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
+        // target aarch64 set_tro_nc_m: 29 now 31 (judged 2026-10-28) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
         set_tro!("set_tro_nc_", $loc, false, true);
         set_tro!("set_tro_n_nc_", $loc, false, false);
         // Elements at `elems`, `elems_len` of them. A hole is `EMPTY` (0).
@@ -6874,7 +6874,7 @@ stencil!("lda_upvalue"; |s| {
     next!(s)
 });
 // target x86_64 sta_upvalue: 22 fallthrough 27 `mov; mov; mov; mov [rax], r12; lea; cmp; jne cont`, the barrier in place (15) (the open upvalue is the fall-through, 10; closed with a cell: 33; judged 2026-10-26)
-// target aarch64 sta_upvalue: 22 now 28 `ldur; ldr; ldr; str; add; cmp; b.ne`, the barrier (15), card mark cold (judged 2026-10-26)
+// target aarch64 sta_upvalue: 22 now 29 `ldur; ldr; ldr; str; add; cmp; b.ne`, the barrier (15), card mark cold (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
 stencil!("sta_upvalue"; |s| {
     let u = upvalue_cell(s.regs);
     store_word((*u).at, s.acc);
@@ -6955,7 +6955,7 @@ stencil!("lda_global_oop"; |s| {
     next!(s)
 });
 // target x86_64 sta_global: 20 fallthrough 24 `movabs; movabs; cmp; jne; mov [rax+off], r12`, the barrier in place (15) (number store is the fall-through, 9; cell path 30; judged 2026-10-26)
-// target aarch64 sta_global: 25 now 26 global (3), `ldr`, shape (3), `cmp`, `b.ne`, `str`, the barrier (15) (judged 2026-10-26)
+// target aarch64 sta_global: 25 now 27 global (3), `ldr`, shape (3), `cmp`, `b.ne`, `str`, the barrier (15) (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
 stencil!("sta_global"; |s| {
     let g = imm64b() as *mut u8;
     if (*header(g)).shape != imm64() {
@@ -6966,7 +6966,7 @@ stencil!("sta_global"; |s| {
     next!(s)
 });
 // target x86_64 sta_global_oop: 21 fallthrough 28 the guard (4), `mov rax, [rax+16]; mov [rax+off], r12`, the barrier in place (15) (number store is the fall-through, 10; cell path 32; judged 2026-10-26)
-// target aarch64 sta_global_oop: 26 now 30 (judged 2026-10-26)
+// target aarch64 sta_global_oop: 26 now 31 (judged 2026-10-26) (one more since `EVAC` joined the barrier's mask on 2026-11-01: `YOUNG | COLOR | EVAC`, 0x8b, is no logical immediate: one `mov` more for it; judged 2026-12-03)
 stencil!("sta_global_oop"; |s| {
     let g = imm64b() as *mut u8;
     if (*header(g)).shape != imm64() {

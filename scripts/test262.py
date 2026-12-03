@@ -30,7 +30,7 @@ def run(c):
     pre=H('assert.js')+H('sta.js')+''.join(H(i) for i in inc if os.path.exists(f'{T}/harness/{i}'))
     with tempfile.NamedTemporaryFile('w',suffix='.js',delete=False) as f: f.write(pre+'\n'+s); n=f.name
     try:
-        r=subprocess.run([CLOISON,'--strict-global-check','--is-html-dda',n],capture_output=True,text=True,timeout=10); ok=r.returncode==0; msg=(r.stderr or r.stdout).strip()[:100]
+        r=subprocess.run([CLOISON,'--strict-global-check','--is-html-dda','--tail-calls',n],capture_output=True,text=True,timeout=10); ok=r.returncode==0; msg=(r.stderr or r.stdout).strip()[:100]
         if r.returncode<0: msg='CRASH '+msg
     except subprocess.TimeoutExpired: ok=False; msg='TIMEOUT'
     os.unlink(n); return p,ok,msg

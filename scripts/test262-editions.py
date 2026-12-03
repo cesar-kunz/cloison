@@ -9,8 +9,9 @@ error, `async` ones must print `Test262:AsyncTestComplete`,
 A module test runs as a module (`--module`),
 the harness a script before it (`--prelude`); every test's file is
 written next to it, where its fixtures are. Every run passes
-`--strict-global-check` and `--is-html-dda` (see src/bin/cloison.rs), and the tests are read
-and written with their line terminators as they are (a CR is a test's).
+`--strict-global-check`, `--is-html-dda` and `--tail-calls` (see
+src/bin/cloison.rs), and the tests are read and written with their line
+terminators as they are (a CR is a test's).
 
 A test's edition is the latest of its features' (ES5 for one with none:
 test262 tags features from ES2015 on, mostly); a feature not in a
@@ -128,7 +129,7 @@ def run_once(src, strict, neg, is_async, test_dir, module=None, flags=()):
         f.write(('"use strict";\n' if strict else '') + src)
     try:
         nb = ['--no-block'] if 'CanBlockIsFalse' in flags else []
-        cmd = [CLOISON, '--strict-global-check', '--is-html-dda'] + nb + (['--prelude', n, '--module', module] if module else [n])
+        cmd = [CLOISON, '--strict-global-check', '--is-html-dda', '--tail-calls'] + nb + (['--prelude', n, '--module', module] if module else [n])
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         out = (r.stderr or '') + (r.stdout or '')
         if r.returncode < 0:

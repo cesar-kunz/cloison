@@ -460,6 +460,153 @@ fn an_is_html_dda_object_emulates_undefined() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "false\nundefined\n");
 }
 
+/// `--tail-calls`: a strict function's call in tail position (ECMA-262
+/// 15.10.1 IsInTailPosition, 15.10.2 HasCallInTailPosition: a `return`'s
+/// call, through `?:`, `&&`, `||`, `,`, a tagged template, an optional
+/// chain, in a block, a loop, a `switch`, a label, a `catch` with no
+/// `finally`, a `finally`) runs in its caller's frame (PrepareForTailCall),
+/// compiled or not: recursion a million deep returns. A callee that makes
+/// `arguments` or a rest parameter finds its arguments in the frame, and a
+/// call of an `eval` that isn't the builtin is a tail call too; a call in a
+/// `try` block, in a `catch` before a `finally` or in sloppy code still
+/// overflows. A compiled callee's `arguments` holds every argument of a
+/// reused frame across collections, even one for a parameter it never
+/// names (CreateUnmappedArgumentsObject, 10.4.4.6: compiled code dropped
+/// it as dead, and it read as a hole). A tail call of an `eval` under a
+/// `with` gets that object as `this`, and a direct `eval` there still
+/// sees the scope (the tail call's operands misplaced the direct eval's).
+/// The same under stress collections, moving cells or with only precise
+/// roots, less deep. Without the flag, a call in tail position is a call.
+#[test]
+fn calls_in_tail_position_reuse_the_frame() {
+    let src = r#"
+        function deep(f) { try { return f(N); } catch (e) { return e.name; } }
+        var out = [];
+        out.push(deep(function self(n) { "use strict"; return n === 0 ? "self" : self(n - 1); }));
+        (function () {
+          "use strict";
+          function even(n) { return n === 0 || odd(n - 1); }
+          function odd(n) { return n !== 0 && even(n - 1); }
+          var o = { m(n) { if (n === 0) return "method"; { return this.m(n - 1); } } };
+          function tag(s, n) { return n === 0 ? "tag" : tag`${n - 1}`; }
+          function opt(n) { return n === 0 ? "chain" : o?.opt(n - 1); }
+          o.opt = opt;
+          function args(n, k) { return n === 0 ? arguments.length + k : args(n - 1, "args"); }
+          function rest(n, ...r) { return n === 0 ? "rest" + r.length : rest(n - 1); }
+          function loops(n) {
+            for (;;) { switch (n) { case 0: return "loops"; default: l: while (true) { return loops(n - 1); } } }
+          }
+          function caught(n) { try { throw n; } catch (e) { return n === 0 ? "catch" : caught(n - 1); } }
+          function fin(n) { try { } finally { return n === 0 ? "finally" : fin(n - 1); } }
+          function viaEval(n) { return n === 0 ? "eval" : eval(n - 1); }
+          function inTry(n) { try { return n === 0 ? "try" : inTry(n - 1); } finally { } }
+          function beforeFinally(n) {
+            try { throw n; } catch (e) { return n === 0 ? "catch2" : beforeFinally(n - 1); } finally { }
+          }
+          out.push(deep(even), deep(o.m.bind(o)), deep(function (n) { return tag(null, n); }), deep(opt));
+          out.push(deep(args), deep(rest), deep(loops), deep(caught), deep(fin));
+          var builtin = globalThis.eval;
+          globalThis.eval = viaEval;
+          out.push(deep(viaEval));
+          globalThis.eval = builtin;
+          out.push(deep(inTry), deep(beforeFinally));
+          function sum(a, b) { var s = 0; for (var i = 0; i < arguments.length; i++) s += arguments[i]; return s; }
+          function viaSum(x) { return sum(x); }
+          var bad = 0;
+          for (var i = 0; i < 3000; i++) {
+            if (i % 100 === 0) $262.gc();
+            if (viaSum(i) !== i) bad++;
+          }
+          out.push("hot" + bad);
+        })();
+        out.push(deep(function sloppy(n) { return n === 0 ? "sloppy" : sloppy(n - 1); }));
+        with ({ r: 5 }) {
+          out.push((function () { "use strict"; var x = 2; function g(y) { return eval("r + x + y"); } return "with" + g(1); })());
+        }
+        with ({ k: "W", eval(s) { return s + this.k; } }) {
+          out.push((function () { "use strict"; function h() { return eval("own"); } return h(); })());
+        }
+        print(out.join(" "));
+    "#;
+    let on = "self true method tag chain 2args rest0 loops catch finally eval RangeError RangeError hot0 RangeError with8 ownW";
+    let shallow = "self true method tag chain 2args rest0 loops catch finally eval try catch2 hot0 sloppy with8 ownW";
+    let moving = [("CLOISON_GC_STRESS", "1"), ("CLOISON_GC_FULL", "1"), ("CLOISON_GC_EVACUATE", "all")];
+    let precise = [("CLOISON_GC_STRESS", "1"), ("CLOISON_GC_NO_NATIVE_ROOTS", "drop")];
+    let path = std::env::temp_dir().join(format!("cloison-cli-tail-calls-{}.js", std::process::id()));
+    for (flag, n, env, expected) in [
+        (true, "1e6", &[][..], on),
+        (false, "1e6", &[][..], ""),
+        (true, "1000", &moving[..], shallow),
+        (true, "1000", &precise[..], shallow),
+    ] {
+        for no_jit in [false, true] {
+            std::fs::write(&path, format!("var N = {n};\n{src}")).unwrap();
+            let mut c = Command::new(env!("CARGO_BIN_EXE_cloison"));
+            if flag {
+                c.arg("--tail-calls");
+            }
+            c.arg(&path);
+            c.envs(env.iter().copied());
+            if no_jit {
+                c.env("CLOISON_NO_JIT", "1");
+            }
+            let out = c.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let what =
+                format!("flag {flag}, {env:?}, no JIT {no_jit}: {stdout} {}", String::from_utf8_lossy(&out.stderr));
+            if flag {
+                assert_eq!(stdout, format!("{expected}\nundefined\n"), "{what}");
+            } else {
+                // (The JIT compiles some self tail calls as jumps.)
+                assert!(stdout.starts_with("RangeError "), "{what}");
+            }
+        }
+    }
+}
+
+/// `--tail-calls`: a call in tail position of another realm's function
+/// runs it in its realm, as an ordinary call does: its globals, its
+/// intrinsics, a sloppy one's `this` are its realm's, warmed up or not,
+/// either way across realms.
+#[test]
+fn tail_calls_run_another_realms_function_in_its_realm() {
+    let src = r#"
+        var marker = "local";
+        var other = $262.createRealm();
+        other.evalScript(`
+          var marker = "foreign";
+          function get() { return marker; }
+          function self() { return this.marker; }
+          var arrays = Array.prototype;
+          function made() { "use strict"; return Object.getPrototypeOf([]) === arrays; }
+          function invoke(f) { "use strict"; return f(); }
+        `);
+        var g = other.global;
+        function local() { return marker; }
+        function invoke(f) { "use strict"; return f(); }
+        var seen = {};
+        for (var i = 0; i < 3000; i++) {
+          if (i % 500 === 0) $262.gc();
+          seen[[invoke(g.get), invoke(g.self), invoke(g.made), g.invoke(local)].join()] = true;
+        }
+        print(Object.keys(seen).join(" "));
+    "#;
+    let path = std::env::temp_dir().join(format!("cloison-cli-tail-realms-{}.js", std::process::id()));
+    std::fs::write(&path, src).unwrap();
+    for no_jit in [false, true] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_cloison"));
+        c.arg("--tail-calls").arg(&path);
+        if no_jit {
+            c.env("CLOISON_NO_JIT", "1");
+        }
+        let out = c.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let what = format!("no JIT {no_jit}: {stdout} {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(stdout, "foreign,foreign,true,local\nundefined\n", "{what}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A view's constructor reads its buffer's length seq-cst: once it has
 /// seen another agent's grow of `sab2`, that agent's grow of `sab1` before
 /// reaches `sab1`'s views too, an element past the old length included

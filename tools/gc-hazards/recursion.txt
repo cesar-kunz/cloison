@@ -13,7 +13,7 @@ builtins::delegate | builtins::delegate::{closure} | builtins::string_match | bu
 date::local_tza [fe0f0755]	# once, with an equivalent year localtime_r handles
 heap::Heap::alloc | heap::Heap::alloc_slow [6bcef131]	# alloc_slow made a hole the size asked: alloc succeeds, one level
 interp::cell_to_number | interp::to_number [b4e69d32]	# once, on ToPrimitive's primitive
-interp::frame_args [1b1666e0]	# follows callers passing their arguments on through `apply`, a native call a level, which call_own checks
+interp::forwarded_args [cca01fcc]	# follows callers passing their arguments on through `apply`, a native call a level, which call_own checks
 interp::loose_equals [617d6819]	# after converting an operand toward a primitive or a number: three levels at most
 interp::to_string_units [9f7b5a2e]	# once, on ToPrimitive's primitive
 jit::CallSite::drop_targets [d597c896]	# a site's dispatch table's sites have none: two levels

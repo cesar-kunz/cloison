@@ -115,6 +115,9 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("dynamic_import", |vm, a| crate::module::dynamic_import(vm, a[0], a[1], a[2], a[3]).map(Fresh::take)),
     ("import_meta", |vm, a| crate::module::import_meta(vm, a[0]).map(Fresh::take)),
     ("pattern_skip", pattern_skip),
+    // Whether `[f]` is the builtin `eval`: a call of `eval` in tail position
+    // is a direct eval if so, else a tail call (see `js::codegen`).
+    ("is_eval", |vm, a| Ok(Value::from_bool(a[0].is_cell() && as_object(a[0]) == vm.eval_function))),
 ];
 
 /// `using x = v` (`[state, v, async]`): `v` added to the statement list's

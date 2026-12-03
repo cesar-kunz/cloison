@@ -68,6 +68,37 @@ pub(crate) fn html_dda() -> bool {
     HTML_DDA.load(Ordering::Relaxed)
 }
 
+static TAIL_CALLS: AtomicBool = AtomicBool::new(false);
+
+/// Whether code compiled from now on, in every VM, makes its calls in
+/// tail position proper tail calls (`--tail-calls`, which test262's runs
+/// use): ECMA-262 15.10, a strict function's call whose result it
+/// returns at once (IsInTailPosition) runs in the caller's frame
+/// (PrepareForTailCall), so that tail recursion runs in constant space.
+///
+/// Only JavaScriptCore ships them; V8 and SpiderMonkey don't (frames
+/// vanish from stack traces). Here the interpreter reuses the frame (see
+/// `interp::op_tail_call`), and compiled code leaves to it at such a
+/// call; a function with one isn't inlined nor called directly from
+/// compiled code. That costs strict code, which has many such calls, and
+/// nothing to code compiled without them. Off, the default, a call in
+/// tail position is a call.
+///
+/// Some calls in tail position still grow the stack, as a plain call:
+/// one with spread arguments (`f(...xs)`, an array the runtime spreads),
+/// and one of a function that makes `arguments` or a rest parameter with
+/// more arguments than it has parameters (the reused frame keeps its
+/// arguments in the parameters' registers). So do calls of a generator,
+/// an async function, a class constructor, a native or bound function, a
+/// proxy or a function not run yet, and any call in a frame of `new`.
+pub fn set_tail_calls(on: bool) {
+    TAIL_CALLS.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn tail_calls() -> bool {
+    TAIL_CALLS.load(Ordering::Relaxed)
+}
+
 /// An error at a byte offset of the source.
 #[derive(Debug)]
 pub struct Error {

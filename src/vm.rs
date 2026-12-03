@@ -450,6 +450,10 @@ pub struct Code {
     pub kind: u8,
     /// Its code starts with `LdaNewTarget`.
     pub uses_new_target: bool,
+    /// Its code has `LdaCallee` (a named function expression's own name):
+    /// compiled, it reads its function from its frame's header (see
+    /// `jit::reads_func`).
+    pub(crate) uses_callee: bool,
     /// Its code finds its arguments through its frame's header
     /// (`interp::frame_args`, from the caller's call instruction): it makes
     /// `arguments` or a rest parameter, or passes its arguments on (see
@@ -566,8 +570,10 @@ pub struct Code {
     /// closure (see `jit::CallSite::by_code`).
     pub(crate) closures_made: Cell<u8>,
     /// Compiled code of it took the upvalues of its only closure as
-    /// constants (`jit::Lowering::constant_upvalue`): a second closure,
-    /// with cells of its own, drops that code.
+    /// constants (`jit::Lowering::constant_upvalue`), or jumps to its start
+    /// for a self tail call while reading its function from its frame
+    /// (`LdaCallee`; `jit::Lowering::tail_call`): a second closure drops
+    /// that code.
     pub(crate) upvalues_folded: Cell<bool>,
     /// Loop back edges left before the interpreter tiers up: a frame of
     /// the function starts with it and gives back what it didn't use when
@@ -7778,6 +7784,7 @@ impl Vm {
             length: nparams,
             kind: 0,
             uses_new_target: false,
+            uses_callee: false,
             frame_args: false,
             forwards_args: false,
             text: None,
@@ -8572,6 +8579,7 @@ impl Vm {
                         (*c).simple_parameters = f.simple_parameters;
                         (*c).frame_args = scan.frame_args;
                         (*c).forwards_args = scan.forwards_args;
+                        (*c).uses_callee = scan.uses_callee;
                         (*c).interpreted = interpreted;
                         c.live().calls_left.set(calls_left);
                         c.live().loop_budget.set(loop_budget);
@@ -8591,6 +8599,7 @@ impl Vm {
                     length: f.length,
                     kind: f.kind,
                     uses_new_target,
+                    uses_callee: scan.uses_callee,
                     frame_args: scan.frame_args,
                     forwards_args: scan.forwards_args,
                     text: f.text.clone(),
@@ -9402,7 +9411,7 @@ struct Scan {
     /// the exit). Such a function runs interpreted.
     mapped_arguments: bool,
     /// Whether its prologue has an instruction compiled code exits at:
-    /// `CreateRest`, `LdaCallee` or `LdaNewTarget`, emitted there only, so
+    /// `CreateRest` or `LdaNewTarget`, emitted there only, so
     /// run at every call. Such a function runs interpreted, as before
     /// #241: its calls would leave compiled code at once, and with its
     /// calls interpreted, its loops entered compiled at each call cost
@@ -9410,6 +9419,8 @@ struct Scan {
     /// expressions' loops entered 100,000 to 200,000 times each: +8%
     /// instructions).
     prologue_exits: bool,
+    /// See [`Code::uses_callee`].
+    uses_callee: bool,
     /// See [`Code::frame_args`].
     frame_args: bool,
     /// See [`Code::forwards_args`].
@@ -9432,6 +9443,7 @@ impl Scan {
             needs_frame: false,
             mapped_arguments: false,
             prologue_exits: false,
+            uses_callee: false,
             frame_args: false,
             forwards_args: false,
             intrinsic: false,
@@ -9447,16 +9459,14 @@ impl Scan {
                     | crate::bytecode::Op::CallApplyArguments
             );
             s.forwards_args |= op == crate::bytecode::Op::CallApplyArguments;
+            s.uses_callee |= op == crate::bytecode::Op::LdaCallee;
             // (An intrinsic on an error's path alone: as if not there.)
             if cold {
                 continue;
             }
             s.has_loop |= op.is_loop();
             s.mapped_arguments |= op == crate::bytecode::Op::CreateMappedArguments;
-            s.prologue_exits |= matches!(
-                op,
-                crate::bytecode::Op::CreateRest | crate::bytecode::Op::LdaCallee | crate::bytecode::Op::LdaNewTarget
-            );
+            s.prologue_exits |= matches!(op, crate::bytecode::Op::CreateRest | crate::bytecode::Op::LdaNewTarget);
             s.intrinsic |= matches!(
                 op,
                 crate::bytecode::Op::Intrinsic | crate::bytecode::Op::IteratorOpen | crate::bytecode::Op::IteratorNext
@@ -9468,8 +9478,7 @@ impl Scan {
             // every one of these states.
             s.needs_frame |= matches!(
                 op,
-                crate::bytecode::Op::LdaCallee
-                    | crate::bytecode::Op::CreateRest
+                crate::bytecode::Op::CreateRest
                     | crate::bytecode::Op::CloseUpvalue
                     | crate::bytecode::Op::LdaNewTarget
                     | crate::bytecode::Op::InitialYield
@@ -9570,11 +9579,15 @@ fn recursive_functions(module: &Module) -> Vec<bool> {
     // What each function calls: a load's inline-cache slot, and whether
     // a property's (`GetNamed`) rather than a global's, when its value is
     // called. Followed straight through the code (a load, `Star r`, maybe
-    // a `Mov`, then a call of `r`), its jumps ignored.
+    // a `Mov`, then a call of `r`), its jumps ignored. A named function
+    // expression's own name (`LdaCallee`, into a register in its prologue,
+    // then `Ldar` of it) is the function itself: `CALLEE` for a slot.
+    const CALLEE: u32 = u32::MAX;
     let mut regs: Vec<Option<(u32, bool)>> = Vec::new();
     let edges: Vec<Vec<usize>> = fs
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(i, f)| {
             let (code, mut pc, mut acc, mut to) = (&f.code, 0, None, Vec::new());
             regs.clear();
             regs.resize(f.nregs as usize, None);
@@ -9584,6 +9597,8 @@ fn recursive_functions(module: &Module) -> Vec<bool> {
                 acc = match op {
                     Op::LdaGlobal => Some((ic(pc + 1), false)),
                     Op::GetNamed => Some((ic(pc + 2), true)),
+                    Op::LdaCallee => Some((CALLEE, false)),
+                    Op::Ldar => regs.get(reg(pc + 1)).copied().flatten().filter(|&(k, _)| k == CALLEE),
                     Op::Star => {
                         if let Some(r) = regs.get_mut(reg(pc + 1)) {
                             *r = acc;
@@ -9598,7 +9613,9 @@ fn recursive_functions(module: &Module) -> Vec<bool> {
                         acc
                     }
                     Op::Call | Op::CallUndefined | Op::Construct | Op::CallApplyArguments => {
-                        if let Some((k, property)) = regs.get(reg(pc + 1)).copied().flatten() {
+                        if let Some((CALLEE, _)) = regs.get(reg(pc + 1)).copied().flatten() {
+                            to.push(i);
+                        } else if let Some((k, property)) = regs.get(reg(pc + 1)).copied().flatten() {
                             let n = &*f.ics[k as usize];
                             to.extend(by_name.get(n).copied());
                             if property {

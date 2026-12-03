@@ -6850,6 +6850,23 @@ stencil!("set_frame_func_r"; |s| {
     *((s.regs as *mut u8).offset(imm() as isize) as *mut u64) = *((s.regs as *const u8).add(imm64() as usize) as *const u64);
     next!(s)
 });
+// `LdaCallee` (a named function expression's own name): the function the
+// frame runs, in its header (`FUNC_OFF` bytes below the registers), where
+// the JIT doesn't know it (it loads a constant then). `_fr`: an inlined
+// frame's, which its guard wrote `imm` bytes from the registers (an
+// inlining by code).
+// target x86_64 lda_callee: 1 `mov r12, [r13-80]`
+// target aarch64 lda_callee: 1 `ldur x20, [x21, #-80]`
+stencil!("lda_callee"; |s| {
+    s.acc = *(s.regs.byte_sub(FUNC_OFF) as *const Value);
+    next!(s)
+});
+// target x86_64 lda_callee_fr: 1 `mov r12, [r13+imm32]`
+// target aarch64 lda_callee_fr: 1 `ldr x20, [x21, #imm]`, the offset in the access (below 32 KiB, which the JIT checks)
+stencil!("lda_callee_fr"; |s| {
+    s.acc = load_imm(s.regs as *mut u8);
+    next!(s)
+});
 // target x86_64 lda_upvalue: 4 four loads, the offset computed by the JIT (docs/opcode-targets.md, group 3)
 // target aarch64 lda_upvalue: 4 `ldur` func, `ldr [x8, #off]`, `ldr`, `ldr` (docs/arm64-targets.md)
 stencil!("lda_upvalue"; |s| {

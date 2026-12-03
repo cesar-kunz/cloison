@@ -4770,10 +4770,11 @@ t;";
     assert!(vm.jit_stats("each").is_none(), "{:?}", vm.jit_stats("each"));
 }
 
-/// A function whose prologue exits compiled code (a rest parameter, its
-/// own name, `new.target`) runs interpreted: entered at its calls, it
-/// would leave at once, and its short loops entered at each call cost
-/// more than they win.
+/// A function whose prologue exits compiled code (a rest parameter,
+/// `new.target`) runs interpreted: entered at its calls, it would leave
+/// at once, and its short loops entered at each call cost more than they
+/// win. One reading its own name (`LdaCallee`), which compiled code
+/// loads, compiles.
 #[test]
 fn prologue_exits_keep_functions_interpreted() {
     let src = "function rest(a, ...xs) { var s = 0; for (var i = 0; i < 30; i++) s += a; return s + xs.length; }
@@ -4786,9 +4787,34 @@ t;";
     let mut vm = Vm::new();
     vm.set_tier_back_edges(2);
     assert_eq!(display(vm.run(&m).unwrap(), &vm), (2000 * 92).to_string());
-    for function in ["rest", "me", "C"] {
+    for function in ["rest", "C"] {
         assert!(vm.jit_stats(function).is_none(), "{function}: {:?}", vm.jit_stats(function));
     }
+    assert!(vm.jit_stats("me").is_some_and(|s| s.compiles > 0), "{:?}", vm.jit_stats("me"));
+}
+
+/// A named function expression calling itself in tail position by its
+/// own name, compiled for its only closure: the call is a jump to its
+/// start, and recursion a million deep returns. A second closure of its
+/// code drops that code (the jump would keep the first closure's
+/// function in the frame); compiled again, the call is a call, and a
+/// million deep overflows, as interpreted.
+#[test]
+fn a_named_function_expressions_tail_jump_holds_while_it_has_one_closure() {
+    let src =
+        "function maker(k) { var f = function only(n) { return n == 0 ? only.k : only(n - 1); }; f.k = k; return f; }
+var one = maker(7);
+for (var i = 0; i < 3000; i++) one(i & 7);
+var deep; try { deep = one(1e6); } catch (e) { deep = e.name; }
+var two = maker(8);
+for (var i = 0; i < 3000; i++) { one(i & 7); two(i & 7); }
+var after; try { after = two(1e6); } catch (e) { after = e.name; }
+[deep, one(3), two(3), after].join(' ');";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), "7 7 8 RangeError");
+    let s = vm.jit_stats("only").unwrap();
+    assert!(s.lowers >= 2, "{s:?}");
 }
 
 /// A mapped `arguments` aliases its frame's parameter registers: code

@@ -48,7 +48,9 @@ pub(crate) struct Code {
 }
 
 impl Code {
-    pub(crate) fn assemble(pieces: &[Piece]) -> Code {
+    /// `None` if the code would be too large for its branches to reach
+    /// (see `super::code_limit`): the pattern is matched interpreted.
+    pub(crate) fn assemble(pieces: &[Piece]) -> Option<Code> {
         let stencils: Vec<Instance> = pieces.iter().map(|p| Instance::get(p.name)).collect();
         let target = |i: usize, t: To| match t {
             To::Next => i + 1,
@@ -71,6 +73,10 @@ impl Code {
             pos += len;
         }
         offs.push(pos);
+        if pos > super::code_limit() {
+            return None;
+        }
+        let mut reach = true;
         let mut mem = ExecMem::new(pos);
         let base = mem.ptr as usize;
         let at: Vec<usize> = offs.iter().map(|o| base + o).collect();
@@ -91,8 +97,11 @@ impl Code {
                     s => panic!("{}: relocation to {s:?}", p.name),
                 };
                 let field = o + r.0 as usize;
-                arch::patch(&mut buf[field..], r.1 as u32, value, r.3 as i64, (base + field) as u64);
+                reach &= arch::patch(&mut buf[field..], r.1 as u32, value, r.3 as i64, (base + field) as u64);
             }
+        }
+        if !reach {
+            return None;
         }
         // Profiling: as the JIT's pieces (`CLOISON_PERF_MAP`).
         if std::env::var_os("CLOISON_PERF_MAP").is_some() {
@@ -105,7 +114,7 @@ impl Code {
             crate::jit::perf_map_append(&map);
         }
         mem.seal();
-        Code { _mem: mem, at }
+        Some(Code { _mem: mem, at })
     }
 
     pub(crate) fn entry(&self) -> Entry {

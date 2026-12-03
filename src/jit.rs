@@ -1648,6 +1648,10 @@ mod arch {
     pub const TRAILING_JUMP: usize = 5;
     pub const CODE_ALIGN: usize = 16;
 
+    /// The most bytes one function's code may take (see
+    /// `super::code_limit`): its jumps and calls are rel32, ±2 GiB.
+    pub const MAX_CODE: usize = i32::MAX as usize;
+
     /// Bytes of a counting prefix (see `count_prefix` in the parent).
     pub const COUNT_PREFIX: usize = 13;
 
@@ -1688,10 +1692,14 @@ mod arch {
     }
 
     /// Link a jump of [`direct_call`]'s code, once placed: the rel32 field
-    /// ending at `at` jumps to `to`.
-    pub fn link_raw(buf: &mut [u8], at: usize, to: usize) {
-        let d = (to as i64 - at as i64) as i32;
+    /// ending at `at` jumps to `to`. False if `to` is out of its reach.
+    #[must_use]
+    pub fn link_raw(buf: &mut [u8], at: usize, to: usize) -> bool {
+        let Ok(d) = i32::try_from(to as i64 - at as i64) else {
+            return false;
+        };
         buf[at - 4..at].copy_from_slice(&d.to_le_bytes());
+        true
     }
 
     /// A runtime-call wrapper (see `rt_call!` in `stencils/stencils.rs`):
@@ -2000,16 +2008,19 @@ mod arch {
     }
 
     /// Apply relocation `r_type` at `buf[0..]` (the field), located at
-    /// address `p`, for symbol value `s` and addend `a`.
-    pub fn patch(buf: &mut [u8], r_type: u32, s: u64, a: i64, p: u64) {
+    /// address `p`, for symbol value `s` and addend `a`. False if a
+    /// pc-relative field can't reach its target (see `super::code_limit`).
+    #[must_use]
+    pub fn patch(buf: &mut [u8], r_type: u32, s: u64, a: i64, p: u64) -> bool {
         let v = s.wrapping_add(a as u64);
         match r_type {
             // R_X86_64_64
             1 => buf[..8].copy_from_slice(&v.to_le_bytes()),
             // R_X86_64_PC32, R_X86_64_PLT32
             2 | 4 => {
-                let d = v.wrapping_sub(p) as i64;
-                let d = i32::try_from(d).expect("rel32 out of range");
+                let Ok(d) = i32::try_from(v.wrapping_sub(p) as i64) else {
+                    return false;
+                };
                 buf[..4].copy_from_slice(&d.to_le_bytes());
             }
             // R_X86_64_32, R_X86_64_32S: operand holes. Stencils only use the
@@ -2020,6 +2031,7 @@ mod arch {
             }
             _ => panic!("unsupported x86-64 relocation type {r_type}"),
         }
+        true
     }
 
     pub fn flush_icache(_mem: *const u8, _len: usize) {
@@ -2048,6 +2060,15 @@ mod arch {
 
     pub const TRAILING_JUMP: usize = 4;
     pub const CODE_ALIGN: usize = 16;
+
+    /// The most bytes one function's code may take (see
+    /// `super::code_limit`): `b` and `bl` reach ±128 MiB (`adrp` ±4 GiB).
+    /// A conditional branch (`b.cond`, `cbz`; the stencils' `tbz` are
+    /// widened to `b.cond` by `build.rs`) reaches only ±1 MiB, and its
+    /// targets (exits, helpers, edge stubs) are in the cold part, after
+    /// all the hot code: code past 1 MiB may have one out of reach, which
+    /// `patch` and `link_raw` tell.
+    pub const MAX_CODE: usize = 1 << 27;
 
     /// No counting prefix on arm64 (see `count_prefix` in the parent).
     pub const COUNT_PREFIX: usize = 0;
@@ -2094,18 +2115,25 @@ mod arch {
     }
 
     /// Link a branch of [`direct_call`]'s code, once placed: the `b`,
-    /// `b.cond` or `cbz` at `at` branches to `to`.
-    pub fn link_raw(buf: &mut [u8], at: usize, to: usize) {
+    /// `b.cond` or `cbz` at `at` branches to `to`. False if `to` is out of
+    /// its reach.
+    #[must_use]
+    pub fn link_raw(buf: &mut [u8], at: usize, to: usize) -> bool {
         let insn = read(&buf[at..]);
         let d = (to as i64 - at as i64) / 4;
         let patched = if insn & 0xFC00_0000 == 0x1400_0000 {
-            assert!((-(1 << 25)..1 << 25).contains(&d), "branch out of range");
+            if !(-(1 << 25)..1 << 25).contains(&d) {
+                return false;
+            }
             insn | (d as u32 & 0x03FF_FFFF)
         } else {
-            assert!((-(1 << 18)..1 << 18).contains(&d), "branch out of range");
+            if !(-(1 << 18)..1 << 18).contains(&d) {
+                return false;
+            }
             insn | (d as u32 & 0x7_FFFF) << 5
         };
         write(&mut buf[at..], patched);
+        true
     }
 
     /// `movz`/`movk` loading the 64-bit `v` into `x{rd}`.
@@ -2448,17 +2476,20 @@ mod arch {
     }
 
     /// A pc-relative branch displacement in instructions, checked to fit
-    /// `bits` signed bits.
-    fn branch_disp(v: u64, p: u64, bits: u32) -> u32 {
+    /// `bits` signed bits: `None` if it doesn't.
+    fn branch_disp(v: u64, p: u64, bits: u32) -> Option<u32> {
         let d = v.wrapping_sub(p) as i64;
         assert!(d & 3 == 0, "misaligned branch target");
         let d = d >> 2;
         let limit = 1i64 << (bits - 1);
-        assert!((-limit..limit).contains(&d), "branch out of range: {bits}-bit displacement {d} instructions");
-        (d as u32) & ((1 << bits) - 1)
+        (-limit..limit).contains(&d).then_some((d as u32) & ((1 << bits) - 1))
     }
 
-    pub fn patch(buf: &mut [u8], r_type: u32, s: u64, a: i64, p: u64) {
+    /// Apply relocation `r_type` at `buf[0..]` (the field), located at
+    /// address `p`, for symbol value `s` and addend `a`. False if a
+    /// pc-relative field can't reach its target (see `super::code_limit`).
+    #[must_use]
+    pub fn patch(buf: &mut [u8], r_type: u32, s: u64, a: i64, p: u64) -> bool {
         let v = s.wrapping_add(a as u64);
         match r_type {
             R_AARCH64_ABS64 => buf[..8].copy_from_slice(&v.to_le_bytes()),
@@ -2477,18 +2508,22 @@ mod arch {
                 let imm16 = ((v >> shift) & 0xFFFF) as u32;
                 write(buf, (read(buf) & !(0xFFFF << 5)) | imm16 << 5);
             }
-            R_AARCH64_JUMP26 | R_AARCH64_CALL26 => {
-                write(buf, (read(buf) & !0x03FF_FFFF) | branch_disp(v, p, 26));
-            }
-            R_AARCH64_CONDBR19 => {
-                write(buf, (read(buf) & !(0x7FFFF << 5)) | (branch_disp(v, p, 19) << 5));
-            }
-            R_AARCH64_TSTBR14 => {
-                write(buf, (read(buf) & !(0x3FFF << 5)) | (branch_disp(v, p, 14) << 5));
+            R_AARCH64_JUMP26 | R_AARCH64_CALL26 | R_AARCH64_CONDBR19 | R_AARCH64_TSTBR14 => {
+                let (bits, mask, shift) = match r_type {
+                    R_AARCH64_CONDBR19 => (19, 0x7FFFF, 5),
+                    R_AARCH64_TSTBR14 => (14, 0x3FFF, 5),
+                    _ => (26, 0x03FF_FFFF, 0),
+                };
+                let Some(d) = branch_disp(v, p, bits) else {
+                    return false;
+                };
+                write(buf, (read(buf) & !(mask << shift)) | d << shift);
             }
             R_AARCH64_ADR_PREL_PG_HI21 => {
                 let pages = ((v & !0xFFF) as i64 - (p & !0xFFF) as i64) >> 12;
-                assert!((-(1 << 20)..(1 << 20)).contains(&pages), "adrp out of range");
+                if !(-(1 << 20)..(1 << 20)).contains(&pages) {
+                    return false;
+                }
                 let (lo, hi) = ((pages as u32) & 3, ((pages as u32) >> 2) & 0x7FFFF);
                 write(buf, (read(buf) & !(3 << 29 | 0x7FFFF << 5)) | lo << 29 | hi << 5);
             }
@@ -2516,6 +2551,7 @@ mod arch {
             }
             _ => panic!("unsupported AArch64 relocation type {r_type}"),
         }
+        true
     }
 
     #[cfg(target_os = "macos")]
@@ -9171,6 +9207,26 @@ unsafe fn call_entry(f: *const u8, acc: Value, regs: *mut Value, ctx: *mut u32) 
     entry(acc, regs, NumberTag::new(), ctx, u, u, u, u, u, u, u, u, u, u, u, u, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 }
 
+/// The most bytes of code one compilation may lay out: [`arch::MAX_CODE`],
+/// the reach of its unconditional branches. Larger code isn't compiled,
+/// nor code where a branch can't reach its target (`arch::patch`,
+/// `arch::link_raw`: on arm64, a hot `b.cond` to its exit in the cold
+/// part, past 1 MiB): the function runs in the interpreter (see
+/// [`JitFunction::too_large`]). Tests lower it per thread ([`CODE_LIMIT`]).
+fn code_limit() -> usize {
+    #[cfg(test)]
+    if let Some(n) = CODE_LIMIT.get() {
+        return n;
+    }
+    arch::MAX_CODE
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A lower [`code_limit`] for this thread's compilations, for tests.
+    static CODE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Machine code for one entry into a bytecode function.
 pub struct JitCode {
     mem: ExecMem,
@@ -9270,7 +9326,8 @@ impl JitCode {
     }
 
     /// Compile `insns` for entry at instruction `entry` with the exact types
-    /// `actual` of the live values.
+    /// `actual` of the live values; `None` if the code would take more than
+    /// [`code_limit`] bytes, or a branch in it couldn't reach its target.
     fn compile(
         insns: &[Insn],
         entry: usize,
@@ -9279,7 +9336,7 @@ impl JitCode {
         widened: &HashSet<usize>,
         opts: Options,
         vm: VmCompile,
-    ) -> JitCode {
+    ) -> Option<JitCode> {
         timed(&COMPILE_NS, || Self::compile_region(insns, entry, live, actual, widened, opts, vm))
     }
 
@@ -9291,7 +9348,7 @@ impl JitCode {
         widened: &HashSet<usize>,
         opts: Options,
         vm: VmCompile,
-    ) -> JitCode {
+    ) -> Option<JitCode> {
         let VmCompile {
             props,
             polys,
@@ -10687,6 +10744,22 @@ impl JitCode {
         }
 
         let len = pos;
+        // Too large for its branches to reach across (`arch::MAX_CODE`):
+        // not compiled, left to the interpreter; as code where a branch
+        // doesn't reach its target (`reach` below). (A constructor of
+        // 50,000 property stores took 2 MiB on arm64, where a hot `b.cond`
+        // reaches its exit, in the cold part, 1 MiB away at most.) The
+        // cells kept for it are given back: no code embeds them.
+        let give_back = || {
+            if !cur.is_null() {
+                drop(unsafe { (*cur).heap.kept_since(kept_from) });
+            }
+        };
+        if len > code_limit() {
+            give_back();
+            return None;
+        }
+        let mut reach = true;
         let ool_len = stubs_len + helpers_len + (len - wrappers_at);
         let mut mem = ExecMem::new(pos);
         let base = mem.ptr as u64;
@@ -10785,10 +10858,10 @@ impl JitCode {
         for (k, s, to_cold, to_hot) in &raw_links {
             let (h, c) = (code_at[*k], stub_ats[*s][0]);
             for &(f, t) in to_cold {
-                arch::link_raw(buf, h + f, c + t);
+                reach &= arch::link_raw(buf, h + f, c + t);
             }
             for &(f, t) in to_hot {
-                arch::link_raw(buf, c + f, h + t);
+                reach &= arch::link_raw(buf, c + f, h + t);
             }
         }
         let mut emit = |s: Instance, len: usize, at: usize, p: &Piece, cont: usize, jump: usize, key: Option<usize>| {
@@ -10848,7 +10921,7 @@ impl JitCode {
                     let has_g3 = relocs.iter().any(|q| q.0 == r.0 + 4 && q.1 == 269 && q.2 == r.2);
                     assert!(has_g3 || value >> 48 == 0, "64-bit hole {value:#x} past 48 bits");
                 }
-                arch::patch(&mut buf[field..], r.1 as u32, value, r.3 as i64, base + field as u64);
+                reach &= arch::patch(&mut buf[field..], r.1 as u32, value, r.3 as i64, base + field as u64);
             }
         };
         // Resolved continuation and branch target of each hot piece; its
@@ -10874,6 +10947,12 @@ impl JitCode {
             for (p, &at) in seq.iter().zip(ats).filter(|(p, _)| p.raw == 0) {
                 emit(p.stencil, p.len(), at, p, resolve(p.cont, at + p.len()), 0, None);
             }
+        }
+        // A branch out of reach: the code is dropped. (The shapes it gives
+        // objects stay pinned, as code compiled and dropped leaves them.)
+        if !reach {
+            give_back();
+            return None;
         }
         if prefix > 0 {
             for (p, &at) in hot.iter().zip(&hot_at) {
@@ -10909,7 +10988,7 @@ impl JitCode {
         for &k in &code.self_sites {
             unsafe { (*vm_sites[k].get()).entry = code.entry_addr() };
         }
-        code
+        Some(code)
     }
 
     /// Run from the entry point over `regs`, starting with `acc`.
@@ -11181,6 +11260,9 @@ pub struct JitFunction {
     back_edges_left: i64,
     calls: u32,
     pub stats: JitStats,
+    /// A compilation of it took more than [`code_limit`] bytes, or had a
+    /// branch out of reach: it runs in the interpreter from then on.
+    too_large: bool,
     /// For a function of a VM program (see [`JitFunction::for_vm`]).
     vm: Option<Box<VmState>>,
 }
@@ -17384,6 +17466,7 @@ impl JitFunction {
             back_edges_left: Tiering::default().back_edges,
             calls: 0,
             stats: JitStats::default(),
+            too_large: false,
             vm: None,
         }
     }
@@ -17471,6 +17554,9 @@ impl JitFunction {
         // Field types read while lowering and compiling are this function's.
         let _compiling = Compiling::of(self.vm.as_ref().expect("a VM function").root);
         self.used.set(true);
+        if self.too_large {
+            return None;
+        }
         {
             let vm = self.vm.as_mut().expect("a VM function");
             vm.late.0 += u32::from(vm.spent && pc == 0);
@@ -17546,7 +17632,7 @@ impl JitFunction {
         )]
         let regs = unsafe { std::slice::from_raw_parts_mut(regs, self.nregs) };
         let actual = self.entry_types(entry, acc, regs);
-        let index = self.version(entry, &actual, &mut acc, regs);
+        let index = self.version(entry, &actual, &mut acc, regs)?;
         fits_stack((self.versions[&entry][index].1.clone(), acc, self.nregs), regs.as_mut_ptr(), stack_end)
     }
 
@@ -17654,11 +17740,14 @@ impl JitFunction {
     /// Whether `vm_prepare` refuses the entry at instruction 0 from now on:
     /// it is refused for good, or the function is out of compilations with
     /// no version there, or with versions compiled under other `epochs`
-    /// (from then on, versions are only dropped).
+    /// (from then on, versions are only dropped), or its code is too large.
     fn never_entered(&self, (epoch, field_epoch): (u32, u32)) -> bool {
         let Some(vm) = self.vm.as_ref() else {
             return false;
         };
+        if self.too_large {
+            return true;
+        }
         let max = vm.max_compiles();
         let started = self.versions.keys().any(|&e| {
             let i = &self.insns[e];
@@ -17684,7 +17773,7 @@ impl JitFunction {
         field_epoch: u32,
         make_state: impl Fn(&[bool], bool) -> TypeState,
     ) -> Option<(Rc<JitCode>, usize)> {
-        if self.spent(0) {
+        if self.too_large || self.spent(0) {
             return None;
         }
         let vm = self.vm.as_mut().unwrap();
@@ -17712,7 +17801,7 @@ impl JitFunction {
         self.note_spent();
         let vm = self.vm.as_ref().unwrap();
         let exit_live = vm.snap.exit_live.unpack();
-        let mut code = JitCode::compile(
+        let Some(mut code) = JitCode::compile(
             &self.insns,
             entry,
             &live,
@@ -17733,7 +17822,10 @@ impl JitFunction {
                 split: &vm.snap.split,
                 heat: vm.heat_addr(),
             },
-        );
+        ) else {
+            self.too_large = true;
+            return None;
+        };
         code.snap = Some(vm.snap.clone());
         code.log(vm.root, 0);
         let code = code.into_rc();
@@ -17862,7 +17954,7 @@ impl JitFunction {
     /// ([`Budget::regrants`]), after [`Budget::regrant_calls`] calls
     /// interpreted since (`run_new_frame` counts them).
     pub(crate) fn can_regrant(&self) -> bool {
-        self.vm.as_ref().is_some_and(|vm| vm.regrants < budget().regrants)
+        !self.too_large && self.vm.as_ref().is_some_and(|vm| vm.regrants < budget().regrants)
     }
 
     /// One compilation more for a start refused for good: the calls since
@@ -18161,8 +18253,10 @@ impl JitFunction {
 
     /// A version for `entry` fitting `actual`, compiling one if needed;
     /// returns its index. May convert int32 values (in `acc` and `regs`) to
-    /// doubles, where the version expects doubles.
-    fn version(&mut self, entry: usize, actual: &TypeState, acc: &mut Value, regs: &mut [Value]) -> usize {
+    /// doubles, where the version expects doubles. `None` if the code is
+    /// too large to compile (see [`code_limit`]): the function is
+    /// `too_large`.
+    fn version(&mut self, entry: usize, actual: &TypeState, acc: &mut Value, regs: &mut [Value]) -> Option<usize> {
         let fits = |a: Ty, v: Ty| {
             a == v
                 || a == Ty::Bot
@@ -18261,7 +18355,13 @@ impl JitFunction {
                         },
                     )
                 };
-                let mut code = code;
+                let Some(mut code) = code else {
+                    if !keep.is_empty() {
+                        self.versions.insert(entry, keep);
+                    }
+                    self.too_large = true;
+                    return None;
+                };
                 if let Some(vm) = &self.vm {
                     code.snap = Some(vm.snap.clone());
                     code.log(vm.root, self.insns[entry].pc);
@@ -18284,7 +18384,7 @@ impl JitFunction {
         for (r, t) in st.regs.iter() {
             widen(&mut regs[r], t);
         }
-        index
+        Some(index)
     }
 
     /// Run over `regs` and return the accumulator at `Return`. The
@@ -18321,13 +18421,17 @@ impl JitFunction {
                     }
                 }
             }
-            if self.stats.compiles - compiles_at_start >= MAX_COMPILES {
-                return unsafe { interp::run_from(&self.code, pc, acc, frame.regs()) };
+            // (Out of compilations, or the code too large: interpreted.)
+            let mut found = None;
+            if !self.too_large && self.stats.compiles - compiles_at_start < MAX_COMPILES {
+                let entry = self.index_of(pc);
+                let regs = &mut frame.regs()[..self.nregs];
+                let actual = self.entry_types(entry, acc, regs);
+                found = self.version(entry, &actual, &mut acc, regs).map(|index| (entry, index));
             }
-            let entry = self.index_of(pc);
-            let regs = &mut frame.regs()[..self.nregs];
-            let actual = self.entry_types(entry, acc, regs);
-            let index = self.version(entry, &actual, &mut acc, regs);
+            let Some((entry, index)) = found else {
+                return unsafe { interp::run_from(&self.code, pc, acc, frame.regs()) };
+            };
             let code = &self.versions[&entry][index].1;
             let outcome = unsafe { code.enter(acc, frame.regs()) };
             // (As `vm_run`: not left for a later entry to resume.)
@@ -19859,6 +19963,64 @@ mod tests {
         assert!(Props::default().is_empty() && !packed.is_empty());
     }
 
+    /// Code too large for its branches to reach across ([`code_limit`];
+    /// on arm64, a hot `b.cond` to its exit past 1 MiB: a constructor of
+    /// 50,000 property stores panicked there) isn't compiled: the function
+    /// runs interpreted, to the same result, and isn't compiled again.
+    /// Under a limit lowered for this thread, as small as any code.
+    #[test]
+    fn code_past_the_branch_reach_runs_interpreted() {
+        let src = "function f(o, n) {
+                var s = 0;
+                for (var i = 0; i < n; i++) { o.a = i; o.b = i + 1; s += o.a * o.b; }
+                return s;
+            }
+            var t = 0;
+            for (var k = 0; k < 50; k++) t += f({a: 0, b: 0}, 100 + k);
+            t";
+        let m = crate::js::compile(src).unwrap();
+        let run = |limit: Option<usize>| {
+            CODE_LIMIT.set(limit);
+            let mut vm = crate::vm::Vm::new();
+            vm.set_tier_back_edges(1);
+            let v = vm.run_raw(&m).unwrap().as_number();
+            CODE_LIMIT.set(None);
+            let code = vm.codes.iter().find(|c| c.name == "f").unwrap();
+            let jit = code.jit.borrow();
+            let f = jit.as_ref().expect("f prepared for the JIT");
+            (v, f.too_large, f.versions.values().map(Vec::len).sum::<usize>(), f.stats.compiles)
+        };
+        let (v, too_large, versions, _) = run(None);
+        assert!(!too_large && versions > 0, "f not compiled");
+        let (w, too_large, versions, compiles) = run(Some(64));
+        assert_eq!(w, v);
+        assert!(v.is_some());
+        assert!(too_large && versions == 0 && compiles == 1, "{too_large} {versions} {compiles}");
+    }
+
+    /// A pc-relative field out of its reach is told, not patched with a
+    /// panic: the compilation is dropped then (see `code_limit`).
+    #[test]
+    fn branches_out_of_reach_are_told() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // b.eq at 0x1000: 19 bits of instructions, ±1 MiB.
+            let mut b = 0x5400_0000u32.to_le_bytes();
+            assert!(arch::patch(&mut b, 280, 0x1000 + (1 << 20) - 4, 0, 0x1000));
+            assert!(!arch::patch(&mut b, 280, 0x1000 + (1 << 20), 0, 0x1000));
+            let mut b = 0x5400_0000u32.to_le_bytes();
+            assert!(arch::link_raw(&mut b, 0, (1 << 20) - 4));
+            assert!(!arch::link_raw(&mut b, 0, 1 << 20));
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            // rel32, from the field's address.
+            let mut b = [0u8; 4];
+            assert!(arch::patch(&mut b, 2, 0x1000 + i32::MAX as u64, 0, 0x1000));
+            assert!(!arch::patch(&mut b, 2, 0x1000 + i32::MAX as u64 + 1, 0, 0x1000));
+        }
+    }
+
     /// `build.rs` reruns, and recompiles the stencils, when any runtime
     /// source they take with `#[path]` changes: else they keep a layout's
     /// old offsets (#74). Cargo keeps the script's output next to `OUT_DIR`:
@@ -20029,10 +20191,10 @@ mod tests {
                     code.resize(cold, 0xCC);
                     code.extend(&call.cold);
                     for &(f, to) in &call.hot_to_cold {
-                        arch::link_raw(&mut code, f, cold + to);
+                        assert!(arch::link_raw(&mut code, f, cold + to));
                     }
                     for &(f, to) in &call.cold_to_hot {
-                        arch::link_raw(&mut code, cold + f, to);
+                        assert!(arch::link_raw(&mut code, cold + f, to));
                     }
                     check_x86_stack(&code, Some(call.hot.len()))
                         .unwrap_or_else(|e| panic!("direct call, {what}, f_off {f_off:?}: {e}"));
@@ -20223,10 +20385,10 @@ mod tests {
                     code.resize(cold, 0);
                     code.extend(&call.cold);
                     for &(at, to) in &call.hot_to_cold {
-                        arch::link_raw(&mut code, at, cold + to);
+                        assert!(arch::link_raw(&mut code, at, cold + to));
                     }
                     for &(at, to) in &call.cold_to_hot {
-                        arch::link_raw(&mut code, cold + at, to);
+                        assert!(arch::link_raw(&mut code, cold + at, to));
                     }
                     check_arm64_stack(&code, Some(call.hot.len()))
                         .unwrap_or_else(|e| panic!("direct call, {what}, f_off {f_off:?}: {e}"));

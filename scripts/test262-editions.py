@@ -1,10 +1,11 @@
 """test262 pass rates by ECMAScript edition.
 
-Every test under test/{built-ins,language,annexB} (not intl402 or
-staging), run as test262's INTERPRETING.md says: strict and sloppy for a
-test without `onlyStrict`/`noStrict`/`raw` (both must pass), `negative`
-tests must fail in their phase with their error, `async` ones must print
-`Test262:AsyncTestComplete`, `CanBlockIsFalse` ones run with `--no-block`.
+Every test under test/{built-ins,language,annexB} (and on request
+intl402 and staging, see the options), run as test262's INTERPRETING.md
+says: strict and sloppy for a test without `onlyStrict`/`noStrict`/`raw`
+(both must pass), `negative` tests must fail in their phase with their
+error, `async` ones must print `Test262:AsyncTestComplete`,
+`CanBlockIsFalse` ones run with `--no-block`.
 A module test runs as a module (`--module`),
 the harness a script before it (`--prelude`); every test's file is
 written next to it, where its fixtures are. Every run passes
@@ -16,18 +17,39 @@ test262 tags features from ES2015 on, mostly); a feature not in a
 published edition counts as "proposal". Harness-only features don't
 count.
 
-    python3 -I scripts/test262-editions.py [path-filter]
+    python3 -I scripts/test262-editions.py [options] [path-filter]
 
 Writes editions.tsv (edition, passed, total) and fails-all.txt in the
 current directory.
+
+Options (none: the three folders above, with target/release/cloison):
+
+    --intl402        also run test/intl402 (needs a build with
+                     `--features intl`, given with --cloison)
+    --staging        also run test/staging
+    --only           run only the folders the two above add
+    --cloison PATH   the binary to run
 """
-import os, re, sys, subprocess, collections, uuid
+import os, re, sys, subprocess, collections, uuid, argparse
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 T = f'{ROOT}/test262'
-CLOISON = f'{ROOT}/target/release/cloison'
-only = sys.argv[1] if len(sys.argv) > 1 else ''
+ap = argparse.ArgumentParser(description='test262 pass rates by edition')
+ap.add_argument('--intl402', action='store_true', help='also run test/intl402')
+ap.add_argument('--staging', action='store_true', help='also run test/staging')
+ap.add_argument('--only', action='store_true',
+                help='run only the folders --intl402/--staging add')
+ap.add_argument('--cloison', default=f'{ROOT}/target/release/cloison',
+                help='the binary to run')
+ap.add_argument('filter', nargs='?', default='', help='substring of the paths to run')
+args = ap.parse_args()
+CLOISON = os.path.abspath(args.cloison)
+only = args.filter
+DIRS = ([] if args.only else ['built-ins', 'language', 'annexB']) \
+    + (['intl402'] if args.intl402 else []) + (['staging'] if args.staging else [])
+if not DIRS:
+    ap.error('--only needs --intl402 or --staging')
 
 ED = {
     2015: '''ArrayBuffer DataView DataView.prototype.getFloat32 DataView.prototype.getFloat64
@@ -152,7 +174,7 @@ def run(p):
     return p, ed, True, ''
 
 files = []
-for d in ['built-ins', 'language', 'annexB']:
+for d in DIRS:
     for r, _, fs in os.walk(f'{T}/test/{d}'):
         for f in fs:
             p = f'{r}/{f}'

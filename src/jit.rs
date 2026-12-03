@@ -19795,7 +19795,14 @@ unsafe fn direct_exit(
         // result. (Marked to close upvalues if its code made closures of
         // its registers.)
         let captured = interp::captured_flag(callee_regs);
-        interp::write_frame_header(vm, callee_regs, site.callee, std::ptr::null(), caller, captured);
+        // (No `CALLER`: compiled code's frame, whose header isn't written;
+        // see `interp::active_frame_of`.)
+        interp::write_frame_header(vm, callee_regs, site.callee, std::ptr::null(), std::ptr::null_mut(), captured);
+        // Its function too, which a frame the interpreter runs has (see
+        // `interp::calling_function`): a call bound by code wrote it.
+        if !site.by_code {
+            interp::set_frame_func(callee_regs, site.closure as *mut crate::object::Object);
+        }
         let r = materialize(vm, callee_regs, code, frame, exit_pc, acc);
         interp::drive(vm, r.pc, r.acc, r.regs)
     }

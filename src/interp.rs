@@ -5131,7 +5131,7 @@ fn call_function_on(vm: &mut Vm, f: Value, this: Value, args: &[Value]) -> crate
             return Err(Error::range_error("Maximum call stack size exceeded"));
         }
         let new = top.add(HEADER);
-        write_frame_header(vm, new, callee, std::ptr::null(), std::ptr::null_mut(), 0);
+        write_frame_header(vm, new, callee, std::ptr::null(), maker(vm), 0);
         set_header(new, FUNC, fo);
         *new = if callee.live().strict { this } else { sloppy_this(vm, this) };
         let k = args.len().min(callee.live().nparams as usize);
@@ -5195,7 +5195,7 @@ pub(crate) fn run_script_with(
             return Err(Error::range_error("Maximum call stack size exceeded"));
         }
         let new = top.add(HEADER);
-        write_frame_header(vm, new, code, std::ptr::null(), std::ptr::null_mut(), 0);
+        write_frame_header(vm, new, code, std::ptr::null(), maker(vm), 0);
         set_header(new, FUNC, func);
         *new = this;
         for i in 1..n {
@@ -5242,17 +5242,21 @@ unsafe fn with_top_acc<T>(regs: *mut Value, acc: Value, f: impl FnOnce(&mut Vm, 
     unsafe {
         let vm = &mut *frame_vm(regs);
         let saved = vm.native_top;
+        // (None at a handler's: the run's, `Vm::run_js`, see
+        // `active_frame_of`.)
+        debug_assert!(vm.interp_top.is_null());
         let top = regs.add((*frame_code(regs)).nregs as usize);
         // (In the stack: a frame ends by `stack_end`, the slot past it
         // spare, `vm::STACK_SPARE`.)
         debug_assert!((top as usize) < vm.stack_limit());
         *top = acc;
         vm.native_top = top.add(1);
+        vm.interp_top = regs;
         vm.safepoint(vm.native_top);
         let r = f(vm, Acc(top));
         let vm = &mut *frame_vm(regs);
         *top = Value::UNDEFINED;
-        vm.native_top = saved;
+        (vm.native_top, vm.interp_top) = (saved, std::ptr::null_mut());
         r
     }
 }
@@ -5317,6 +5321,75 @@ pub(crate) unsafe fn set_frame_function(regs: *mut Value, f: *mut Object) {
 /// The function frame `regs` runs (null if none recorded).
 pub(crate) unsafe fn frame_callee(regs: *mut Value) -> *mut Object {
     unsafe { header(regs, FUNC) }
+}
+
+/// The innermost frame running function `f` (a bytecode function) among
+/// the frames the interpreter's runtime call running now (`Vm::interp_top`)
+/// was made from: for the legacy `f.caller` (`builtins::legacy_caller`). None if JS ran since the interpreter's
+/// last runtime call began (compiled code's, whose frames have no complete
+/// header: a direct call writes none, an inlined call has no frame), or if
+/// the walk reaches a frame compiled code made before `f`'s.
+///
+/// Every frame the interpreter runs has its header written, `FUNC`
+/// included (the function, or null for a script's). A frame the
+/// interpreter called (`RET_PC` set) has its caller in `CALLER`, and one
+/// the runtime made for a native (`RET_PC` null) the interpreter's frame
+/// whose runtime call that native's is, or null (see [`maker`]): the
+/// interpreter ran them too. So the walk reads only headers written, and
+/// costs the calls nothing.
+#[cold]
+#[inline(never)]
+pub(crate) fn active_frame_of(vm: &Vm, f: Obj) -> Option<*mut Value> {
+    unsafe {
+        let mut regs = vm.interp_top;
+        // (Its runtime call's top is past its registers.)
+        if regs.is_null() || vm.native_top <= regs.add((*frame_code(regs)).nregs as usize) {
+            return None;
+        }
+        let code = f.code();
+        loop {
+            if header::<Object>(regs, FUNC) == f.ptr() && frame_code(regs) == code {
+                return Some(regs);
+            }
+            regs = header(regs, CALLER);
+            if regs.is_null() {
+                return None;
+            }
+        }
+    }
+}
+
+/// The function whose frame called frame `regs` (from
+/// [`active_frame_of`]): the interpreter's call's, or for a frame a
+/// native's call made (`f.call(…)`, `[].map(f)`), the frame calling that
+/// native, as the engines do. None for a script's or an `eval`'s code, or
+/// a frame compiled code called.
+#[cold]
+#[inline(never)]
+pub(crate) fn calling_function(regs: *mut Value) -> Option<Obj> {
+    unsafe {
+        let caller: *mut Value = header(regs, CALLER);
+        if caller.is_null() {
+            return None;
+        }
+        let g: *mut Object = header(caller, FUNC);
+        if g.is_null() {
+            return None;
+        }
+        let g = Obj::from_ptr(g);
+        // (An `eval`'s frame has the function whose bindings it reads.)
+        (g.class() == Class::Function && g.code() == frame_code(caller)).then_some(g)
+    }
+}
+
+/// What a new frame the runtime makes for a native, an `eval` or a
+/// generator's resumption gets as its `CALLER` (its `RET_PC` null, which
+/// is what `Return` and unwinding read): the interpreter's frame whose
+/// runtime call makes it, if no JS ran since that call began, else null.
+/// Read by [`active_frame_of`] only.
+#[inline(always)]
+pub(crate) fn maker(vm: &Vm) -> *mut Value {
+    vm.interp_top
 }
 
 pub(crate) unsafe fn frame_args(vm: &mut Vm, regs: *mut Value, spread: &mut Vec<Value>) -> (*const Value, usize) {
@@ -5865,6 +5938,8 @@ pub unsafe fn run_script(vm: &mut Vm, code: *const Code) -> Result<Value, Error>
         set_header(regs, RET_PC, std::ptr::null::<u8>());
         set_header(regs, CALLER, std::ptr::null::<Value>());
         *regs.sub(FLAGS) = Value::from_bits(0);
+        // (No function: see `calling_function`.)
+        set_header(regs, FUNC, std::ptr::null::<Object>());
         *regs = crate::object::object_value(vm.global);
         for i in 1..n {
             *regs.add(i) = Value::UNDEFINED;
@@ -6277,7 +6352,9 @@ pub(crate) unsafe fn call_from_jit(
             return Value::EMPTY;
         }
         let flags = if op == Op::Construct { CONSTRUCT } else { 0 };
-        write_frame_header(vm, new, callee, std::ptr::null(), regs, flags);
+        // (No `CALLER`: compiled code's frame, whose header isn't written;
+        // see `active_frame_of`.)
+        write_frame_header(vm, new, callee, std::ptr::null(), std::ptr::null_mut(), flags);
         set_header(new, FUNC, fo);
         *new = this;
         let k = argc.min(callee.live().nparams as usize);

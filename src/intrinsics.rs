@@ -668,7 +668,7 @@ pub(crate) fn get_from(vm: &mut Vm, start: Value, key: Key, receiver: Value) -> 
         if let Some(d) = vm.own_property(Obj::of(o), key) {
             if d.get.is_some() || d.set.is_some() {
                 return match d.get {
-                    Some(g) if !g.is_undefined() => vm.call_b(g, receiver, &[]).map(Fresh::take),
+                    Some(g) if !g.is_undefined() => vm.call_getter_at(g, Obj::of(o), key, receiver),
                     _ => Ok(Value::UNDEFINED),
                 };
             }
@@ -793,7 +793,7 @@ pub(crate) fn ordinary_set(vm: &mut Vm, start: Value, key: Key, v: Value, receiv
         if let Some(d) = vm.own_property(Obj::of(o), key) {
             if d.get.is_some() || d.set.is_some() {
                 return match d.set {
-                    Some(s) if !s.is_undefined() => vm.call_b(s, receiver, &[v]).map(|_| true),
+                    Some(s) if !s.is_undefined() => vm.call_setter_at(s, Obj::of(o), key, receiver, v).map(|_| true),
                     _ => Ok(false),
                 };
             }

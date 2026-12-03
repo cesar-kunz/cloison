@@ -127,6 +127,7 @@ share needs an `unsafe impl Send` ([docs/gc.md](docs/gc.md#what-the-compiler-che
 - [docs/opcode-targets.md](docs/opcode-targets.md) and
   [docs/arm64-targets.md](docs/arm64-targets.md): stencils against handwritten code
 - [docs/intl.md](docs/intl.md): the optional `Intl`
+- [docs/engines-vs-spec.md](docs/engines-vs-spec.md): where V8, SpiderMonkey and JavaScriptCore don't follow the spec, and what cloison does
 - [docs/sandbox.md](docs/sandbox.md): heap sandboxing, deferred
 - The commit messages are the design log: each step with what it
   measured.

@@ -157,6 +157,11 @@ Most of ES2018's failures (90) are property escapes' tests of code points
 Unicode 18 assigns: cloison's tables are Unicode 18's, this test262's
 Unicode 17's.
 
+Where the main engines don't follow the spec, cloison follows it, unless
+the spec costs much and no engine does it: then it behaves like them, with
+an option for test262 (`--strict-global-check`). See
+[engines-vs-spec.md](engines-vs-spec.md).
+
 The `Atomics` tests that need several agents run them as test262's
 `$262.agent` has them: each agent a thread with a VM of its own, sharing
 `SharedArrayBuffer`s' memory with the main one (`CanBlockIsFalse` tests

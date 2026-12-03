@@ -134,7 +134,7 @@ whether it may collect, which parameters it needs rooted, what it
 returns (and whether out of a parameter's cell), what it stores through
 each `&mut` parameter, and which parameters' cells it writes into, all
 in terms of its parameters. The summaries are iterated to a fixed point
-over all 8500 functions, about 13 rounds and 3 to 4 minutes.
+over all 9000 functions, about 17 rounds and 3 to 4 minutes.
 
 **Kinds, for precision.** Some values carry a kind:
 - `plain`: a new ordinary object or array, made by `vm.mu().new_plain()`
@@ -204,6 +204,7 @@ directive with its reason:
 | `internal-gc f i` | 3 | `f` collects only through argument `i` being one JS may see |
 | `internal-holds f i` | 2 | `f`'s result from such an internal argument is held by it |
 | `no-cell f` | 5 | `f` never returns a cell (the `Value` number constructors) |
+| `slot f i space` | 2 | `f`'s integer argument `i` names a slot in `space` (an iterator's state: `iterator::get`, `iterator::set`) |
 
 An annotation naming no function fails the run, since after a rename it
 would assert nothing.

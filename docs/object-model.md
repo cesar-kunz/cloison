@@ -313,14 +313,19 @@ the inline caches do. That's why tiering is the default.
 
 ### Deletes and dictionary mode
 
-A `delete` gives the object a **unique** shape of its own: a copy without
-the property, with a table and field cells of its own (`Vm::remove_named`);
-deleting the property it got last instead takes it back to the shared
-shape it got it from (`Vm::parent_without_last`).
+A `delete` gives the object a shape without the property
+(`Vm::delete_named`). From a shared shape, a plain object takes that
+shape's successor for the delete, which every object of it deleting that
+property shares (a transition under the name with the attributes
+`DELETED`, keeping the fields' cells); other objects get a **unique** shape
+of their own, with a table and field cells of their own. Deleting the
+property it got last instead takes it back to the shared shape it got it
+from (`Vm::parent_without_last`).
 Caches still hold it, so an object that deletes once and is read after
-keeps its reads cached. A plain object deleting **again** (not a
-prototype, nor the global object, nor one with flags) goes to **dictionary
-mode** (`Shape::dictionary`): its shape is its own and changes in place, a
+keeps its reads cached. A plain object deleting **again** (from a unique
+shape or a delete's successor, `Shape::from_delete`; not a prototype, nor
+the global object, nor one with flags) goes to **dictionary mode**
+(`Shape::dictionary`): its shape is its own and changes in place, a
 delete burying the property's slot (`Vm::dict_remove`),
 an add appending one (`Vm::transition_with`), the fields all one cell
 typed `Any` (`Vm::dictionary_cell`). No new shape, table or cell per add
@@ -380,9 +385,9 @@ mode turn out hot at cached sites.
 - **Property-access stencils** with the shape check and offset patched in as
   holes, fed by inline-cache feedback; a shape mismatch leaves through the
   existing exit stubs.
-- **Scalar replacement in the JIT** (later) uses VirtualObjects in its exit
-  metadata. Unlike V8, it rebuilds them as *internal* objects, a bump
-  allocation that is never traced unless still live at the next collection.
+- **Scalar replacement in the JIT** (in place: see Status) keeps the
+  objects it removed in its exit metadata, and allocates them at the exits
+  that need them (`materialize`), on the one heap of `docs/gc.md`.
 - **Collections and externalization are safepoints.** JIT code caches VM
   registers in machine registers, so the slots have to be written back
   where the collector can see and update them, as an exit already does.
@@ -845,7 +850,8 @@ In place:
   the location; named accesses are polymorphic (up to four shapes). Prototype loads cache the holder too. Prototypes
   get unique shapes, and adding a property to one bumps a global
   epoch that every cached prototype load checks. That is simpler than
-  per-prototype validity cells.
+  per-prototype validity cells. Compiled code is dropped only if it
+  relied on the prototype that changed (`Shape::proto_relied`).
 - Frames on a VM stack, entered and left by tail calls; `Construct` with
   the `this`-or-object rule; natives (`Array.prototype.push`).
 - The external bit, always set.

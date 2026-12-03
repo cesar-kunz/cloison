@@ -204,7 +204,7 @@ load about 30 of 96).
 ## Runtime (Rust)
 
 Each site below either reads `elems_len` as `length` or appends. Under
-`FAR` each must use `far_length(o)`, or insert through `far_set`:
+`FAR` each must use `far::length(o)`, or insert through `far::set`:
 
 - `length` reads: `props::own_property` (`Value::from_i32(elems_len)`; it
   must become `Value::number` because a length can exceed i32), and

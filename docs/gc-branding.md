@@ -1,6 +1,6 @@
 # Branded cells: letting the compiler check GC safety
 
-Status: 2026-11-25, on the `gc-handles` branch. Every module's calls that
+Status: 2026-11-25, merged to master on 2026-11-26. Every module's calls that
 may collect are branded, and every raw value taken out of a branded
 result either is checked by the compiler or states why it is safe.
 Natives take their arguments as `Args<'s>`, which only rooted values can

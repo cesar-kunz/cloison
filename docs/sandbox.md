@@ -504,8 +504,8 @@ sandbox.**
 - **Shapes and field-type cells:** the JIT relies on them for every type it
   assumes.
 - **JIT code, exit metadata and deopt (`Snapshot`).**
-- **The heap's allocation state:** the bump pointer is in the VM page; mark
-  bitmaps come later.
+- **The heap's allocation state:** the bump pointer is in the VM page; the
+  collector's side tables are outside the sandbox (below).
 
 The GC (`docs/gc.md`, built since on raw addresses) would fit inside this:
 
@@ -615,7 +615,7 @@ All of these are optional.
 | interpreter object access | as now | + `regs[-BASE]` load, usually hoisted |
 | out-of-line and elements | two dependent loads | the same, plus base-indexed addressing |
 
-The target is V8's: about 1% of cycles over the 77 benchmarks with
+The target is V8's: about 1% of cycles over the benchmarks of
 `perf.sh --ab`, with no regression beyond noise on the property-heavy
 benchmarks (DeltaBlue-class). arm64's extra `add` per displaced access is
 the most likely cost. If it shows, the stencils for repeated accesses to one

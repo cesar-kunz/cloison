@@ -23,9 +23,9 @@ target and that costs speed (speed comes first; noted per opcode).
 
 Toolchain regressions: `scripts/stencil-snapshot.sh [aarch64]` records every
 stencil's code under `$STENCIL_SNAPSHOTS/llvm-<version>-nightly-<date>/`, and
-`--compare` / `--diff NAME` show what a new LLVM changed. Take a snapshot
-after each `rustup update` (rust-toolchain.toml follows nightly) and check
-the stencils this document targets.
+`--compare` / `--diff NAME` show what a new LLVM changed. The toolchain is
+pinned (rust-toolchain.toml): take a snapshot on both sides of a bump and
+check the stencils this document targets.
 
 Below, `a` is a slot holding the register operand (esi / w25), `L` a jump
 target, `exit` a side exit (whose stub may undo an in-place result).

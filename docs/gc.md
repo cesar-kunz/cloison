@@ -45,15 +45,16 @@ moves cells only to empty fragmented blocks:
   Rust structure or compiled code refers to.
 
 Collections run only at safepoints: allocation never collects, so Rust
-runtime code may hold values in locals across allocations. Across a
-call that may collect (into JS, or a safepoint), a value in a Rust local
-stays valid because the native stack scan finds the word and pins its
-cell: it is kept alive and does not move, so the copy stays its address
-(the design). A value anywhere the scan doesn't see, a Rust heap
-container (`Vec`, `HashMap`), is neither: it goes in a handle (which a
-moving collection updates: read it back through the handle after the
-call), or the holder keeps every cell still meanwhile (`Vm::unmovable`,
-`with_args_on_stack`).
+runtime code may hold values in locals across allocations. Across a call
+that may collect (into JS, or a safepoint), a value in a Rust local
+keeps its address because the native stack scan finds the word and pins
+its cell: it does not move, so the copy stays its address (the design).
+What keeps it alive is a root: in Rust frames older than any compiled
+code running, a word only pins (Roots, 2). A value anywhere the scan
+doesn't see, a Rust heap container (`Vec`, `HashMap`), is neither: it
+goes in a handle (which a moving collection updates: read it back
+through the handle after the call), or the holder keeps every cell still
+meanwhile (`Vm::unmovable`, `with_args_on_stack`).
 
 ## Why not a copying nursery
 
@@ -457,9 +458,9 @@ measurement says the old generation fills with cells that die soon after.
    say) is in its `annotations.txt`; the hazards not fixed yet, in its
    `baseline.txt`, and CI fails on a new one ([gc-hazards.md](gc-hazards.md)).
 3. **The VM's own references**: the global object and the builtins'
-   prototypes and functions, the string constant table and
-   `single_chars`, `Code::constants`, open upvalues, a pending error's
-   value, the handle stack.
+   prototypes and functions, `single_chars`, `Code::constants`, open
+   upvalues, a pending error's value, the handle stack (the string
+   constants are a weak table: "Tables that keep addresses").
    Conservative scanning retains what stale words point to, and the VM
    stack had stale words where compiled code never writes: an inlined
    frame's registers, and registers the code keeps in machine registers,
@@ -473,38 +474,39 @@ measurement says the old generation fills with cells that die soon after.
    million cells and its heap at 640 MB.
 4. **References from Rust structures**: inline caches' holders
    (prototypes, cached callees), shapes' prototypes, call and
-   constructor sites, cells compiled code embeds, the string constants
-   and `Symbol.for`'s registry (the agent's, every realm's; its symbols
-   never die). The cells compiled code embeds are counted by owner
-   (`gc::KeptCells`: a lowering's, for the constants, callees and
-   prototypes its call sites check; a compiled version's, for its
-   relocations' immediates that are cells; a call site's dispatch, for
-   its closures): roots while the owner lives, which Rust's ownership
-   already ties to anything that can still run the code (a version on a
-   stack holds its `Rc`, a direct call bound to it holds one, an exit's
-   snapshot one); a full marking holds them weakly ("Compiled code's
-   cells"). They were kept for good, every cell compiled code ever
-   embedded: the web apps' echarts kept 170 MiB of 633 live only through
-   versions long dropped, pdfjs 115 of 360, sass 10.6 of 95. A function
-   the JIT took is never freed (its address keys the JIT's tables) but
-   once no full marking finds it live, its compiled code goes too
-   (`Vm::condemn_codes`). A major collection enumerates them. A minor
-   collection cannot afford to (there are hundreds of thousands of
-   inline-cache ways in TypeScript), so the store of a young cell into
-   one is logged (`Heap::note`, `Heap::note_slot`) and the log is a root
-   of the next minor collection, after which the cell is old.
+   constructor sites, cells compiled code embeds, and `Symbol.for`'s
+   registry (the agent's, every realm's; its symbols never die). The
+   cells compiled code embeds are counted by owner (`gc::KeptCells`: a
+   lowering's, for the constants, callees and prototypes its call sites
+   check; a compiled version's, for its relocations' immediates that are
+   cells; a call site's dispatch, for its closures): roots while the
+   owner lives, which Rust's ownership already ties to anything that can
+   still run the code (a version on a stack holds its `Rc`, a direct
+   call bound to it holds one, an exit's snapshot one); a full marking
+   holds them weakly ("Compiled code's cells"). They were kept for good,
+   every cell compiled code ever embedded: the web apps' echarts kept
+   170 MiB of 633 live only through versions long dropped, pdfjs 115 of
+   360, sass 10.6 of 95. A function's code the JIT took is freed once no
+   full marking finds it live and no live compiled code refers to it,
+   its compiled code with it (`Vm::condemn_codes`,
+   `jit::mark_referenced_codes`; it was kept for good until 2026-11-03).
+   A major collection enumerates them. A minor collection cannot afford
+   to (there are hundreds of thousands of inline-cache ways in
+   TypeScript), so the store of a young cell into one is logged
+   (`Heap::note`, `Heap::note_slot`) and the log is a root of the next
+   minor collection, after which the cell is old.
 
 ### Safepoints
 
-A collection runs only at a safepoint: allocation sets `gc_requested`
-when the nursery's budget is used, and never collects. Safepoints are
-the entries of the runtime functions that interpreter handlers and
-compiled code call to allocate or to call (creating objects, arrays and
-closures, `new`, calls into natives and through the runtime, the
-allocation slow paths of the stencils), and the tier-up exit of a loop.
-At those points every value is in a VM frame, a register or a native
-stack word, all of which the collection scans. A native that keeps
-values in a `Vec` across `call_function` (`sort`, `map`, `filter`,
+A collection runs only at a safepoint: allocation sets the heap's
+`requested` flag when the nursery's budget is used, and never collects.
+Safepoints are the entries of the runtime functions that interpreter
+handlers and compiled code call to allocate or to call (creating
+objects, arrays and closures, `new`, calls into natives and through the
+runtime, the allocation slow paths of the stencils), and the tier-up
+exit of a loop. At those points every value is in a VM frame, a register
+or a native stack word, all of which the collection scans. A native that
+keeps values in a `Vec` across `call_function` (`sort`, `map`, `filter`,
 `replace` with a function) holds them in a handle scope.
 
 ### The write barrier
@@ -514,7 +516,8 @@ into an object, runs the barrier (`heap::barrier`, and `barrier` in the
 stencils):
 
 ```text
-if v is a cell && meta(v) == YOUNG && meta(host) != YOUNG:
+if v is a cell && meta(v) & (YOUNG | COLOR | EVAC) != color(host)
+              && meta(host) != YOUNG:
     card(address stored to) = 1
 ```
 
@@ -523,6 +526,9 @@ shared reservation is placed (at 16 TiB) so both side tables hang off
 one constant, `SIDE` = 8 TiB, which arm64 builds in one `movz` and
 indexes with a shifted register; no operand is patched in. (macOS grants
 addresses asked for only from 8 TiB up, which rules out a zero `SIDE`.)
+`color(host)` is the heap's current color, kept in its slice's first
+granule (see "The major collection"): outside a cycle the test is
+`meta(v) == YOUNG`.
 A number store leaves at the first test, and the stencils whose value is
 known to be an int32 or a double have variants without the barrier
 (`set_own_n`, `set_keyed_nc_n`, …); booleans, `null` and `undefined`,

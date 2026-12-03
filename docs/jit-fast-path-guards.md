@@ -48,13 +48,16 @@ Few stencils test flags. Most of these cases change the receiver's
   caches it reads); a proxy has a root shape of its own.
 - **`proto_epoch`.** A property added to or deleted from a prototype, a
   relied-on slot changing, `setPrototypeOf` of a prototype bump it; a way
-  cached under another epoch is `Prop::None`.
+  cached under another epoch is `Prop::None`. Compiled code is dropped
+  only if it relied on that prototype (`Shape::proto_relied`,
+  `relied_slots`; `Vm::jit_proto_epoch`).
 - **`indices_protected`.** An indexed accessor or read-only element on any
   prototype, a proxy, typed array or `String` object as a prototype
   (`Vm::protect_indices`): keyed stores bail and `push` isn't inlined.
 - **Exact types.** A register typed `Obj(s)` is known to have shape `s`;
   `Ext(s)` is `s` or a descendant, valid while no object left `s`
-  (`Shape::left`, `lineage_relied`). The `_nc` ("no check") stencils run
+  (`Shape::left`, `lineage_relied`) and none became a prototype
+  (`Shape::proto_lineage`). The `_nc` ("no check") stencils run
   on these types, so whatever may change an object's shape must widen
   `Obj` to `Ext` (or forget it) in every register that may hold it: a
   call, a runtime store, an append, an inlined `push`.
@@ -76,7 +79,7 @@ Few stencils test flags. Most of these cases change the receiver's
 
 | Stencils | Checks | Why the rest is safe |
 |---|---|---|
-| `set_own*`, `set_oop*` (`_n`, `_d`) | shape; the value against the field's type (`check_acc_int`, `_dbl`, `_shape`) unless its type proves it | Read-only properties aren't cached; prototypes' and functions' constant fields go to `set_named_rt`; freezing changes the shape. |
+| `set_own*`, `set_oop*` (`_n`, `_d`) | shape; the value against the field's type (`check_acc_int`, `_dbl`, `_shape`) unless its type proves it | Read-only properties aren't cached; prototypes' and functions' constant fields go to `set_named_rt`; freezing changes the shape. Code that stored to an object by an `Ext` type, taking it for no prototype, is dropped when the object becomes one (`Shape::ext_store_relied`, fixed 2026-12-01). |
 | `set_tr*`, `set_tro*` (transitions) | the old shape; `set_tro` the out-of-line room (`rt_props_room`) | A non-extensible object has a fixed shape, no transitions. A setter or read-only property added to a prototype bumps both epochs. `exact_transition` checks the chain and `proxies_exist` when compiling. After it, `Obj` facts become `Ext`. |
 | `_nc` forms | nothing | The exact type `Obj(s)`. |
 | `set_named_rt*` (megamorphic) | `mega_store`: shape, name, field type; for a transition the epoch and room | `mega_store_note` records plain objects only, no prototypes, globals or constant fields; the runtime refuses accessors and exits when an epoch moved. |
@@ -140,7 +143,11 @@ code. Another realm's builtin is another object.
   `guard_this` (`guard_object_*`, exits to the call on a primitive) before
   a direct or inlined call, unless the receiver is known to be an object
   (`receiver_is_object`: the frame's own `this`, or the callee loaded from
-  it under object shapes). Self tail calls too (fixed 2026-11-30).
+  it under object shapes). Self tail calls too (fixed 2026-11-30). A
+  direct site's dispatch table enters such a callee only if the site's
+  receiver is an object (`CallSite::this_object`, fixed 2026-12-02); a
+  polymorphic inlined call with such a case on a primitive keeps the
+  callee's load (fixed 2026-12-02).
 - **`undefined` or `null` `this`** (`f.call(null, …)`, `nullable_this`):
   such a call to a callee reading `this` isn't inlined, called directly or
   tail-called; the runtime converts it. A call without a receiver passes

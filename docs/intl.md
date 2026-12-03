@@ -33,7 +33,8 @@ and `organizeImports` asks `Intl.Collator.supportedLocalesOf`); and
 - `Intl.Collator.supportedLocalesOf(locales, options)`.
 - `String.prototype.localeCompare(that, locales, options)` compares as
   `Intl.Collator(locales, options)` does (ECMA-402's definition of it;
-  without the feature it compares code units). TiddlyWiki sorts its
+  without the feature it compares code units of the strings in NFD,
+  so canonically equivalent ones are equal). TiddlyWiki sorts its
   titles with it. Without locales and options it is one collator, made
   once. With a locale string and no options (`x.localeCompare(y, "en")`)
   the string's collator is kept, by the string as given, so a call

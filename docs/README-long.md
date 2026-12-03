@@ -175,11 +175,12 @@ Temporal has the ISO 8601 calendar alone (as without ECMA-402), and
 takes named time zones from the system's database (`TZDIR`, else
 `/usr/share/zoneinfo`).
 
-`Intl` (ECMA-402) is an optional feature, `cargo build --features
-intl`: `Intl.Collator` alone so far, on ICU4X, its locale data (English)
-a file read at runtime (`CLOISON_INTL_DATA`). See [docs/intl.md](intl.md).
-`String.prototype.normalize` has all four forms without it, from tables
-generated from Unicode 18 (`scripts/unicode-norm.py`).
+`Intl` (ECMA-402) is an optional feature, `cargo build --features intl`:
+`Intl.Collator` and `Intl.Segmenter` so far, on ICU4X, its locale data
+(English) a file read at runtime (`CLOISON_INTL_DATA`). See
+[docs/intl.md](intl.md). `String.prototype.normalize` has all four forms
+without it, from tables generated from Unicode 18
+(`scripts/unicode-norm.py`).
 
 Realms (`ShadowRealm`, `$262.createRealm`) share the one heap: each
 has its own global object and intrinsics, which a call of another
@@ -259,11 +260,15 @@ checkout in `test262/`), which writes the table above;
 `scripts/test262-check.py` compares its failures with those known
 (`tests/test262-known-fails.txt`, which names the test262 commit).
 
-GitHub Actions runs the tests on x86-64, `cargo fmt --check` and
-`cargo clippy --all-targets -- -D warnings` (also with `intl`) for every
-pull request and push to master (`.github/workflows/ci.yml`), and nightly the tests on arm64
-and with the `intl` feature, and test262 against the failures known
-(`nightly.yml`, also run by hand from the Actions tab).
+GitHub Actions runs, for every pull request and push to master
+(`.github/workflows/ci.yml`), the tests on x86-64 (also with `gc-check`,
+and with debug assertions), the scripts with Rust's native roots
+dropped and a collection at every safepoint, the GC hazard analysis,
+`cargo fmt --check`, the unsafe and `take` checks, and
+`cargo clippy --all-targets -- -D warnings` (also with `intl`); and
+nightly the tests on arm64 and with the `intl` feature, the scripts with
+every collection moving and in every tier, and test262 against the
+failures known (`nightly.yml`, also run by hand from the Actions tab).
 
 ```sh
 cargo test --release
@@ -286,40 +291,42 @@ the reports known benign, each with why.
 
 Scripts in `scripts/`: `stencil-listing.py` lists every stencil as the
 JIT emits it, with instruction counts (`docs/arm64-targets.md` holds
-them against handwritten arm64 code); `tiers.sh` times every micro in cloison and in V8
-capped at each tier; `octane.sh` runs Octane (`SCORE=1` for scores);
-`perf.sh --ab` compares two builds; `jit-asm.sh` and `stencils-asm.sh`
-disassemble generated code and stencils; `sizes.sh --record` appends
-sizes; `octane-sizes.sh` reports per Octane benchmark the bytecode, the
-machine code and the compile time cloison spends, against V8, JavaScriptCore,
-SpiderMonkey and QuickJS (installed with `jsvu`, measured once per
-version: `bench/octane-sizes-engines.tsv`), with each engine's runtime
-size; `--record` appends cloison's to `bench/octane-sizes.tsv`.
-`octane-memory.sh` reports per Octane benchmark the peak and mean RSS of
-cloison and of those engines (`bench/octane-memory-engines.tsv`), and
-cloison's collections: pauses, the heap's peak against the most found
-live; `--record` appends cloison's to `bench/octane-memory.tsv`.
-`octane-tiers.sh` scores Octane in cloison's interpreter and JIT and in
-each of V8's tiers (`docs/octane-tiers.md`); `quiet.sh` runs a command
-pinned to the idlest core; `vs-v8.sh` times every micro against Node and
-`vs-maglev.sh` compares the machine code with Maglev's, function by
-function; `jit-profile.sh` profiles compiled code per stencil piece;
+them against handwritten arm64 code); `tiers.sh` times every micro in
+cloison and in V8 capped at each tier; `octane.sh` runs Octane, cloned
+into `$OCTANE`, which it and the scripts built on it need (`SCORE=1` for
+scores); `perf.sh --ab` compares two builds; `jit-asm.sh` and
+`stencils-asm.sh` disassemble generated code and stencils; `sizes.sh
+--record` appends sizes; `octane-sizes.sh` reports per Octane benchmark
+the bytecode, the machine code and the compile time cloison spends,
+against V8, JavaScriptCore, SpiderMonkey and QuickJS (installed with
+`jsvu`, measured once per version: `bench/octane-sizes-engines.tsv`),
+with each engine's runtime size; `--record` appends cloison's to
+`bench/octane-sizes.tsv`. `octane-memory.sh` reports per Octane
+benchmark the peak and mean RSS of cloison and of those engines
+(`bench/octane-memory-engines.tsv`), and cloison's collections: pauses,
+the heap's peak against the most found live; `--record` appends
+cloison's to `bench/octane-memory.tsv`. `octane-tiers.sh` scores Octane
+in cloison's interpreter and JIT and in each of V8's tiers
+(`docs/octane-tiers.md`); `quiet.sh` runs a command pinned to the idlest
+core; `vs-v8.sh` times every micro against Node and `vs-maglev.sh`
+compares the machine code with Maglev's, function by function;
+`jit-profile.sh` profiles compiled code per stencil piece;
 `dispatch-asm.sh` disassembles the interpreter's handlers;
 `stencil-targets.py` counts each hot stencil family's instructions
 against the handwritten target in its `// target` comment (`--check`
-fails on a change).
-`bench/sparse/sweep.sh` and `pareto.py` choose the sparse-array settings
-(`bench/sparse/README.md`). `scripts/compare/` compares cloison with the
-jsvu engines, with and without their JITs: `startup.py` (an empty script's
-time, instructions and memory), `octane.py` (scores, and the fixed work's
-instructions, CPU time and peak RSS), `gcgen.py` (generations and pauses
-from each collector's trace), `m3.py` (bytes per object of each kind, from
-the RSS `probe.py` samples after full collections), `compile.py` (loading,
-JIT compile time, deoptimizations), `probes.py` (memory given back, limits,
-realms), `webapps.py` (real web apps' bundles: time, peak RSS and
-whether they did the reference's work), `report.py` (the tables, ratios and ranks) and
-`chart.py` (the README's chart, from `octane.tsv` and `startup.tsv`), results in
-`bench/compare/`.
+fails on a change). `bench/sparse/sweep.sh` and `pareto.py` choose the
+sparse-array settings (`bench/sparse/README.md`). `scripts/compare/`
+compares cloison with the jsvu engines, with and without their JITs:
+`startup.py` (an empty script's time, instructions and memory),
+`octane.py` (scores, and the fixed work's instructions, CPU time and
+peak RSS), `gcgen.py` (generations and pauses from each collector's
+trace), `m3.py` (bytes per object of each kind, from the RSS `probe.py`
+samples after full collections), `compile.py` (loading, JIT compile
+time, deoptimizations), `probes.py` (memory given back, limits, realms),
+`webapps.py` (real web apps' bundles: time, peak RSS and whether they
+did the reference's work), `report.py` (the tables, ratios and ranks)
+and `chart.py` (the README's chart, from `octane.tsv` and
+`startup.tsv`), results in `bench/compare/`.
 
 Environment flags: `CLOISON_NO_JIT` (the interpreter alone),
 `CLOISON_NO_RX_JIT` (regexps interpreted), `CLOISON_WARM` (compile warm
@@ -393,11 +400,11 @@ choices, so `rust-toolchain.toml` pins the nightly, and a bump is a
 deliberate change. The build checks every stencil's code for what the
 JIT relies on (`build/verify.rs`: it decodes, its relocations are
 branches' or operands' fields, its local branches stay inside, it
-references no data, an exit comes before any store) and fails
-otherwise. `scripts/stencil-snapshot.sh` compares the stencils of two
-toolchains, `scripts/stencils-asm.sh` disassembles them, and the
-generated `stencils.rs` (in `target/*/build/cloison-*/out/`) can be
-diffed between targets.
+references no data, an exit comes before any store) and fails otherwise.
+`scripts/stencil-snapshot.sh` compares the stencils of two toolchains
+(snapshots kept in `$STENCIL_SNAPSHOTS`), `scripts/stencils-asm.sh`
+disassembles them, and the generated `stencils.rs` (in
+`target/*/build/cloison-*/out/`) can be diffed between targets.
 
 ## Where it falls short
 

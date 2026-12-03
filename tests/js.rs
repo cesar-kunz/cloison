@@ -4770,6 +4770,98 @@ t;";
     assert!(vm.jit_stats("each").is_none(), "{:?}", vm.jit_stats("each"));
 }
 
+/// A function whose compiled code is dropped again and again (here with
+/// all compiled code, by an array's `length` made read-only) compiles the
+/// same code each time: those compilations repeat earlier ones, and up
+/// to half a budget's worth aren't charged, so it is still compiled after
+/// more drops than its budget has compilations.
+#[test]
+fn compilations_repeating_earlier_ones_are_not_charged() {
+    let src = "function B() {} B.prototype.m = function () { return 1; };
+function hot(o, n) { var s = 0; for (var i = 0; i < n; i++) s += o.m(); return s; }
+var t = 0, b = new B();
+for (var k = 0; k < 48; k++) { t += hot(b, 100); Object.defineProperty([k], 'length', { writable: false }); }
+t;";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    vm.set_tier_back_edges(10);
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), "4800");
+    let st = vm.jit_stats("hot").expect("hot compiled");
+    assert!(st.repeats >= 8 && st.compiles + st.repeats >= 40 && st.compiles < 32, "{st:?}");
+}
+
+/// Versions of an entry for other types are charged, with no epoch moved
+/// or after one: their code may be another's stencil for stencil, but it
+/// repeats none (the repeat's key has the version's types). Only the
+/// version compiled again for the types it had before the move is.
+#[test]
+fn versions_for_other_types_are_charged() {
+    let src = "function f(o) { var s = 0; for (var i = 0; i < 20; i++) s += o.x; return s; }
+var objs = [];
+for (var k = 0; k < 4; k++) { var o = {}; o['p' + k] = 1; o.x = k; objs.push(o); }
+var t = 0;
+for (var j = 0; j < 3000; j++) t += f(objs[0]);
+// (All compiled code dropped: the epochs move.)
+Object.defineProperty([1], 'length', { writable: false });
+for (var j = 0; j < 30000; j++) t += f(objs[j & 3]);
+t;";
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&cloison::js::compile(src).unwrap()).unwrap(), &vm), "900000");
+    let st = vm.jit_stats("f").expect("f compiled");
+    assert!(st.repeats <= 1 && st.compiles >= 4, "{st:?}");
+}
+
+/// A large function out of compilations (4 at its size), whose code stays
+/// and exits at an addition overflowing in one call in two, compiles once
+/// more after many such exits, widening it, and exits no more there.
+/// (jsnes's `emulate` exited 60 million times so at two named loads.)
+#[test]
+fn code_out_of_compilations_exiting_compiles_again() {
+    let body = "s = s + n; ".repeat(1500);
+    let src = format!(
+        "function big(o, n) {{ var s = 0; {body} return (s + o.x) + (s + o.y) + (s + o.z) + (s + o.w) + (s + o.v); }}
+var B = 2147483000;
+function mk(i) {{ return {{ x: i == 1 ? B : 1, y: i == 2 ? B : 1, z: i == 3 ? B : 1, w: i == 4 ? B : 1, v: i == 5 ? B : 1 }}; }}
+var objs = [mk(0), mk(1), mk(2), mk(3), mk(4), mk(5)];
+// (Interpreted, its rest parameter: its calls run `big` from its start.)
+function drive(m, ...xs) {{
+  var t = 0;
+  for (var j = 0; j < m; j++) t += big(objs[j < 1000 ? 0 : (j & 1) * Math.min(5, (j / 1000) | 0)], 1);
+  return t;
+}}
+drive(60000);"
+    );
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&cloison::js::compile(&src).unwrap()).unwrap(), &vm), "63351198770500");
+    let st = vm.jit_stats("big").expect("big compiled");
+    // (Without the regrant: 28,000 exits, 27,500 of them at the last add.)
+    assert!(st.compiles == 5 && st.exits < 12_000, "{st:?}");
+}
+
+/// A function out of compilations whose loop is still hot compiles once
+/// more after many of its loop's entries were refused, and runs its loop
+/// compiled again. (A loop entry wasn't granted any: pdf.js's
+/// `quantizeAndInverse` had its loop's entry refused 13,000 times.)
+#[test]
+fn a_hot_loop_out_of_compilations_compiles_again() {
+    let setup = "function B() {} B.prototype.m = function () { return 1; };
+function hot(o, n) { var s = 0; for (var i = 0; i < n; i++) s += o.m(); return s; }
+var t = 0, b = new B();
+for (var k = 0; k < 120; k++) { t += hot(b, 100); Object.defineProperty([k], 'length', { writable: false }); }
+t;";
+    // (Called from interpreted code, its rest parameter's: from `hot`'s
+    // start, which runs its loop.)
+    let more = "function drive(n, ...xs) { var u = 0; for (var k = 0; k < n; k++) u += hot(b, 100); return u; }
+t += drive(2000); t;";
+    let mut vm = Vm::new();
+    vm.set_tier_back_edges(10);
+    assert_eq!(display(vm.run(&cloison::js::compile(setup).unwrap()).unwrap(), &vm), "12000");
+    let before = vm.jit_stats("hot").expect("hot compiled");
+    assert_eq!(display(vm.run(&cloison::js::compile(more).unwrap()).unwrap(), &vm), "212000");
+    let after = vm.jit_stats("hot").unwrap();
+    assert!(after.compiles > before.compiles && after.osr_entries > before.osr_entries + 1000, "{before:?} {after:?}");
+}
+
 /// A function whose prologue exits compiled code (a rest parameter,
 /// `new.target`) runs interpreted: entered at its calls, it would leave
 /// at once, and its short loops entered at each call cost more than they

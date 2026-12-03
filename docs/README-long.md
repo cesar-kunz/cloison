@@ -57,9 +57,12 @@ instruction.
     loads reused across joins, and jumps on a known boolean threaded
     past its test;
   - a function's compilations are capped by its size (`max_compiles`),
-    and so are the type-keyed versions of an entry before it compiles
-    for any types (`max_versions`: 4 under 400 instructions, 2 under
-    1,600, then 1);
+    not counting those that repeat an earlier one's code after its
+    epochs moved (`note_repeat`), with a few more, further and further
+    apart, for one still hot once out of them (`regrant`), and so are
+    the type-keyed versions of an entry before it compiles for any
+    types (`max_versions`: 4 under 400 instructions, 2 under 1,600,
+    then 1);
   - register fields are patched while copying, so a stencil's per-slot
     variants are one template (on x86-64, one per REX class): x86-64's
     3,969 stencils (174 KB of code) are 1,656 table entries (84 KB),
@@ -341,8 +344,9 @@ its entries fewer versions, 400), `CLOISON_JIT_VERSIONS` (versions an
 entry keeps before compiling for any types, 4) and
 `CLOISON_JIT_RESERVE_CALLS` (calls a spent function's start waits for its
 last compilation, 1,000), `CLOISON_JIT_REGRANTS` (compilations more for a
-start refused for good, 1) and `CLOISON_JIT_REGRANT_CALLS` (the calls each
-waits for, 10,000), also read when building,
+function out of them still hot, 8) and `CLOISON_JIT_REGRANT_CALLS` (the
+calls refused the first waits for, 10,000, a loop's entry counting 10
+and an exit 1; each next waits twice as long), also read when building,
 `CLOISON_PERF_MAP` (names JIT code for `perf`),
 `CLOISON_NO_QUICKEN`, `CLOISON_COUNT`, `CLOISON_CODE_SHIFT`; for the collector,
 `CLOISON_GC_STATS` (each collection), `CLOISON_GC_FRAG` (blocks by occupancy and what could not move, after stop-the-world full collections), `CLOISON_GC_NURSERY` (MiB, fixed; else 8 to 32, grown on minor collections' share of the time),

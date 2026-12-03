@@ -6051,10 +6051,9 @@ const ENTER_UNWIND: u64 = 4;
 fn not_compiled(code: &Code) {
     let left = if !code.calls_interpret.get() {
         0
-    } else if code.jit.borrow().as_ref().is_some_and(|f| f.can_regrant()) {
-        crate::jit::regrant_calls()
     } else {
-        i32::MAX
+        let Ok(mut slot) = code.jit.try_borrow_mut() else { return };
+        slot.as_mut().and_then(|f| f.regrant_calls_left()).unwrap_or(i32::MAX)
     };
     code.calls_left.set(left);
 }
@@ -6064,7 +6063,7 @@ fn not_compiled(code: &Code) {
 fn regrant(code: &Code) {
     if code.calls_interpret.get()
         && let Ok(mut slot) = code.jit.try_borrow_mut()
-        && slot.as_mut().is_some_and(|f| f.regrant())
+        && slot.as_mut().is_some_and(|f| f.calls_refused())
     {
         code.calls_interpret.set(false);
     }

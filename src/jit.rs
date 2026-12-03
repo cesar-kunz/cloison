@@ -1381,9 +1381,11 @@ fn rt_set_keyed(args: Value, _: Value, regs: *mut Value) -> u64 {
     let (o, key, v) = (a[0], a[1], a[2]);
     // A named property (a table keyed by strings: TypeScript's hash
     // tables left at each `this.table[key] = data` once given up on, 391
-    // times a run in `find`). If that changed what compiled code relies
-    // on (an epoch moved), leave: the interpreter stores again, the same.
-    if o.is_cell() && key.is_cell() && Obj::of(key).class() == Class::String {
+    // times a run in `find`; a symbol's, Sass's `target[init.arrayRti] =
+    // rti` on arrays, 4.5 M exits a run). If that changed what compiled
+    // code relies on (an epoch moved), leave: the interpreter stores
+    // again, the same.
+    if o.is_cell() && key.is_cell() && matches!(Obj::of(key).class(), Class::String | Class::Symbol) {
         let before = (vm.proto_epoch, vm.field_epoch, vm.code_epoch);
         vm.store_failed = false;
         return reading(vm, |vm| {
@@ -1395,21 +1397,19 @@ fn rt_set_keyed(args: Value, _: Value, regs: *mut Value) -> u64 {
         });
     }
     if !o.is_cell() || !key.is_int32() || key.as_i32_unchecked() < 0 {
-        return 0;
+        // (A double naming an index of a typed array, as below: SiYuan's
+        // typed arrays indexed by sums of doubles left 0.4 M times a run.)
+        return u64::from(
+            key.is_number() && v.is_number() && typed_index(o, key).is_some_and(|i| typed_store_at(o, i, v)),
+        );
     }
     // A number into a mutable typed array within its length: stored as
     // is (its conversion calls no code), no property key made.
     if v.is_number()
         && let Some(i) = typed_index(o, key)
+        && typed_store_at(o, i, v)
     {
-        unsafe {
-            let p = Obj::of(o);
-            if !crate::typed::is_immutable_view(p) {
-                let kind = crate::object::TypedKind::from_u8(p.kind());
-                kind.store_value(p.elems().cast(), i, v);
-                return 1;
-            }
-        }
+        return 1;
     }
     let p = Obj::of(o);
     match p.class() {
@@ -1426,12 +1426,27 @@ fn rt_set_keyed(args: Value, _: Value, regs: *mut Value) -> u64 {
             return 0;
         }
         Class::TypedArray => {}
-        // (Far past a plain object's elements: a named property, a
-        // transition. An array's far elements are no property: see
-        // `far`.)
+        // (Far past a plain object's elements, where `Vm::set_keyed` makes
+        // it a named property, a transition (`Vm::sparse_key`): stored as
+        // the named stores above are, not on a prototype or the global
+        // object, and leaving if an epoch moved. Sass's hash tables,
+        // `Object.create(null)` keyed by 30-bit hash codes, left at each
+        // new key, 0.9 M times a run. An array's far elements are no
+        // property: see `far`.)
         Class::Plain => {
-            if key.as_i32_unchecked() as usize > p.elems_len() as usize * 2 + 1024 {
-                return 0;
+            if vm.sparse_key(p, key.as_i32_unchecked() as u32) {
+                if p.flags() & crate::object::PROTOTYPE != 0 || p == vm.global_obj() {
+                    return 0;
+                }
+                let before = (vm.proto_epoch, vm.field_epoch, vm.code_epoch);
+                vm.store_failed = false;
+                return reading(vm, |vm| {
+                    u64::from(
+                        vm.set_keyed(o, key, v).is_ok()
+                            && (vm.proto_epoch, vm.field_epoch, vm.code_epoch) == before
+                            && !vm.store_failed,
+                    )
+                });
             }
         }
         Class::Array => {}
@@ -1445,6 +1460,21 @@ fn rt_set_keyed(args: Value, _: Value, regs: *mut Value) -> u64 {
     // strict code. One whose conversion needed a call too.)
     vm.store_failed = false;
     reading(vm, |vm| u64::from(vm.set_keyed(o, key, v).is_ok() && !vm.store_failed))
+}
+
+/// Number `v` stored at index `i` (within its length) of typed array `o`,
+/// unless its view is immutable.
+#[inline(always)]
+fn typed_store_at(o: Value, i: usize, v: Value) -> bool {
+    let p = Obj::of(o);
+    if crate::typed::is_immutable_view(p) {
+        return false;
+    }
+    unsafe {
+        let kind = crate::object::TypedKind::from_u8(p.kind());
+        kind.store_value(p.elems().cast(), i, v);
+    }
+    true
 }
 
 /// `o.name` (`name` an `Atom`), or 0 where it would throw or call a

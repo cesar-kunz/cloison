@@ -5,7 +5,7 @@
 4 src/bin/cloison.rs
 2 src/bin/dispatch_bench.rs
 8 src/brand.rs
-30 src/builtins.rs
+31 src/builtins.rs
 14 src/collections.rs
 11 src/date.rs
 5 src/dispose.rs
@@ -42,4 +42,4 @@
 1 src/value.rs
 184 src/vm.rs
 187 stencils/stencils.rs
-233 (Obj::from_ptr bridges)
+231 (Obj::from_ptr bridges)

@@ -59,3 +59,12 @@ cloison	m8	depth	18727
 cloison	m8	string	1073741824
 cloison	f3	us_per_realm	892
 cloison	f3	kb_per_realm	689.6
+cloison	m7	before_mb	6.8
+cloison	m7	peak_mb	417.1
+cloison	m7	after_mb	135.9
+cloison	m7	after_0_5s_mb	135.9
+cloison	m7	after_2s_mb	135.9
+cloison	m8	depth	18727
+cloison	m8	string	1073741824
+cloison	f3	us_per_realm	888
+cloison	f3	kb_per_realm	698.9

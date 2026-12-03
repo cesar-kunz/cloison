@@ -152,3 +152,25 @@ cloison	Map entry	bytes	122.6
 cloison	Map entry	bytes_at_2n	118.9
 cloison	array element (int)	bytes	16.9
 cloison	array element (int)	bytes_at_2n	17.1
+cloison	empty {}	bytes	48.1
+cloison	empty {}	bytes_at_2n	49.3
+cloison	{a,b,c} literal	bytes	115.3
+cloison	{a,b,c} literal	bytes_at_2n	99.6
+cloison	ctor, 3 fields	bytes	80.6
+cloison	ctor, 3 fields	bytes_at_2n	83.2
+cloison	{10 props} literal	bytes	149.9
+cloison	{10 props} literal	bytes_at_2n	143.1
+cloison	array [i,i,i]	bytes	114.4
+cloison	array [i,i,i]	bytes_at_2n	99.2
+cloison	array of 3 doubles	bytes	83.6
+cloison	array of 3 doubles	bytes_at_2n	84.7
+cloison	closure	bytes	213.9
+cloison	closure	bytes_at_2n	199.8
+cloison	string, 16 chars	bytes	100.0
+cloison	string, 16 chars	bytes_at_2n	100.9
+cloison	heap double	bytes	0.0
+cloison	heap double	bytes_at_2n	0.1
+cloison	Map entry	bytes	122.6
+cloison	Map entry	bytes_at_2n	119.1
+cloison	array element (int)	bytes	16.9
+cloison	array element (int)	bytes_at_2n	17.2

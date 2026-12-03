@@ -415,8 +415,10 @@ diffed between targets.
   fields, iterator helpers, `using` declarations and modules (top-level
   `await`, `import()`, JSON modules) and arrays of any length up to
   2^32 − 1, sparse ones too, are in, and decorators (the stage 3
-  proposal, with auto-accessors and metadata; `src/decorators.rs`);
-  Unicode's identifier tables are not.
+  proposal, with auto-accessors and metadata; `src/decorators.rs`), as
+  are Unicode's identifier tables. Proper tail calls run only with
+  `--tail-calls`, as V8 and SpiderMonkey have none
+  ([engines-vs-spec.md](engines-vs-spec.md)).
   See [Standards support](#standards-support) for test262 by edition;
   Octane and the microbenchmarks are also checked against Node.
 - **Nightly only**, and Linux is the reference; macOS runs on Apple silicon only.

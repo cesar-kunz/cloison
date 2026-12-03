@@ -15,17 +15,20 @@ copy-and-patch JIT, in one small static binary.
   <img alt="Bar charts, measured nightly: Octane's geomean score with JITs off (each engine's interpreter) and with JITs up to a like tier (V8's Sparkplug and Maglev, JavaScriptCore's Baseline and DFG, SpiderMonkey's Baseline; the full engines fainter), an empty script's RSS and Octane's peak RSS; cloison against V8, JavaScriptCore, SpiderMonkey, QuickJS and KetteVM (on the two Octane benchmarks it runs). The tables below have the figures." src="https://raw.githubusercontent.com/cesar-kunz/cloison/bench/chart-light.svg">
 </picture>
 
-- **Small**: one 6.5 MB static binary, no other files; an empty script runs
+- **Small**: one 7.1 MB static binary, no other files; an empty script runs
   in 2 ms and 4.5 MB of RSS.
-- **The fastest interpreter measured on Octane**: 1.38× V8's Ignition, 1.8×
-  JavaScriptCore's LLInt, 2.6× QuickJS, 3.9× SpiderMonkey's interpreter.
+- **The fastest interpreter measured on Octane**: 1.39× V8's Ignition, 1.8×
+  JavaScriptCore's LLInt, 2.6× QuickJS, 3.5× SpiderMonkey's interpreter.
 - **A copy-and-patch JIT** (x86-64 and arm64) that LLVM writes ahead of
-  time: 3× V8's Sparkplug on Octane, ahead of Maglev on DeltaBlue and
-  Richards, 5.7× OpenHarmony's ARK JIT (on the six benchmarks it runs).
-- **Lean on Octane**: a 72 MB peak with the JIT (V8 67, SpiderMonkey 82,
-  JavaScriptCore 218), 50 MB without.
-- **Modern JavaScript**: ES5 through ES2026 and most Stage 3 proposals,
-  98.4% of test262.
+  time: 3.2× V8's Sparkplug on Octane, ahead of Maglev on Richards and
+  level on DeltaBlue, 5.7× OpenHarmony's ARK JIT (on the six benchmarks
+  it runs).
+- **Lean on Octane**: a 73 MB peak with the JIT (V8 67, SpiderMonkey 81,
+  JavaScriptCore 218), 51 MB without.
+- **Modern JavaScript**: ES5 through ES2026 and the Stage 3 proposals
+  test262 covers, decorators and auto-accessors among them: 99.8% of
+  test262. Proper tail calls with `--tail-calls`, off by default as in V8
+  and SpiderMonkey ([where engines and the spec differ](docs/engines-vs-spec.md)).
 - **Real applications run**: TypeScript's compiler, pdf.js, Excalidraw,
   ECharts, Sass, MathJax and more; interpreted, the fastest interpreter
   measured: 1.10× V8's Ignition, 2.9× SpiderMonkey's interpreter.
@@ -51,17 +54,17 @@ Octane on Linux x86-64 (higher is better; geomeans over its 15 benchmarks):
 
 | | cloison | V8 | JavaScriptCore | SpiderMonkey | QuickJS |
 |---|---:|---:|---:|---:|---:|
-| without a JIT | **7,750** | 5,625 | 4,359 | 2,002 | 3,003 |
-| with a JIT | 29,760 | 77,321 | 72,564 | 47,163 | — |
+| without a JIT | **7,806** | 5,613 | 4,308 | 2,213 | 3,018 |
+| with a JIT | 29,256 | 77,866 | 73,413 | 46,933 | — |
 
 Size and memory (lower is better):
 
 | | cloison | V8 | JavaScriptCore | SpiderMonkey | QuickJS |
 |---|---:|---:|---:|---:|---:|
-| binary, MB | 6.5 | 35.6 + 10.8 ICU | 36.8 + 39 ICU | 44.7 | 2.9 |
+| binary, MB | 7.1 | 35.6 + 10.8 ICU | 36.8 + 39 ICU | 44.7 | 2.9 |
 | empty script, RSS MB | 4.5 | 16.5 | 31.5 | 19.5 | 3.0 |
-| Octane peak RSS, JIT, MB | 72 | 67 | 218 | 82 | — |
-| Octane peak RSS, no JIT, MB | 50 | 56 | 108 | 76 | 28 |
+| Octane peak RSS, JIT, MB | 73 | 67 | 218 | 81 | — |
+| Octane peak RSS, no JIT, MB | 51 | 56 | 108 | 75 | 28 |
 
 The reports, with every benchmark, the engines' versions and flags, ARK
 and KetteVM:

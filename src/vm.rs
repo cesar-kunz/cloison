@@ -6516,11 +6516,13 @@ impl Vm {
             if obj.is_undefined() || obj.is_null() {
                 return Err(Error::type_error(format!("Cannot set properties of {obj:?}")));
             }
-            if let Key::Name(a) = self.property_key(key) {
-                return self.set_primitive(obj, a, value);
-            }
-            self.store_failed = true;
-            return Ok(());
+            return match self.property_key(key) {
+                Key::Name(a) => self.set_primitive(obj, a, value),
+                Key::Index(i) => {
+                    let p = if obj.is_number() { self.number_prototype } else { self.boolean_prototype };
+                    self.set_primitive_element(obj, object_value(p), i, value)
+                }
+            };
         }
         if crate::proxy::chain_has_proxy(self, Obj::of(obj)) {
             let k = self.property_key(key);
@@ -6542,17 +6544,17 @@ impl Vm {
             // A string's characters can't be changed; a typed array stores
             // within its length only (a buffer has no elements).
             match o.class() {
-                // (Nor a symbol's or a bigint's: a primitive's own
-                // property can't be made, §10.1.9.2 step 2.c, and a
-                // strict store throws, but for a setter on its prototype
-                // chain.)
+                // (Nor a string's other elements, a symbol's or a
+                // bigint's: a primitive's own property can't be made,
+                // §10.1.9.2 step 2.c, and a strict store throws, but for
+                // a setter on its prototype chain.)
                 Class::String | Class::Symbol | Class::BigInt => {
-                    if o.class() != Class::String {
-                        let p = self.realm_proto(o).map_or(o.shape().live().proto, |p| object_value(p.ptr()));
-                        return self.set_primitive_element(obj, p, i, value);
+                    if o.class() == Class::String && string_units(obj).is_some_and(|u| (i as usize) < u.len()) {
+                        self.store_failed = true;
+                        return Ok(());
                     }
-                    self.store_failed = true;
-                    return Ok(());
+                    let p = self.realm_proto(o).map_or(o.shape().live().proto, |p| object_value(p.ptr()));
+                    return self.set_primitive_element(obj, p, i, value);
                 }
                 Class::TypedArray => {
                     // (An immutable buffer's element can't be set.)

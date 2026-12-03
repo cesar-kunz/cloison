@@ -252,6 +252,11 @@ pub(crate) fn install(vm: &mut Vm) {
             ("createRealm", crate::realm::host_create_realm, 0),
         ],
     );
+    if crate::js::html_dda() {
+        let dda = vm.html_dda_function(host_html_dda);
+        let a = vm.intern_name("IsHTMLDDA");
+        vm.add_property_with(host.v(), a, object_value(dda.ptr()), DONT_ENUM);
+    }
     crate::agent::install(vm, host.v());
     crate::module::install(vm, host.v());
     crate::typed::install(vm);
@@ -1292,6 +1297,14 @@ fn eval_script(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 }
 
 /// `$262.gc()`: a full collection now (`Vm::collect_full_now`).
+/// A call of `$262.IsHTMLDDA`, an object with the [[IsHTMLDDA]] internal
+/// slot (test262's INTERPRETING.md): `null` with no argument or `""`,
+/// as `document.all` gives (and `null` for any other, which nothing
+/// tests).
+fn host_html_dda(_: &mut Vm, _: Value, _: Args<'_>) -> Result<Value> {
+    Ok(Value::NULL)
+}
+
 fn host_gc(vm: &mut Vm, _: Value, _: Args<'_>) -> Result<Value> {
     vm.collect_full_now();
     Ok(Value::UNDEFINED)

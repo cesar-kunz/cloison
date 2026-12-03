@@ -16,6 +16,7 @@ use lex::Source;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static GLOBAL_STORE_CHECK: AtomicBool = AtomicBool::new(false);
+static HTML_DDA: AtomicBool = AtomicBool::new(false);
 
 /// Whether code compiled from now on, in every VM, checks that strict
 /// code's store to an undeclared global resolves before the value it
@@ -37,6 +38,34 @@ pub fn set_global_store_check(on: bool) {
 
 pub(crate) fn global_store_check() -> bool {
     GLOBAL_STORE_CHECK.load(Ordering::Relaxed)
+}
+
+/// Whether VMs made from now on give test262's host object `$262` an
+/// `IsHTMLDDA` (`--is-html-dda`, which test262's runs use), and code
+/// compiled from now on, in every VM, is ready for it.
+///
+/// That object has the [[IsHTMLDDA]] internal slot of ECMA-262's Annex B
+/// (B.3.6, `document.all`'s): `typeof` gives "undefined" (B.3.6.3),
+/// ToBoolean false (B.3.6.1), and IsLooselyEqual finds it equal to
+/// `undefined` and `null` (B.3.6.2). Being an object, it is no nullish
+/// value for `??`, `?.`, defaults or `===`. The runtime's ToBoolean,
+/// `typeof` and `==` know it in any case (on paths that read an
+/// object's class already: a native function's ToBoolean is the
+/// runtime's in compiled code). What this option changes is what would
+/// cost every program: `x == null` and `x == undefined`, compiled
+/// otherwise as `x`'s test for the two values (`TestNullish`, which `??`
+/// shares) and as the generic `==` with it on; compiled code's `==` of
+/// values its types don't tell, which takes `null` and any object for
+/// unequal otherwise and leaves to the interpreter with it on; and the
+/// JIT's `typeof` of a native function known by its shape, folded to
+/// "function" otherwise. Off, the default, no such object can exist and
+/// no code pays for it.
+pub fn set_html_dda(on: bool) {
+    HTML_DDA.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn html_dda() -> bool {
+    HTML_DDA.load(Ordering::Relaxed)
 }
 
 /// An error at a byte offset of the source.

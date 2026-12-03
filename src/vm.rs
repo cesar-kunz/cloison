@@ -503,6 +503,9 @@ pub struct Code {
     /// A native that only reads, which a conversion may run twice (see
     /// `interp::reads_only`).
     pub(crate) reads_only: bool,
+    /// The native of test262's `$262.IsHTMLDDA`: its object has the
+    /// [[IsHTMLDDA]] internal slot (see `js::set_html_dda`).
+    pub(crate) html_dda: bool,
     /// A native that, given arguments none of which is a cell, runs no JS,
     /// allocates no cell, throws nothing and doesn't recurse: the
     /// interpreter calls it directly (see `interp::leaf_call`).
@@ -5575,7 +5578,16 @@ impl Vm {
         } else if v.is_cell() {
             match Obj::of(v).class() {
                 Class::String => 3,
-                Class::Function | Class::Native => 4,
+                Class::Function => 4,
+                // ("undefined" for an [[IsHTMLDDA]] object: ECMA-262
+                // B.3.6.3.)
+                Class::Native => {
+                    if crate::props::native_is_html_dda(Obj::of(v)) {
+                        1
+                    } else {
+                        4
+                    }
+                }
                 Class::Symbol => 6,
                 Class::BigInt => 7,
                 _ => 5,
@@ -7658,7 +7670,6 @@ impl Vm {
     }
 
     /// A native function object.
-    #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
     pub(crate) fn native_function(
         &mut self,
         name: &str,
@@ -7668,6 +7679,19 @@ impl Vm {
         constructs: bool,
     ) -> Obj {
         let code = self.native_code(name, f, nparams, ret, constructs);
+        self.native_object(code)
+    }
+
+    /// test262's `$262.IsHTMLDDA`: a native function `f` whose object has
+    /// the [[IsHTMLDDA]] internal slot (see `js::set_html_dda`).
+    pub(crate) fn html_dda_function(&mut self, f: NativeFn) -> Obj {
+        let code = self.native_code_with("IsHTMLDDA", f, 0, crate::jit::Ty::Any, false, true);
+        self.native_object(code)
+    }
+
+    /// A native function object of `code`.
+    #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
+    fn native_object(&mut self, code: *const Code) -> Obj {
         let fp = object_value(self.function_prototype);
         let fo = self.new_object_with(Class::Native, fp, 0);
         unsafe { (*fo.ptr()).code.init(code) };
@@ -7682,6 +7706,19 @@ impl Vm {
         nparams: u32,
         ret: crate::jit::Ty,
         constructs: bool,
+    ) -> *const Code {
+        self.native_code_with(name, f, nparams, ret, constructs, false)
+    }
+
+    /// A native function's code, [`Code::html_dda`] as `html_dda` says.
+    fn native_code_with(
+        &mut self,
+        name: &str,
+        f: NativeFn,
+        nparams: u32,
+        ret: crate::jit::Ty,
+        constructs: bool,
+        html_dda: bool,
     ) -> *const Code {
         self.add_code(Code {
             name: name.to_string(),
@@ -7710,6 +7747,7 @@ impl Vm {
             // (The built-ins' accessors' getters, named so, only read: an
             // Intl collator's `compare` makes its function once.)
             reads_only: crate::interp::reads_only(f) || name.starts_with("get "),
+            html_dda,
             leaf: is_leaf(f),
             arguments_escape: false,
             strict: false,
@@ -8516,6 +8554,7 @@ impl Vm {
                     native: None,
                     constructs: false,
                     reads_only: false,
+                    html_dda: false,
                     leaf: false,
                     arguments_escape: f.arguments_escape,
                     ctor_capacity: Cell::new(MAX_INLINE_CAPACITY),

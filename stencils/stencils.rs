@@ -2915,16 +2915,17 @@ macro_rules! jump_on_int {
     }};
 }
 
-// `JumpIfToBooleanTrue` / `False`.
-macro_rules! jump_to_boolean {
-    ($name:literal, $want:literal) => {
+// `JumpIfToBooleanTrue` / `False`: the generic stencil, `$cells` the
+// classes of the cells whose ToBoolean is the runtime's.
+macro_rules! jump_to_boolean_any {
+    ($name:literal, $variant:literal, $want:literal, $cells:pat) => {
         // target x86_64 jtofalse: 4 `cmp r12, 6; je L; cmp r12, 7; jne int` (judged 2026-10-26)
         // target x86_64 jtotrue: 4 `cmp r12, 7; je L; cmp r12, 6; jne int`, not `mov r12d, 7` again (judged 2026-10-26)
         // target x86_64 jtofalse__slow,jtotrue__slow: 4 now 7 `mov rax, r12; and rax, -9; cmp rax, 2; je L`: `push rax` belongs to the call path (judged 2026-10-26)
         // target aarch64 jtofalse: 4 now 6 `cmp x20, #6; b.eq L; cmp x20, #7; b.ne int` (judged 2026-10-26)
         // target aarch64 jtotrue: 4 now 8 `cmp x20, #7; b.eq L; cmp x20, #6; b.ne int`: the int path laid inline (judged 2026-10-26)
         // target aarch64 jtofalse__slow,jtotrue__slow: 10 now 11 `and; cmp #2; b.eq; tst; b.eq; add; fmov; fcmp; b.eq; b.vs` (judged 2026-10-26)
-        stencil_slow!($name; |s| {
+        stencil_slow!($name, $variant; |s| {
             // The boolean it jumps on, then the other (on x86-64 by `asm
             // goto`, the int32 test out of line: LLVM loaded the boolean
             // into `acc` again on the way to the jump, and merged the two
@@ -2954,14 +2955,13 @@ macro_rules! jump_to_boolean {
             }
         }; |s| {
             // Without the runtime: `undefined`, `null`, doubles and
-            // objects (cells but strings: an empty one is false; and
-            // BigInts: 0n is).
+            // objects (cells but `$cells`).
             let b = if s.acc == Value::UNDEFINED || s.acc == Value::NULL {
                 false
             } else if s.acc.to_bits() & s.tag.to_bits() != 0 {
                 let d = s.tag.decode_f64(s.acc);
                 d < 0.0 || d > 0.0
-            } else if is_cell(s.tag, s.acc) && !matches!((*cell(s.acc)).class, class::STRING | class::BIGINT) {
+            } else if is_cell(s.tag, s.acc) && !matches!((*cell(s.acc)).class, $cells) {
                 true
             } else {
                 rt_to_boolean!(s, s.acc)
@@ -2971,6 +2971,19 @@ macro_rules! jump_to_boolean {
             }
             next!(s)
         });
+    };
+}
+
+// `JumpIfToBooleanTrue` / `False`.
+macro_rules! jump_to_boolean {
+    ($name:literal, $want:literal) => {
+        // Strings (an empty one is false) and BigInts (0n is).
+        jump_to_boolean_any!($name, "", $want, class::STRING | class::BIGINT);
+        // With an [[IsHTMLDDA]] object about (`js::set_html_dda`; the JIT
+        // picks these then), native functions too: that one is false,
+        // ECMA-262 B.3.6.1. The three classes are consecutive: one range
+        // check (`layout::Class::BigInt`).
+        jump_to_boolean_any!($name, "_dda", $want, class::NATIVE..=class::BIGINT);
         stencil!($name, "_i"; |s| {
             if (int(s.acc) != 0) == $want {
                 jump!(s)

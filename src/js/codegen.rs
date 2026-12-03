@@ -6104,7 +6104,10 @@ impl<'a> Gen<'a> {
         };
         match op {
             BinOp::StrictEq => Some((x, c)),
-            BinOp::Eq => Some((x, Op::TestNullish)),
+            // (Not with an [[IsHTMLDDA]] object about, which `==` finds
+            // equal to both and `TestNullish` doesn't: see
+            // `super::set_html_dda`.)
+            BinOp::Eq if !super::html_dda() => Some((x, Op::TestNullish)),
             _ => None,
         }
     }

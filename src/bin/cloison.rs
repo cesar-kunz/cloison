@@ -16,6 +16,11 @@
 //! ECMA-262 says and no engine does (see `js::set_global_store_check`);
 //! test262's runs pass it.
 //!
+//! `--is-html-dda`: test262's host object `$262` has an `IsHTMLDDA`, an
+//! object with Annex B's [[IsHTMLDDA]] internal slot (`document.all`'s),
+//! and code is compiled for it (see `js::set_html_dda`); test262's runs
+//! pass it.
+//!
 //! `CLOISON_TIME` set: also prints, to stderr, the milliseconds from compiling
 //! to completion (wall clock; process startup excluded, as V8's in-process
 //! timings exclude Node's: see `scripts/tiers.sh`).
@@ -116,6 +121,10 @@ fn main() -> ExitCode {
             }
             "--strict-global-check" => {
                 cloison::js::set_global_store_check(true);
+                args.remove(0);
+            }
+            "--is-html-dda" => {
+                cloison::js::set_html_dda(true);
                 args.remove(0);
             }
             "--array-density" if args.len() > 2 => {

@@ -56,6 +56,14 @@ pub enum Class {
     /// points into its parent's, in a large cell, and `props` holds that
     /// parent (null in any other flat string).
     String,
+    /// A BigInt (a primitive: see `bigint`): its sign in its `aux`, its
+    /// magnitude's 32-bit limbs in `elems` (a byte buffer), their count in
+    /// `elems_len`.
+    /// (Next to `Native` and `String`: ToBoolean of a cell of the three
+    /// classes, and of no other, depends on more than its class, which
+    /// compiled code tells with one range check, see the stencils'
+    /// `jtotrue_dda`.)
+    BigInt,
     /// A `Date`: its time value (milliseconds since the epoch, an `f64`) is
     /// kept in `code`'s bits (see `vm::date_value`).
     Date,
@@ -113,10 +121,6 @@ pub enum Class {
     /// unregister tokens' registration counts, its cleanup callback in
     /// slot 0 (see `collections`).
     FinalizationRegistry,
-    /// A BigInt (a primitive: see `bigint`): its sign in its `aux`, its
-    /// magnitude's 32-bit limbs in `elems` (a byte buffer), their count in
-    /// `elems_len`.
-    BigInt,
     /// An iterator helper, or `Iterator.from`'s wrapper: `code`'s bits
     /// are its state, a hidden array (see `iterator`).
     IteratorHelper,
@@ -150,6 +154,9 @@ pub mod class {
     pub const TYPED_ARRAY: u8 = Class::TypedArray as u8;
     pub const SYMBOL: u8 = Class::Symbol as u8;
     pub const BIGINT: u8 = Class::BigInt as u8;
+    // (`NATIVE..=BIGINT` is the three classes whose cells' ToBoolean
+    // needs more than the class: see `Class::BigInt`.)
+    const _: () = assert!(NATIVE + 1 == STRING && STRING + 1 == BIGINT);
 }
 
 /// Flag of [`Header::flags`]: the object is reachable from outside the

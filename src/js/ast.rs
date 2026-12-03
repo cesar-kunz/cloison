@@ -408,6 +408,12 @@ pub const EVAL_FIELDS_BINDING: &str = "%fields";
 /// is the list's, which leaves the completion value as a block does.
 pub const USING_CATCH: &str = "%usingcatch";
 
+/// The pseudo-intrinsic a class field with a computed key and an
+/// anonymous function or class as its value is defined by,
+/// `[this, key, value]`: the code generator names the value after the key
+/// once made (see `Gen::named_value`), then defines it as `define_field`.
+pub const NAMED_FIELD: &str = "%named_field";
+
 #[derive(Debug)]
 pub struct Stmt<'a> {
     pub kind: StmtKind<'a>,

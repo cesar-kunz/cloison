@@ -4736,7 +4736,7 @@ impl<'a> Parser<'_, 'a, '_> {
                     }
                 };
                 let x = |kind| Expr { kind, pos: fpos };
-                let (which, key) = match (&private, key) {
+                let (mut which, key) = match (&private, key) {
                     (Some(v), _) => ("private_define", x(ExprKind::Ident(v.clone()))),
                     (None, PropKey::Name(n)) => ("define_field", x(ExprKind::Str(n.to_string()))),
                     (None, PropKey::Computed(e)) => {
@@ -4764,7 +4764,22 @@ impl<'a> Parser<'_, 'a, '_> {
                             let n = privates.iter().find(|(pv, _)| Some(pv) == private.as_ref()).unwrap().1.clone();
                             self.infer_name(&v, &n);
                         }
-                        _ => {}
+                        // A computed key's anonymous function or class
+                        // named after the key when the field is defined
+                        // (ECMA-262 15.7.10 ClassFieldDefinitionEvaluation
+                        // keeps the key as [[ClassFieldInitializerName]],
+                        // which the initializer's EvaluateBody passes to
+                        // NamedEvaluation).
+                        _ => {
+                            let anonymous = match &v.kind {
+                                ExprKind::Function(i) => self.functions[*i].name.is_none(),
+                                ExprKind::Class(c) => self.functions[c.constructor].name.is_none(),
+                                _ => false,
+                            };
+                            if anonymous {
+                                which = NAMED_FIELD;
+                            }
+                        }
                     }
                     v
                 } else {

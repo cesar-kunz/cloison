@@ -16485,12 +16485,13 @@ impl Lowering<'_> {
             return false;
         }
         let callee = unsafe { Obj::from_ptr(fo) }.code();
-        // Not compiled: its exception handlers need interpreted frames.
+        // Not one that must run interpreted (but for its exception
+        // handlers: see `direct_exit`).
         // Nor a `that` of `f.call(that, …)` to convert: the runtime does.
         // Nor a function passing its arguments on, which reads them from
         // its frame's header (see `Insn::forward`).
         // Nor `new` of one that isn't a constructor: the runtime throws.
-        if callee.live().interpreted
+        if callee.live().interpreted && !callee.live().catches_only
             || self.nullable_this(i, fo)
             || self.frame_args(callee)
             || i.op == Op::Construct && !callee.live().constructor()
@@ -20422,8 +20423,11 @@ unsafe fn direct_exit(
         }
         // (Its frame ends with the exception, never an interpreted one
         // that would unwind: closures of its registers keep their values,
-        // else their upvalues stay open on the stack past it.)
-        if vm.error.is_some() {
+        // else their upvalues stay open on the stack past it.) But for a
+        // callee with handlers, which unwinds from where its code left,
+        // in the interpreter.
+        let thrown = vm.error.is_some();
+        if thrown && site.callee.live().handlers.is_empty() {
             interp::close_frame_upvalues(vm, caller.add(site.frame));
             return Value::EMPTY;
         }
@@ -20434,7 +20438,7 @@ unsafe fn direct_exit(
         // stack had no room for says nothing about the callee's code.
         // A warm callee tiering up says nothing either: the next call binds
         // its hot code.
-        if !vm.redo_call {
+        if !vm.redo_call && !thrown {
             if record & TIER_UP as u32 == 0 {
                 site.exits += 1;
             }
@@ -20479,6 +20483,9 @@ unsafe fn direct_exit(
             interp::set_frame_func(callee_regs, site.closure as *mut crate::object::Object);
         }
         let r = materialize(vm, callee_regs, code, frame, exit_pc, acc);
+        if thrown {
+            return interp::drive_from(vm, r.pc, r.acc, r.regs, true);
+        }
         interp::drive(vm, r.pc, r.acc, r.regs)
     }
 }

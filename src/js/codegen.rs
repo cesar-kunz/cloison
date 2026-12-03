@@ -7840,7 +7840,8 @@ impl<'a> Gen<'a> {
                 // nested pattern, a target), a handler closes the iterator
                 // unless done (`it` then `undefined`) and throws on: the
                 // steps outside it. (Not otherwise: a function with a
-                // handler isn't compiled.)
+                // handler isn't inlined, and an exception in its compiled
+                // code unwinds in the interpreter.)
                 let close = es.iter().flatten().any(|(p, d)| self.may_throw(p, *d, mode))
                     || rest.as_ref().is_some_and(|p| self.may_throw(p, None, mode));
                 if close {

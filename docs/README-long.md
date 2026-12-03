@@ -28,7 +28,7 @@ instruction.
 - **Arrays** keep their elements dense until too few are present for the
   room they take (`src/far.rs`): then the dense prefix stays and the rest,
   with the length, moves to a hash table, so `a = []; a[2 ** 31] = 1`
-  peaks at 4.6 MB of RSS, as an empty script does, and indices up to
+  peaks at 4.5 MB of RSS, as an empty script does, and indices up to
   2^32 − 2 work; array methods skip what isn't there. The trade-off
   between speed and memory (how sparse, how much waste) was chosen by a
   sweep over nine workloads (`bench/sparse/`) and can be set at run time
@@ -186,11 +186,9 @@ has its own global object and intrinsics, which a call of another
 realm's function swaps in for the call (`src/realm.rs`). Until a second
 realm is made, nothing checks; after, the JIT is off.
 
-The gaps are mostly early errors and details:
-non-ASCII identifiers beyond an approximation (Rust's `is_alphabetic`, not
-Unicode's ID_Start and ID_Continue), early errors for invalid syntax that
-the parser accepts (most of the failures left), and private names in a
-direct `eval`.
+Beyond the failures explained above, none is known in test262's main
+suite: the early errors, Unicode's identifier tables and private names
+in a direct `eval` that were missing are all in.
 
 ## Embedding
 

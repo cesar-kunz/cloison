@@ -468,8 +468,10 @@ fn an_is_html_dda_object_emulates_undefined() {
 /// compiled or not: recursion a million deep returns. A callee that makes
 /// `arguments` or a rest parameter finds its arguments in the frame, and a
 /// call of an `eval` that isn't the builtin is a tail call too; a call in a
-/// `try` block, in a `catch` before a `finally` or in sloppy code still
-/// overflows. A compiled callee's `arguments` holds every argument of a
+/// `try` block, in a `catch` before a `finally` or in sloppy code isn't one,
+/// and overflows interpreted (how deep a call that isn't one may go is the
+/// implementation's: compiled, a function's call to itself in tail
+/// position is a jump to its start, sloppy or not). A compiled callee's `arguments` holds every argument of a
 /// reused frame across collections, even one for a parameter it never
 /// names (CreateUnmappedArgumentsObject, 10.4.4.6: compiled code dropped
 /// it as dead, and it read as a hole). A tail call of an `eval` under a
@@ -529,6 +531,9 @@ fn calls_in_tail_position_reuse_the_frame() {
         print(out.join(" "));
     "#;
     let on = "self true method tag chain 2args rest0 loops catch finally eval RangeError RangeError hot0 RangeError with8 ownW";
+    // (Compiled, `sloppy`'s self call in tail position is a jump to its
+    // start: no `RangeError`.)
+    let on_jit = on.replace("hot0 RangeError", "hot0 sloppy");
     let shallow = "self true method tag chain 2args rest0 loops catch finally eval try catch2 hot0 sloppy with8 ownW";
     let moving = [("CLOISON_GC_STRESS", "1"), ("CLOISON_GC_FULL", "1"), ("CLOISON_GC_EVACUATE", "all")];
     let precise = [("CLOISON_GC_STRESS", "1"), ("CLOISON_GC_NO_NATIVE_ROOTS", "drop")];
@@ -555,10 +560,12 @@ fn calls_in_tail_position_reuse_the_frame() {
             let what =
                 format!("flag {flag}, {env:?}, no JIT {no_jit}: {stdout} {}", String::from_utf8_lossy(&out.stderr));
             if flag {
+                let expected = if expected == on && !no_jit { &on_jit } else { expected };
                 assert_eq!(stdout, format!("{expected}\nundefined\n"), "{what}");
             } else {
-                // (The JIT compiles some self tail calls as jumps.)
-                assert!(stdout.starts_with("RangeError "), "{what}");
+                // (The JIT compiles some self tail calls as jumps: `self`'s.)
+                let jumps = !no_jit && stdout.starts_with("self RangeError ");
+                assert!(stdout.starts_with("RangeError ") || jumps, "{what}");
             }
         }
     }

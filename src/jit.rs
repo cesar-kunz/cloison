@@ -3132,6 +3132,8 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 | Op::Negate
                 | Op::BitNot => {}
                 Op::LdaUpvalue | Op::StaUpvalue if vm => imm = index_at(code, pc + 1) as i32,
+                // (`imm`: where the function is, which the lowering sets.)
+                Op::LdaCallee if vm => {}
                 Op::Nop | Op::Return | Op::LdaTrue | Op::LdaFalse | Op::LdaUndefined | Op::LdaNull | Op::LdaHole => {}
                 // (The binding's name, for the interpreter's error: an
                 // exit leaves the throw to it.)
@@ -4507,6 +4509,7 @@ fn may_exit_between(insn: &Insn) -> bool {
                 | Op::Mov
                 | Op::LdaSmi
                 | Op::LdaConstant
+                | Op::LdaCallee
                 | Op::LdaUndefined
                 | Op::LdaNull
                 | Op::LdaHole
@@ -4853,6 +4856,7 @@ fn select(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 | Op::LdaTrue
                 | Op::LdaFalse
                 | Op::LdaConstant
+                | Op::LdaCallee
         )
         && spec.acc_live.get(i + 1) == Some(&false);
     // The check before a typed array's `length` (`Prop::TypedLength`)
@@ -5520,6 +5524,15 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         Op::BitNot => {
             out.acc = if st.acc == I32 { I32 } else { Any };
             ("bit_not", if st.acc == I32 { "i" } else { "" })
+        }
+        // The frame's function (`Lowering`'s `LdaCallee`: a constant if it
+        // knows which, an `LdaConstant`): the root's in its header
+        // (`lda_callee`), an inlined frame's where its guard wrote it,
+        // `imm` bytes from the registers (`lda_callee_fr`).
+        Op::LdaCallee => {
+            out.acc = Any;
+            let name = if insn.frame == 0 { "lda_callee" } else { "lda_callee_fr" };
+            return Sel { ops: Some((insn.imm, 0, 0)), ..Sel::new(name, "", out) };
         }
         // `lda_upvalue` finds the cell in the frame's function, at byte
         // `imm`: after the in-object slots every closure has
@@ -6313,6 +6326,14 @@ fn inline_by_code(fo: *mut Object, i: &Insn) -> bool {
     // SAFETY: a live cell, never null here.
     let fo = unsafe { Obj::from_ptr(fo) };
     i.op != Op::Construct && unsafe { fo.code().live().closures_made.get() > 1 && (&(*fo.code()).closures).is_empty() }
+}
+
+/// Whether compiled code of `code` may read the function its frame runs
+/// from the frame's header: for its upvalues, or its `LdaCallee`. A
+/// direct call to it writes the function there (`set_frame_func`).
+fn reads_func(code: *const crate::vm::Code) -> bool {
+    let c = code.live();
+    !c.upvalues.is_empty() || c.uses_callee
 }
 
 /// Whether a direct call (not `new`'s) to `fo` binds to its code, for any
@@ -8427,6 +8448,8 @@ fn stencil_for(
                     | "lda_constant"
                     | "lda_upvalue"
                     | "lda_upvalue_c"
+                    | "lda_callee"
+                    | "lda_callee_fr"
                     | "bail"
             ) {
                 box_acc(&mut pre);
@@ -8460,6 +8483,7 @@ fn acc_liveness(insns: &[Insn], reach: &[bool]) -> (Vec<bool>, Vec<bool>) {
         matches!(
             op,
             Op::Ldar
+                | Op::LdaCallee
                 | Op::LdaSmi
                 | Op::LdaTrue
                 | Op::LdaFalse
@@ -9736,6 +9760,7 @@ impl JitCode {
                             | Op::LdaTrue
                             | Op::LdaFalse
                             | Op::LdaConstant
+                            | Op::LdaCallee
                             | Op::Jump => true,
                             Op::Nop => {
                                 i.guard == 0
@@ -10790,9 +10815,9 @@ impl JitCode {
                 KEY_EXIT => Piece { exit: i as u32, ..p },
                 _ => p,
             }));
-            // A direct call to a function with upvalues: its frame's header
-            // gets the function (`set_frame_func`), which the runtime's
-            // calls write themselves.
+            // A direct call to a function reading its frame's (`reads_func`):
+            // its frame's header gets the function (`set_frame_func`), which
+            // the runtime's calls write themselves.
             if matches!(name.as_str(), "call_direct" | "call_direct_nc" | "call_direct_code" | "construct_direct")
                 && let Some(Prop::Call { site, .. }) = props.get(i)
             {
@@ -10802,7 +10827,7 @@ impl JitCode {
                         imm64: site.f_off,
                         ..Piece::with_imm("set_frame_func_r", (8 * site.frame) as i32 - interp::FUNC_OFF as i32)
                     });
-                } else if !site.callee.is_null() && !unsafe { (&(*site.callee).upvalues).is_empty() } {
+                } else if !site.callee.is_null() && reads_func(site.callee) {
                     hot.push(Piece {
                         imm64: site.closure,
                         ..Piece::with_imm("set_frame_func", (8 * site.frame) as i32 - interp::FUNC_OFF as i32)
@@ -13886,6 +13911,7 @@ fn reads_acc(insn: &Insn) -> bool {
         || !matches!(
             insn.op,
             Op::Ldar
+                | Op::LdaCallee
                 | Op::LdaSmi
                 | Op::LdaUndefined
                 | Op::LdaNull
@@ -15765,6 +15791,35 @@ impl Lowering<'_> {
                     };
                     self.push(i, prop);
                 }
+                // The frame's function (a named function expression's own
+                // name): an inlined frame's callee, checked by its guard, a
+                // constant; one inlined by code, where its guard wrote it;
+                // the root's, in its header. (Not the root's only closure
+                // as a constant, as `constant_upvalue` takes its upvalues:
+                // no faster than the header's, and the code would keep the
+                // closure alive.)
+                Op::LdaCallee => {
+                    let f = self.out.frames[frame].func;
+                    if !f.is_null() {
+                        unsafe { (*self.state.vm).heap.keep(f as usize) };
+                        let prop = Prop::Const {
+                            value: crate::object::object_value(f).to_bits(),
+                            at: 0,
+                            expect: 0,
+                            ft: FieldType::Any,
+                            obj: 0,
+                        };
+                        self.push(synth(Op::LdaConstant, 0, frame, i.pc), prop);
+                    } else {
+                        let mut i = i;
+                        let off = (8 * self.out.frames[frame].base) as i32 - interp::FUNC_OFF as i32;
+                        // (Past what an access's immediate reaches: the
+                        // interpreter's.)
+                        i.bail = frame != 0 && !(0..=MAX_SLOT_OFF).contains(&off);
+                        i.imm = off;
+                        self.push(i, Prop::None);
+                    }
+                }
                 // An upvalue: in an inlined frame, of its (checked) callee,
                 // whose cells are known; in the root frame, through the
                 // frame's function (`lda_upvalue`).
@@ -16205,13 +16260,19 @@ impl Lowering<'_> {
         let fo = unsafe { (*self.out.fbs[0].ic(i.ic as usize)).holder };
         // (Not for a function with upvalues: another closure of the same
         // code has other cells, and the frame's header would keep this
-        // one's.)
+        // one's. With `LdaCallee`, which reads it, only while its code has
+        // one closure: a second drops the code, see
+        // `Code::upvalues_folded`.)
         let ok = !fo.is_null()
             && unsafe {
                 Obj::from_ptr(fo).class() == Class::Function
                     && Obj::from_ptr(fo).code() == root
                     && (&(*root).upvalues).is_empty()
-            };
+            }
+            && (!root.live().uses_callee || root.live().closures_made.get() == 1);
+        if ok && root.live().uses_callee {
+            root.live().upvalues_folded.set(true);
+        }
         ok.then_some(fo)
     }
 
@@ -19875,7 +19936,7 @@ fn rt_call(regs: Value, site: Value) -> Value {
                 != if site.by_code { Obj::of(fv).code() as u64 } else { fv.to_bits() }
             // (A site bound to a closure writes that one to the callee's
             // frame header, if any: a callee with upvalues reads it.)
-            && (site.by_code || (&(*Obj::of(fv).code()).upvalues).is_empty())
+            && (site.by_code || !reads_func(Obj::of(fv).code()))
         {
             site.misses += 1;
             if site.misses >= DISPATCH_AFTER { site.dispatched(fv) } else { site }

@@ -335,7 +335,7 @@ Environment flags: `CLOISON_NO_JIT` (the interpreter alone),
 `CLOISON_NO_RX_JIT` (regexps interpreted), `CLOISON_WARM` (compile warm
 first), `CLOISON_TIER=<back edges>`, `CLOISON_TIME`,
 `CLOISON_JIT_TIME`, `CLOISON_SIZES` (functions, bytecode, machine code and
-compile time over the run; the collections: pauses, heap peak, live peak; and what the JIT keeps, by kind), `CLOISON_EXITS` (exits, entries and runtime calls by count),
+compile time over the run; the collections: pauses, heap peak, live peak; and what the JIT keeps, by kind), `CLOISON_EXITS` (exits, entries and runtime calls by count; an exit's kind in brackets: `[runtime]` where a site given up on left through the runtime, `[bail]` at an instruction not compiled, `[prop]`, `[guard]`, `[check]`, `[call]`, `[result]`, `[hoisted]`),
 `CLOISON_JIT_DUMP` (`CLOISON_JIT_DUMP_FN=<name>` for one function),
 `CLOISON_JIT_LOG`, `CLOISON_KEYED` (keyed loads' shapes as compiled),
 `CLOISON_JIT_COMPILES` (a function's compilations, 32),

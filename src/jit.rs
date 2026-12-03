@@ -18894,6 +18894,43 @@ impl JitFunction {
         (frame, exit_pc)
     }
 
+    /// `CLOISON_EXITS`: what kind of exit `record` (at `frame`'s
+    /// `exit_pc` in `code`) was, as a suffix of its line: after a call
+    /// (`[call]`, `[result]`: its result wasn't the type predicted), a
+    /// hoisted check, an instruction not compiled (`[bail]`), a guard on
+    /// an inlined callee, or a property access as the cache described it
+    /// (`[prop]`) or given up to the runtime, which refused (`[runtime]`;
+    /// told only of the current lowering's code).
+    #[cold]
+    fn exit_why(&self, code: &JitCode, frame: usize, exit_pc: usize, record: usize) -> String {
+        if record & AFTER_CALL as usize != 0 {
+            return if record & BAD_RESULT as usize != 0 { " [result]".into() } else { " [call]".into() };
+        }
+        if record & HOISTED as usize != 0 {
+            return " [hoisted]".into();
+        }
+        let (Some(snap), Some(vm)) = (code.snap.as_ref(), self.vm.as_ref()) else { return String::new() };
+        let Some(k) = snap.exit_at(frame, exit_pc) else { return String::new() };
+        let insn = snap.insns[k];
+        // (The properties' lowering is the current one's only: an exit of
+        // code lowered before, which `vm_finish` only resumes, says so.)
+        let same = Rc::ptr_eq(snap, &vm.snap);
+        let why = if insn.bail {
+            "bail"
+        } else if insn.guard != 0 || insn.native != 0 {
+            "guard"
+        } else if insn.is_property() && !same {
+            "prop, older lowering"
+        } else if insn.is_property() && matches!(vm.props.get(k), Some(Prop::Runtime)) {
+            "runtime"
+        } else if insn.is_property() {
+            "prop"
+        } else {
+            "check"
+        };
+        format!(" [{why}]")
+    }
+
     /// Tier up with custom thresholds (see [`Tiering`]).
     pub fn tiered(mut self, tiering: Tiering) -> JitFunction {
         self.tiering = Some(tiering);
@@ -19477,7 +19514,11 @@ unsafe fn vm_left(
     if *EXITS_ON.get_or_init(|| std::env::var_os("CLOISON_EXITS").is_some()) {
         let c = unsafe { &*jit_code.snap.as_ref().unwrap().frames[frame].code };
         let op = Op::from_u8(c.bytecode[exit_pc]).map_or("?", |o| o.name());
-        let key = format!("{} @{exit_pc} {op}", c.name);
+        // (Not borrowed while something else has it: no kind said then.)
+        let why =
+            code.jit.try_borrow().ok().and_then(|j| j.as_ref().map(|j| j.exit_why(&jit_code, frame, exit_pc, record)));
+        let why = why.unwrap_or_default();
+        let key = format!("{} @{exit_pc} {op}{why}", c.name);
         *EXITS.lock().unwrap().entry(key).or_default() += 1;
     }
     Err(VmRun::Exit(unsafe { materialize(vm, regs, &jit_code, frame, exit_pc, exit_acc) }))

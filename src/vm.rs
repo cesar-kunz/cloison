@@ -497,6 +497,10 @@ pub struct Code {
     /// closing upvalues). (One with upvalues is compiled: see
     /// `jit::Prop::Upvalue`.)
     pub interpreted: bool,
+    /// Interpreted only for its exception handlers: compiled code may
+    /// still call it directly, an exception in its code unwinding from
+    /// where it left, its handlers included (see `jit::direct_exit`).
+    pub catches_only: bool,
     /// The function's own epoch: bumped when a field type its compiled
     /// code took generalizes (see `object::FieldCell`), or anything all
     /// compiled code may rely on changes (`Vm::bump_code_epoch`). Added to
@@ -7808,6 +7812,7 @@ impl Vm {
             compound_keys: Box::new([]),
             upvalues: Box::new([]),
             interpreted: false,
+            catches_only: false,
             field_deps: Cell::new(0),
             ic_misses: Cell::new(0),
             native: Some(f),
@@ -8514,6 +8519,7 @@ impl Vm {
                 let only_interpreted =
                     matches!(f.kind, 4..=6) || scan.mapped_arguments || scan.prologue_exits || f.lazy.is_some();
                 let interpreted = !f.handlers.is_empty() || scan.needs_frame || only_interpreted;
+                let catches_only = interpreted && !scan.needs_frame && !only_interpreted;
                 let huge = scan.ops > COMPILE_SIZE_MAX;
                 let ic_names: Vec<Atom> = f.ics.iter().map(|n| self.intern_name(n)).collect();
                 let constants: Box<[Value]> = f
@@ -8591,6 +8597,7 @@ impl Vm {
                         (*c).forwards_args = scan.forwards_args;
                         (*c).uses_callee = scan.uses_callee;
                         (*c).interpreted = interpreted;
+                        (*c).catches_only = catches_only;
                         c.live().calls_left.set(calls_left);
                         c.live().loop_budget.set(loop_budget);
                         (*c).lazy = None;
@@ -8623,6 +8630,7 @@ impl Vm {
                     compound_keys: f.compound_keys.into_boxed_slice(),
                     upvalues: f.upvalues.into_boxed_slice(),
                     interpreted,
+                    catches_only,
                     field_deps: Cell::new(0),
                     ic_misses: Cell::new(0),
                     native: None,

@@ -12832,3 +12832,21 @@ out.push(bad);
 out.join();"#;
     assert_eq!(value(src), "0,0,0,0,0,0,0,20000,0");
 }
+
+/// A function whose code is larger than its short branches reach runs
+/// compiled, through veneers: on arm64 a constructor of 30,000 property
+/// stores takes 1.4 MB, and its `b.cond` go to its exits, after all the hot
+/// code, past their 1 MiB.
+#[test]
+fn a_constructor_past_the_branch_reach_runs_compiled() {
+    let src = "var body = '';
+        for (var i = 0; i < 30000; i++) body += 'this.p' + i + ' = ' + i + ';\\n';
+        var C = Function(body), o;
+        for (var k = 0; k < 3; k++) o = new C();
+        [Object.keys(o).length, o.p0, o.p29999].join()";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    vm.set_tier_back_edges(1);
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), "30000,0,29999");
+    assert!(vm.jit_stencils("anonymous").is_some(), "the constructor did not compile");
+}

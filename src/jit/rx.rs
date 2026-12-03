@@ -48,8 +48,9 @@ pub(crate) struct Code {
 }
 
 impl Code {
-    /// `None` if the code would be too large for its branches to reach
-    /// (see `super::code_limit`): the pattern is matched interpreted.
+    /// `None` if the code would be too large for its branches to reach,
+    /// even through veneers (see `super::code_limit`): the pattern is
+    /// matched interpreted.
     pub(crate) fn assemble(pieces: &[Piece]) -> Option<Code> {
         let stencils: Vec<Instance> = pieces.iter().map(|p| Instance::get(p.name)).collect();
         let target = |i: usize, t: To| match t {
@@ -76,14 +77,41 @@ impl Code {
         if pos > super::code_limit() {
             return None;
         }
+        // Where a piece's branch goes, in the layout without islands.
+        let place = |i: usize, sym: Sym| match sym {
+            Sym::Continue => Some(offs[target(i, pieces[i].cont)]),
+            Sym::JumpTarget => Some(offs[target(i, pieces[i].jump)]),
+            _ => None,
+        };
+        // Larger than its short branches reach (to `rx_fail`, at the end):
+        // islands of veneers (see `super::Islands`).
+        let islands = if pos > super::short_reach() {
+            let mut branches = Vec::new();
+            for (i, s) in stencils.iter().enumerate() {
+                for r in
+                    s.stencil().relocs.iter().filter(|r| (r.0 as usize) < lens[i] && arch::short_branch(r.1 as u32))
+                {
+                    if let Some(t) = place(i, r.2) {
+                        branches.push((offs[i] + r.0 as usize, t.wrapping_add_signed(r.3 as isize)));
+                    }
+                }
+            }
+            super::Islands::plan(pos, &offs[..pieces.len()], &branches)
+        } else {
+            super::Islands::default()
+        };
+        let len = pos + islands.extra();
+        if len > super::code_limit() {
+            return None;
+        }
         let mut reach = true;
-        let mut mem = ExecMem::new(pos);
+        let mut mem = ExecMem::new(len);
         let base = mem.ptr as usize;
-        let at: Vec<usize> = offs.iter().map(|o| base + o).collect();
+        let at: Vec<usize> = offs.iter().map(|&o| base + islands.map(o)).collect();
         let buf = mem.bytes();
         for (i, (p, s)) in pieces.iter().zip(&stencils).enumerate() {
             let o = offs[i];
-            s.copy_to(&mut buf[o..], lens[i]);
+            s.copy_to(&mut buf[islands.map(o)..], lens[i]);
             for r in s.stencil().relocs.iter().filter(|r| (r.0 as usize) < lens[i]) {
                 let value = match r.2 {
                     Sym::HoleImm => p.imm as u64,
@@ -92,14 +120,20 @@ impl Code {
                         Imm64::Piece(k) => at[k] as u64,
                     },
                     Sym::HoleImm64b => p.imm64b,
-                    Sym::Continue => at[target(i, p.cont)] as u64,
-                    Sym::JumpTarget => at[target(i, p.jump)] as u64,
+                    sym @ (Sym::Continue | Sym::JumpTarget) => (base + islands.map(place(i, sym).unwrap())) as u64,
                     s => panic!("{}: relocation to {s:?}", p.name),
                 };
                 let field = o + r.0 as usize;
-                reach &= arch::patch(&mut buf[field..], r.1 as u32, value, r.3 as i64, (base + field) as u64);
+                // A short branch to a veneer: there, with no addend.
+                let (value, addend) = match islands.veneer(field) {
+                    Some(v) => ((base + v) as u64, 0),
+                    None => (value, r.3 as i64),
+                };
+                let field = islands.map(field);
+                reach &= arch::patch(&mut buf[field..], r.1 as u32, value, addend, (base + field) as u64);
             }
         }
+        reach &= islands.write(buf);
         if !reach {
             return None;
         }

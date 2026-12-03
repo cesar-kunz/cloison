@@ -4066,6 +4066,27 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
+    /// A pattern whose code is larger than its short branches reach
+    /// compiles, through veneers, and matches as the reference does: on
+    /// arm64, 6,000 units take over 1 MiB, and every piece's `b.cond` goes
+    /// to the failure piece at the end.
+    #[test]
+    fn a_pattern_past_the_branch_reach_compiles() {
+        let re = Regex::new(&"[a-c]b".repeat(6000), "").unwrap();
+        let n = Native::compile(&re);
+        assert!(n.is_some(), "the pattern did not compile");
+        let _ = re.native.set(n);
+        let all: Vec<u16> = "ab".repeat(6000).encode_utf16().collect();
+        let mut miss = all.clone();
+        miss[11_000] = 'x' as u16;
+        for s in [&all, &miss] {
+            for start in [0, 1] {
+                assert_eq!(re.exec(s, start), re.exec_reference(s, start));
+            }
+        }
+        assert_eq!(re.exec(&all, 0).unwrap()[0], Some((0, 12_000)));
+    }
+
     /// Native code leaves an attempt to the interpreter when its stack
     /// fills, or when a unit past ASCII needs case folding.
     #[test]

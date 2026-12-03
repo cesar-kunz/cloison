@@ -37,6 +37,8 @@ const WELL_KNOWN: &[&str] = &[
     "unscopables",
     "dispose",
     "asyncDispose",
+    // (proposal-decorators' decorator metadata.)
+    "metadata",
 ];
 
 /// Indices into `Vm::symbol_roots`.

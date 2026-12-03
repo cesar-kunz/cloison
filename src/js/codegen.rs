@@ -240,8 +240,10 @@ impl<'b, 'a> Node<'b, 'a> {
                     }
                 }
                 X::Class(c) => {
+                    out.extend(c.decorators.iter().map(Node::E));
                     out.extend(c.heritage.iter().map(Node::E));
                     for m in &c.members {
+                        out.extend(m.decorators.iter().map(Node::E));
                         if let PropKey::Computed(k) = &m.key {
                             out.push(Node::E(k));
                         }
@@ -1443,8 +1445,10 @@ fn expr_names<'a>(e: &'a Expr, out: &mut Vec<&'a str>, forwarded: bool) {
         | TemplateObject(_) => {}
         Array(es) | Template(_, es) | Intrinsic(_, es) => es.iter().for_each(|e| expr_refs(e, out)),
         Class(c) => {
+            c.decorators.iter().for_each(|e| expr_refs(e, out));
             c.heritage.iter().for_each(|e| expr_refs(e, out));
             for m in &c.members {
+                m.decorators.iter().for_each(|e| expr_refs(e, out));
                 if let PropKey::Computed(k) = &m.key {
                     expr_refs(k, out);
                 }
@@ -2387,7 +2391,11 @@ fn children<'a>(e: &'a Expr<'a>, out: &mut Vec<&'a Expr<'a>>) {
         SuperMember(_, k, t) => out.extend([*k, *t]),
         Yield(Some(x), _) => out.push(x),
         Destructure(_, v, _) => out.push(v),
-        Class(c) => out.extend(c.heritage.iter()),
+        Class(c) => {
+            out.extend(c.decorators.iter());
+            out.extend(c.heritage.iter());
+            c.members.iter().for_each(|m| out.extend(m.decorators.iter()));
+        }
         _ => {}
     }
 }
@@ -2581,8 +2589,12 @@ fn assigns(e: &Expr, name: &str) -> bool {
         Intrinsic("%eval_scope", es) => es.iter().any(|e| matches!(&e.kind, Ident(n) if &**n == name)),
         Array(es) | Template(_, es) | Intrinsic(_, es) | SuperCall(_, es) => es.iter().any(|e| assigns(e, name)),
         Class(c) => {
-            c.heritage.as_ref().is_some_and(|e| assigns(e, name))
-                || c.members.iter().any(|m| matches!(&m.key, PropKey::Computed(k) if assigns(k, name)))
+            c.decorators.iter().any(|e| assigns(e, name))
+                || c.heritage.as_ref().is_some_and(|e| assigns(e, name))
+                || c.members.iter().any(|m| {
+                    m.decorators.iter().any(|e| assigns(e, name))
+                        || matches!(&m.key, PropKey::Computed(k) if assigns(k, name))
+                })
         }
         SuperMember(_, k, t) => assigns(k, name) || assigns(t, name),
         Bound => false,
@@ -5843,6 +5855,16 @@ impl<'a> Gen<'a> {
                 self.intrinsic("define_field", first, 3);
                 self.temp = mark;
             }
+            // A decorated field's or an auto-accessor's value under a
+            // computed key, `[v, k]`: as a field's above, `v` alone.
+            Intrinsic(NAMED_VALUE, args) => {
+                let mark = self.temp;
+                let [v, k] = &args[..] else { unreachable!() };
+                let r = self.alloc(e.pos)?;
+                self.into(k, r)?;
+                self.named_value(v, r)?;
+                self.temp = mark;
+            }
             Intrinsic(name, args) => {
                 let mark = self.temp;
                 let first = self.temp as u8;
@@ -7321,12 +7343,27 @@ impl<'a> Gen<'a> {
     /// ClassDefinitionEvaluation: SetFunctionName comes first, and a
     /// static `name` method or field of the class then replaces it).
     fn class(&mut self, c: &Class, key: Option<u8>, pos: Pos) -> R<()> {
-        // (New bindings before the closures capturing them are made.)
+        let outer = self.temp;
+        // Its decorators first, outside it (proposal-decorators: the
+        // DecoratorList before ClassDefinitionEvaluation).
+        let decorators = match &c.decorated {
+            Some(_) => {
+                let r = self.alloc(pos)?;
+                self.decorator_list(&c.decorators, r, pos)?;
+                Some(r)
+            }
+            None => None,
+        };
+        // (New bindings before the closures capturing them are made: every
+        // variable the class sets, each evaluation of it its own, as its
+        // closures keep them.)
         self.fresh_binding(&c.home, false, pos)?;
         self.fresh_binding(&c.home_static, false, pos)?;
         let vars = (c.privates.iter().map(|(v, _)| v))
             .chain(c.fields.iter().map(|(v, _)| v))
-            .chain(c.members.iter().filter_map(|m| m.var.as_ref()));
+            .chain(c.decorated.iter())
+            .chain(c.members.iter().filter_map(|m| m.var.as_ref()))
+            .chain(c.members.iter().filter_map(|m| m.setter.as_ref()?.1.as_ref()));
         for v in vars {
             self.fresh_binding(v, false, pos)?;
         }
@@ -7365,8 +7402,18 @@ impl<'a> Gen<'a> {
         self.init_var(&c.home, pos)?;
         self.ldar(f);
         self.init_var(&c.home_static, pos)?;
+        if let Some(d) = decorators {
+            self.class_decorated(c, [d, h, f, p], key, pos)?;
+            self.temp = outer;
+            return Ok(());
+        }
         for m in &c.members {
             let m4 = self.temp;
+            if m.kind == 4 {
+                self.auto_accessor(c, m, f, p, pos)?;
+                self.temp = m4;
+                continue;
+            }
             if m.kind == 3 {
                 // A field's computed key.
                 let PropKey::Computed(e) = &m.key else { unreachable!() };
@@ -7447,6 +7494,294 @@ impl<'a> Gen<'a> {
             self.temp = m;
         }
         self.ldar(f);
+        self.temp = mark;
+        Ok(())
+    }
+
+    /// Auto-accessor `m` (`accessor x`) of a class without decorators: its
+    /// getter and setter defined on prototype `p` (on class `f`, a static
+    /// one), or if private, in their variables (a static one's added to
+    /// the class).
+    fn auto_accessor(&mut self, c: &Class, m: &ClassMember, f: u8, p: u8, pos: Pos) -> R<()> {
+        let (setter, setter_var) = m.setter.as_ref().unwrap();
+        if let (Some(gv), PropKey::Name(_)) = (&m.var, &m.key) {
+            let sv = setter_var.as_ref().unwrap();
+            self.closure(m.function);
+            self.init_var(gv, pos)?;
+            self.closure(*setter);
+            self.init_var(sv, pos)?;
+            if m.is_static {
+                let PropKey::Name(n) = &m.key else { unreachable!() };
+                let pv = &c.privates.iter().find(|(_, p)| p == n).unwrap().0;
+                for (v, kind) in [(gv, 1), (sv, 2)] {
+                    let mark = self.temp;
+                    let o = self.alloc(pos)?;
+                    self.mov(f, o);
+                    let k = self.alloc(pos)?;
+                    self.load_var(pv, pos)?;
+                    self.star(k);
+                    let fr = self.alloc(pos)?;
+                    self.load_var(v, pos)?;
+                    self.star(fr);
+                    let kr = self.alloc(pos)?;
+                    self.lda_smi(kind);
+                    self.star(kr);
+                    self.intrinsic("private_method", o, 4);
+                    self.temp = mark;
+                }
+            }
+            return Ok(());
+        }
+        let o = self.alloc(pos)?;
+        self.mov(if m.is_static { f } else { p }, o);
+        let k = self.alloc(pos)?;
+        match &m.key {
+            PropKey::Name(n) => self.string(n),
+            PropKey::Computed(e) => {
+                // (Its key once: ToPropertyKey called once; in its
+                // variable for its initializer.)
+                self.into(e, k)?;
+                self.intrinsic("property_key", k, 1);
+                if let Some(v) = &m.var {
+                    self.init_var(v, pos)?;
+                }
+            }
+        }
+        self.star(k);
+        for (function, which) in [(m.function, "define_getter"), (*setter, "define_setter")] {
+            let mark = self.temp;
+            let fr = self.alloc(pos)?;
+            self.closure(function);
+            self.star(fr);
+            let flag = self.alloc(pos)?;
+            if matches!(m.key, PropKey::Computed(_)) {
+                self.emit(Op::LdaTrue, &[]);
+            } else {
+                self.emit(Op::LdaFalse, &[]);
+            }
+            self.star(flag);
+            // (Moved: the intrinsic's registers are consecutive.)
+            let ro = self.alloc(pos)?;
+            self.mov(o, ro);
+            let rk = self.alloc(pos)?;
+            self.mov(k, rk);
+            let rf = self.alloc(pos)?;
+            self.mov(fr, rf);
+            let rl = self.alloc(pos)?;
+            self.mov(flag, rl);
+            self.intrinsic(which, ro, 4);
+            self.temp = mark;
+        }
+        Ok(())
+    }
+
+    /// Decorators `ds` evaluated in order into a new array in register
+    /// `r`, each with the `this` it is called with: `[decorator, this,
+    /// …]` (proposal-decorators, DecoratorEvaluation: a member
+    /// expression's object, else `undefined`).
+    fn decorator_list(&mut self, ds: &[Expr], r: u8, pos: Pos) -> R<()> {
+        self.emit(Op::CreateArray, &[Arg::Count(0)]);
+        self.star(r);
+        for d in ds {
+            let mark = self.temp;
+            match &d.kind {
+                ExprKind::Member(o, name) => {
+                    let t = self.alloc(pos)?;
+                    self.into(o, t)?;
+                    self.member(Op::GetNamed, t, name)?;
+                    self.emit(Op::PushLiteral, &[Arg::Reg(r)]);
+                    self.ldar(t);
+                }
+                _ => {
+                    self.value(d)?;
+                    self.emit(Op::PushLiteral, &[Arg::Reg(r)]);
+                    self.emit(Op::LdaUndefined, &[]);
+                }
+            }
+            self.emit(Op::PushLiteral, &[Arg::Reg(r)]);
+            self.temp = mark;
+        }
+        Ok(())
+    }
+
+    /// A class with decorators, past its prototype `p` and its
+    /// constructor `f` made from heritage `h` (its decorators in register
+    /// `d`): its elements evaluated in order into records (see
+    /// `decorators`), which `decorate_elements` applies their decorators
+    /// to and defines; then its private methods' variables set to what
+    /// theirs returned and its fields' function made (what an instance
+    /// gets, set up before its own decorators run: they may construct
+    /// it); then the class its own decorators return (`decorate_class`),
+    /// its static fields and blocks run, its extra initializers called;
+    /// the class in `acc`. Under a computed key in register `key` (named after it by
+    /// `Gen::class` already), that key is the className its decorators'
+    /// context gets.
+    fn class_decorated(&mut self, c: &Class, [d, h, f, p]: [u8; 4], key: Option<u8>, pos: Pos) -> R<()> {
+        use crate::decorators::{COMPUTED, PRIVATE, SET, STATIC, VALUE};
+        let dv = c.decorated.as_ref().unwrap();
+        let elems = self.alloc(pos)?;
+        self.emit(Op::CreateArray, &[Arg::Count(0)]);
+        self.star(elems);
+        for _ in 0..3 {
+            self.emit(Op::LdaUndefined, &[]);
+            self.emit(Op::PushLiteral, &[Arg::Reg(elems)]);
+        }
+        self.intrinsic("decorator_metadata", h, 1);
+        self.emit(Op::PushLiteral, &[Arg::Reg(elems)]);
+        self.ldar(elems);
+        self.init_var(dv, pos)?;
+        let private_var = |n: &Name| &c.privates.iter().find(|(_, p)| p == n).unwrap().0;
+        for m in &c.members {
+            let mark = self.temp;
+            let r = self.alloc(pos)?;
+            let ds = self.alloc(pos)?;
+            if m.decorators.is_empty() {
+                self.emit(Op::LdaUndefined, &[]);
+                self.star(ds);
+            } else {
+                self.decorator_list(&m.decorators, ds, pos)?;
+            }
+            self.emit(Op::CreateArray, &[Arg::Count(0)]);
+            self.star(r);
+            self.lda_smi(m.kind as i32);
+            self.emit(Op::PushLiteral, &[Arg::Reg(r)]);
+            let private = matches!(&m.key, PropKey::Name(n) if n.starts_with('#'));
+            let computed = matches!(&m.key, PropKey::Computed(_));
+            let flags = if m.is_static { STATIC } else { 0 }
+                | if computed { COMPUTED } else { 0 }
+                | if private { PRIVATE } else { 0 };
+            self.lda_smi(flags);
+            self.emit(Op::PushLiteral, &[Arg::Reg(r)]);
+            match &m.key {
+                PropKey::Name(n) if private => self.load_var(private_var(n), pos)?,
+                PropKey::Name(n) => self.string(n),
+                PropKey::Computed(e) => {
+                    let k = self.alloc(pos)?;
+                    self.into(e, k)?;
+                    self.intrinsic("property_key", k, 1);
+                    if let Some(v) = &m.var {
+                        self.init_var(v, pos)?;
+                    }
+                }
+            }
+            self.emit(Op::PushLiteral, &[Arg::Reg(r)]);
+            if m.kind == 3 {
+                self.emit(Op::LdaUndefined, &[]);
+            } else {
+                self.closure(m.function);
+                if m.kind != 4
+                    && let Some(v) = &m.var
+                {
+                    self.init_var(v, pos)?;
+                    self.load_var(v, pos)?;
+                }
+            }
+            self.emit(Op::PushLiteral, &[Arg::Reg(r)]);
+            match &m.setter {
+                Some((s, _)) => self.closure(*s),
+                None => self.emit(Op::LdaUndefined, &[]),
+            }
+            self.emit(Op::PushLiteral, &[Arg::Reg(r)]);
+            self.ldar(ds);
+            self.emit(Op::PushLiteral, &[Arg::Reg(r)]);
+            self.ldar(r);
+            self.emit(Op::PushLiteral, &[Arg::Reg(elems)]);
+            self.temp = mark;
+        }
+        let mark = self.temp;
+        let args = self.alloc(pos)?;
+        for (i, from) in [f, p, elems].into_iter().enumerate() {
+            if i > 0 {
+                self.alloc(pos)?;
+            }
+            self.mov(from, args + i as u8);
+        }
+        self.intrinsic("decorate_elements", args, 3);
+        self.temp = mark;
+        // Its private methods' and accessors' variables: what their
+        // decorators returned (an instance's added by its fields'
+        // function; a static one's added to the class already).
+        for (i, m) in c.members.iter().enumerate() {
+            let vars = match (m.kind, &m.var, &m.setter) {
+                (3, ..) | (_, None, _) => continue,
+                (4, Some(g), Some((_, Some(s)))) => vec![(g, VALUE), (s, SET)],
+                // (A computed key's variable.)
+                (4, Some(_), _) => continue,
+                (_, Some(v), _) => vec![(v, VALUE)],
+            };
+            for (v, field) in vars {
+                let mark = self.temp;
+                let a = self.alloc(pos)?;
+                self.mov(elems, a);
+                let ir = self.alloc(pos)?;
+                self.lda_smi(i as i32);
+                self.star(ir);
+                let fr = self.alloc(pos)?;
+                self.lda_smi(field as i32);
+                self.star(fr);
+                self.intrinsic("decorated_get", a, 3);
+                self.store_var(v, pos)?;
+                self.temp = mark;
+            }
+        }
+        if let Some((v, init)) = &c.fields {
+            self.closure(*init);
+            self.init_var(v, pos)?;
+        }
+        let args = self.alloc(pos)?;
+        for (i, from) in [f, elems, d].into_iter().enumerate() {
+            if i > 0 {
+                self.alloc(pos)?;
+            }
+            self.mov(from, args + i as u8);
+        }
+        let name = self.alloc(pos)?;
+        match key {
+            Some(k) => self.mov(k, name),
+            None => {
+                self.string(self.p.functions[c.constructor].name.as_deref().unwrap_or(""));
+                self.star(name);
+            }
+        }
+        self.intrinsic("decorate_class", args, 4);
+        let class = args;
+        self.star(class);
+        self.temp = class as usize + 1;
+        if let Some(inner) = &c.inner {
+            self.ldar(class);
+            self.init_var(inner, pos)?;
+        }
+        // The static methods' extra initializers, its static fields and
+        // blocks in order, then its own extra initializers, each with the
+        // class as `this`.
+        self.decorated_extra(class, elems, -2, pos)?;
+        for &s in &c.statics {
+            let m = self.temp;
+            let fr = self.alloc(pos)?;
+            self.closure(s);
+            self.star(fr);
+            let t = self.alloc(pos)?;
+            self.mov(class, t);
+            let ic = self.auto_ic(Op::Call.name());
+            self.emit(Op::Call, &[Arg::Reg(fr), Arg::Reg(t), Arg::Count(0), ic]);
+            self.temp = m;
+        }
+        self.decorated_extra(class, elems, -3, pos)?;
+        self.ldar(class);
+        Ok(())
+    }
+
+    /// `decorated_extra(o, elems, which)` (see `decorators`).
+    fn decorated_extra(&mut self, o: u8, elems: u8, which: i32, pos: Pos) -> R<()> {
+        let mark = self.temp;
+        let a = self.alloc(pos)?;
+        self.mov(o, a);
+        let e = self.alloc(pos)?;
+        self.mov(elems, e);
+        let w = self.alloc(pos)?;
+        self.lda_smi(which);
+        self.star(w);
+        self.intrinsic("decorated_extra", a, 3);
         self.temp = mark;
         Ok(())
     }

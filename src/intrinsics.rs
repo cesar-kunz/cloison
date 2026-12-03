@@ -118,6 +118,12 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     // Whether `[f]` is the builtin `eval`: a call of `eval` in tail position
     // is a direct eval if so, else a tail call (see `js::codegen`).
     ("is_eval", |vm, a| Ok(Value::from_bool(a[0].is_cell() && as_object(a[0]) == vm.eval_function))),
+    ("decorator_metadata", crate::decorators::decorator_metadata),
+    ("decorate_elements", crate::decorators::decorate_elements),
+    ("decorate_class", crate::decorators::decorate_class),
+    ("decorated_init", crate::decorators::decorated_init),
+    ("decorated_extra", crate::decorators::decorated_extra),
+    ("decorated_get", crate::decorators::decorated_get),
 ];
 
 /// `using x = v` (`[state, v, async]`): `v` added to the statement list's
@@ -623,7 +629,7 @@ fn define_method(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 }
 
 /// Name function `f` after property key `key`, `prefix` first.
-fn set_function_name(vm: &mut Vm, f: Value, key: Key, prefix: &str) -> Result<()> {
+pub(crate) fn set_function_name(vm: &mut Vm, f: Value, key: Key, prefix: &str) -> Result<()> {
     let k = vm.key_value(key);
     let mut units: Vec<u16> = prefix.encode_utf16().collect();
     if !prefix.is_empty() {
@@ -1950,7 +1956,7 @@ fn private_property(vm: &mut Vm, o: Value, s: Value) -> Option<Desc> {
 }
 
 /// `o.#x`: `[o, symbol]`.
-fn private_get(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+pub(crate) fn private_get(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     let (o, s) = (a[0], a[1]);
     match private_property(vm, o, s) {
         Some(Desc { get: Some(g), .. }) => {
@@ -1974,7 +1980,7 @@ fn private_get(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 }
 
 /// `o.#x = v`: `[o, symbol, v]`, `v`.
-fn private_set(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+pub(crate) fn private_set(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     let (o, s, v) = (a[0], a[1], a[2]);
     let key = Key::Name(crate::symbol::symbol_atom(vm, s));
     match private_property(vm, o, s) {
@@ -2049,7 +2055,7 @@ fn private_define(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 /// A private method (`kind` 0), getter (1) or setter (2) of an instance
 /// or (a static one's) a class: `[o, symbol, f, kind]`. A getter and a
 /// setter of the name make one accessor.
-fn private_method(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+pub(crate) fn private_method(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     let (o, s, f) = (a[0], a[1], a[2]);
     let kind = a[3].to_number() as u8;
     if kind == 0 {
@@ -2088,7 +2094,7 @@ fn private_method(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 }
 
 /// `#x in o`: `[o, symbol]`.
-fn private_has(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+pub(crate) fn private_has(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     let (o, s) = (a[0], a[1]);
     if !crate::props::is_object(o) {
         return Err(Error::type_error(format!(

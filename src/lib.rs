@@ -60,6 +60,7 @@ mod base64;
 mod bigint;
 mod collections;
 mod date;
+mod decorators;
 mod dispose;
 mod generator;
 pub mod handles;

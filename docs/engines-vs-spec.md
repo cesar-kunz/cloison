@@ -14,7 +14,7 @@ JavaScriptCore 323696, QuickJS 0.17.0.
 | Case | Spec | V8 | SM | JSC | QuickJS | cloison |
 |---|---|---|---|---|---|---|
 | Strict store to a global that the value creates | ReferenceError | no error | no error | no error | no error | no error; ReferenceError with `--strict-global-check` |
-| Proper tail calls in strict code | required | no | no | yes | no | not yet |
+| Proper tail calls in strict code | required | no | no | yes | no | no; yes with `--tail-calls` |
 | `o[k] op= v`: `k` converted to a key | once | twice | once | once | once | once |
 | `o[k] = v`: when `k` is converted to a key | after `v` (since 2024) | after | after | after | before | after |
 | A few early errors in `for` heads | see below | spec | spec | 3 deviations | spec | spec |
@@ -85,8 +85,24 @@ and the speed cost is unclear. They proposed explicit syntax instead
 ([syntactic tail calls](https://github.com/tc39/proposal-ptc-syntax)),
 but that proposal is inactive.
 
-**cloison** doesn't implement them yet: the 34 `tail-call-optimization`
-tests fail.
+**cloison** behaves like V8 and SpiderMonkey by default.
+`cloison --tail-calls` (`cloison::js::set_tail_calls` for an embedder)
+makes strict code's calls in tail position run in the caller's frame,
+and the test262 scripts pass it. It costs nothing when off: the bytecode
+is the same.
+
+When on, it does cost:
+- The interpreter reuses the frame, and compiled code leaves to the
+  interpreter at every tail call.
+- A function with a tail call is neither inlined nor called directly from
+  compiled code. In a strict loop full of `return f(x)`, that's tens of
+  times slower.
+- A few callees still take an ordinary call:
+  - bound functions;
+  - constructors;
+  - a function on its first call;
+  - a function of another realm;
+  - one passing `arguments` on with `apply`.
 
 ## Compound assignment to a computed key
 

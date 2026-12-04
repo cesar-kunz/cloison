@@ -5836,6 +5836,34 @@ impl<'a> Gen<'a> {
                 let nt = self.alloc(e.pos)?;
                 self.load_super_var("%newtarget", "%newtarget", e.pos)?;
                 self.star(nt);
+                let eval = &**ctor == EVAL_CTOR_BINDING;
+                // None spread: the arguments in registers after `this`
+                // (`super_call_n`), no array made.
+                if !eval && !self.args_array_needed(args) {
+                    let t = self.alloc(e.pos)?;
+                    for x in args {
+                        let r = self.alloc(e.pos)?;
+                        self.into(x, r)?;
+                    }
+                    // (`%this` after the arguments: one of them may have
+                    // bound it, which the call then checks. One bound
+                    // while the parent runs, by an arrow it calls, is not
+                    // seen: the spec throws there, this overwrites it.)
+                    self.load_raw("%this", e.pos)?;
+                    self.star(t);
+                    self.intrinsic("super_call_n", c, 3 + args.len() as u8);
+                    if !self.f.arrow {
+                        self.star(0);
+                    }
+                    self.store_var("%this", e.pos)?;
+                    if let Some(v) = &self.f.fields {
+                        self.star(t);
+                        self.init_fields(v, t, e.pos)?;
+                        self.ldar(t);
+                    }
+                    self.temp = mark;
+                    return Ok(());
+                }
                 let a = self.alloc(e.pos)?;
                 match &args[..] {
                     // (An implicit constructor's: its rest parameter's
@@ -5848,7 +5876,6 @@ impl<'a> Gen<'a> {
                 // (`this` the constructor's `%this`, an arrow's too. In an
                 // `eval`'s code, bound after the call, which checks it.)
                 let t = self.alloc(e.pos)?;
-                let eval = &**ctor == EVAL_CTOR_BINDING;
                 if eval {
                     self.emit(Op::LdaHole, &[]);
                 } else {

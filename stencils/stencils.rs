@@ -1264,6 +1264,9 @@ imm_variants!("lda_smi_i"; |s, k| {
 
 // target x86_64 add_smi: 7 `cmp r12, r14; jb slow; mov eax, k; add eax, r12d; jo slow; mov r12d, eax; or r12, r14` (in place with an undo: 4; judged 2026-10-26)
 // target aarch64 add_smi: 7 `cmp; b.lo slow; movz; movk; adds w8, w20, w8; b.vs slow; orr x20, x22, x8` (a `_k16` variant: 6; judged 2026-10-26)
+// A double (or an int32 overflowing) and k, in the slow piece:
+// target x86_64 add_smi__slow,sub_smi__slow,mul_smi__slow,div_smi__slow: 12 fallthrough 8 a double: `test r12, r14; je rt; cmp r12, r14; jae int; add r12, r14; movq xmm8, r12; mov eax, k; xorps; cvtsi2sd xmm9, eax; addsd xmm8, xmm9; movq r12, xmm8; sub r12, r14`; LLVM's is 15: `push rax`/`pop rax` of the call path, a `jmp` past the int32's conversion (judged 2026-12-04)
+// target aarch64 add_smi__slow,sub_smi__slow,mul_smi__slow,div_smi__slow: 13 a number: `tst; b.eq rt`, `scvtf; add; fmov; cmp; fcsel` (no branch), `movz; movk; scvtf; fadd; fmov; sub` (judged 2026-12-04)
 stencil_slow!("add_smi"; |s| {
     if s.tag.is_int32(s.acc)
         && let Some(sum) = int(s.acc).checked_add(imm())
@@ -1273,6 +1276,11 @@ stencil_slow!("add_smi"; |s| {
     }
     slow!(s)
 }; |s| {
+    // A number (an int32 overflowing, a double): its sum here.
+    if is_num(s.tag, s.acc) {
+        s.acc = s.tag.encode_f64(num(s.tag, s.acc) + i2f(imm()));
+        next!(s)
+    }
     // `cloison_rt_add(x, r)` is `r + x`: here `acc + k`.
     s.acc = rt_add!(s, Value::from_i32(imm()), s.acc);
     next!(s)
@@ -3759,6 +3767,10 @@ macro_rules! rel_int32 {
 /// back first (`spill_*`), as these are the untyped, slow paths.
 macro_rules! group2_generic {
     ($loc:tt) => {
+        // The slow pieces of `sub_`, `mul_`, `div_` compute two numbers
+        // here, an int32 converted or a double decoded each.
+        // target x86_64 sub_m__slow,mul_m__slow,div_m__slow: 16 fallthrough 17 two doubles: `mov r11, [r13+k]; test r12, r14; je rt; test r11, r14; je rt; cmp r11, r14; jae int; add r11, r14; movq xmm8, r11; cmp r12, r14; jae int; add r12, r14; movq xmm9, r12; subsd xmm8, xmm9; movq r12, xmm8; sub r12, r14`; LLVM's is 20: `push rax`/`pop rax` of the call path, the tests as `setne; setne; test` (judged 2026-12-04)
+        // target aarch64 sub_m__slow,mul_m__slow,div_m__slow: 18 two numbers: `ldr; tst; b.eq rt; and; cbz rt`, each operand without a branch (`scvtf; add; fmov; cmp; fcsel`), `fsub; fmov; sub` (judged 2026-12-04)
         stencil_slow!("sub_", loc!($loc); |s| {
             let l = get!($loc, s);
             if s.tag.both_int32(l, s.acc)
@@ -3770,6 +3782,11 @@ macro_rules! group2_generic {
             slow!(s)
         }; |s| {
             let l = get!($loc, s);
+            // Two numbers: as `add_`'s slow piece, without the runtime.
+            if is_num(s.tag, s.acc) && is_num(s.tag, l) {
+                s.acc = s.tag.encode_f64(num(s.tag, l) - num(s.tag, s.acc));
+                next!(s)
+            }
             s.acc = rt_sub!(s, s.acc, l);
             next!(s)
         });
@@ -3823,6 +3840,11 @@ macro_rules! group2_generic {
             slow!(s)
         }; |s| {
             let l = get!($loc, s);
+            // Two numbers: as `add_`'s slow piece, without the runtime.
+            if is_num(s.tag, s.acc) && is_num(s.tag, l) {
+                s.acc = s.tag.encode_f64(num(s.tag, l) * num(s.tag, s.acc));
+                next!(s)
+            }
             s.acc = rt_mul!(s, s.acc, l);
             next!(s)
         });
@@ -3873,6 +3895,11 @@ macro_rules! group2_generic {
             slow!(s)
         }; |s| {
             let l = get!($loc, s);
+            // Two numbers: as `add_`'s slow piece, without the runtime.
+            if is_num(s.tag, s.acc) && is_num(s.tag, l) {
+                s.acc = s.tag.encode_f64(num(s.tag, l) / num(s.tag, s.acc));
+                next!(s)
+            }
             s.acc = rt_div!(s, s.acc, l);
             next!(s)
         });
@@ -4373,6 +4400,10 @@ stencil_slow!("sub_smi"; |s| {
     }
     slow!(s)
 }; |s| {
+    if is_num(s.tag, s.acc) {
+        s.acc = s.tag.encode_f64(num(s.tag, s.acc) - i2f(imm()));
+        next!(s)
+    }
     // `cloison_rt_sub(x, r)` is `r - x`: here `acc - k`.
     s.acc = rt_sub!(s, Value::from_i32(imm()), s.acc);
     next!(s)
@@ -4388,6 +4419,11 @@ stencil_slow!("mul_smi"; |s| {
     }
     slow!(s)
 }; |s| {
+    // (An int32's product overflowing or -0, a double's: exact in f64.)
+    if is_num(s.tag, s.acc) {
+        s.acc = s.tag.encode_f64(num(s.tag, s.acc) * i2f(imm()));
+        next!(s)
+    }
     s.acc = rt_mul!(s, s.acc, Value::from_i32(imm()));
     next!(s)
 });
@@ -4454,6 +4490,10 @@ stencil_slow!("div_smi"; |s| {
     }
     slow!(s)
 }; |s| {
+    if is_num(s.tag, s.acc) {
+        s.acc = s.tag.encode_f64(num(s.tag, s.acc) / i2f(imm()));
+        next!(s)
+    }
     // `cloison_rt_div(x, y)` is `y / x`.
     s.acc = rt_div!(s, Value::from_i32(imm()), s.acc);
     next!(s)

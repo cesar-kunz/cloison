@@ -10,7 +10,9 @@
 //! inline cache ever caches through one: once the first proxy is made
 //! (`Vm::proxies_exist`), the caches' miss paths and the runtime's
 //! property operations look for one on the prototype chain and, finding
-//! one, take the generic paths here instead.
+//! one, take the generic paths here instead. Only on the receiver until a
+//! proxy is made a prototype (`Vm::proxy_protos`): no chain has one past
+//! its first object before.
 //!
 //! A trap's result is checked against its target (the invariants of
 //! §10.5.*: a non-configurable property can't be reported otherwise than
@@ -52,10 +54,15 @@ pub(crate) fn is_proxy(vm: &Vm, o: Obj) -> bool {
 }
 
 /// Whether `o` or an object on its prototype chain is a proxy (none
-/// before the first is made).
+/// before the first is made; only `o` until one is made a prototype,
+/// `Vm::proxy_protos`).
+#[inline]
 pub(crate) fn chain_has_proxy(vm: &Vm, mut o: Obj) -> bool {
     if !vm.proxies_exist {
         return false;
+    }
+    if !vm.proxy_protos {
+        return is_proxy(vm, o);
     }
     loop {
         if is_proxy(vm, o) {

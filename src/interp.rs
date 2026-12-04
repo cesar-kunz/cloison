@@ -1073,13 +1073,19 @@ handlers! {
 
     fn op_test_instance_of(pc, acc, regs, tag) {
         // A plain function (`function_shape`: no own `Symbol.hasInstance`,
-        // not bound, `prototype` where the shape has it) and no proxies:
-        // the prototype walk alone.
+        // not bound, `prototype` where the shape has it) and no proxy on
+        // the instance's chain (none but the instance itself until one is
+        // made a prototype, `Vm::proxy_protos`): the prototype walk alone.
         let vm = frame_vm(regs);
-        if is_cell(tag, acc) && crate::object::Obj::from_ptr(as_object(acc)).shape() == (*vm).function_shape && !(*vm).proxies_exist {
+        let v = *reg(pc, 1, regs);
+        if is_cell(tag, acc)
+            && crate::object::Obj::from_ptr(as_object(acc)).shape() == (*vm).function_shape
+            && (!(*vm).proxies_exist
+                || !(*vm).proxy_protos
+                    && !(crate::props::is_object(v) && crate::proxy::is_proxy(&*vm, Obj::from_ptr(as_object(v)))))
+        {
             let p = *Object::slot(as_object(acc), (*vm).function_prototype_loc);
             if crate::props::is_object(p) {
-                let v = *reg(pc, 1, regs);
                 let mut r = false;
                 if crate::props::is_object(v) {
                     let mut o = as_object(v);

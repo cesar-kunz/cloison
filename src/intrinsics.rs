@@ -1067,7 +1067,7 @@ pub(crate) fn for_in_has_fast(vm: &Vm, o: Value, k: Value) -> Option<bool> {
         return Some(true);
     }
     let obj = Obj::of(o);
-    if vm.proxies_exist || obj.class() == Class::TypedArray {
+    if vm.proxies_exist && (vm.proxy_protos || crate::proxy::is_proxy(vm, obj)) || obj.class() == Class::TypedArray {
         return None;
     }
     let a = Vm::cached_atom(k)?;

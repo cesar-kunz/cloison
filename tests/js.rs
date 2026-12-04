@@ -5057,11 +5057,11 @@ t += drive(2000); t;";
     assert!(after.compiles > before.compiles && after.osr_entries > before.osr_entries + 1000, "{before:?} {after:?}");
 }
 
-/// A function whose prologue exits compiled code (a rest parameter,
-/// `new.target`) runs interpreted: entered at its calls, it would leave
-/// at once, and its short loops entered at each call cost more than they
-/// win. One reading its own name (`LdaCallee`), which compiled code
-/// loads, compiles.
+/// A function whose prologue exits compiled code (a rest parameter)
+/// runs interpreted: entered at its calls, it would leave at once, and its
+/// short loops entered at each call cost more than they win. One reading
+/// its own name (`LdaCallee`) or `new.target`, which compiled code loads,
+/// compiles.
 #[test]
 fn prologue_exits_keep_functions_interpreted() {
     let src = "function rest(a, ...xs) { var s = 0; for (var i = 0; i < 30; i++) s += a; return s + xs.length; }
@@ -5074,10 +5074,10 @@ t;";
     let mut vm = Vm::new();
     vm.set_tier_back_edges(2);
     assert_eq!(display(vm.run(&m).unwrap(), &vm), (2000 * 92).to_string());
-    for function in ["rest", "C"] {
-        assert!(vm.jit_stats(function).is_none(), "{function}: {:?}", vm.jit_stats(function));
+    assert!(vm.jit_stats("rest").is_none(), "rest: {:?}", vm.jit_stats("rest"));
+    for function in ["me", "C"] {
+        assert!(vm.jit_stats(function).is_some_and(|s| s.compiles > 0), "{function}: {:?}", vm.jit_stats(function));
     }
-    assert!(vm.jit_stats("me").is_some_and(|s| s.compiles > 0), "{:?}", vm.jit_stats("me"));
 }
 
 /// A generator's or an async function's loop, called thousands of times,

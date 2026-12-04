@@ -1120,6 +1120,12 @@ pub struct InstanceOfEntry {
 /// through it.
 pub const FUNC_OFF: usize = 80;
 
+/// The flags' offset in bytes below a frame's registers
+/// (`interp::FLAGS`), and the flag of a frame `new` made there
+/// (`interp::CONSTRUCT`): compiled code's `new.target` reads them.
+pub const FLAGS_OFF: usize = 72;
+pub const CONSTRUCT_FLAG: u64 = 1;
+
 /// The header slot an exit of compiled code writes its code's address to
 /// (`interp::OSR_PC`'s offset in bytes below a frame's registers, a slot
 /// read only where a tier-up request wrote it): an exit of a direct call

@@ -3156,8 +3156,15 @@ impl<'a> Gen<'a> {
             };
             self.emit(Op::LdaNewTarget, &[]);
             self.star(r);
+            // A class constructor called without `new` throws: the check
+            // (which throws) only then, behind a test both tiers make
+            // inline.
             if self.f.class_kind != 0 {
+                let ok = self.label();
+                self.emit(Op::TestUndefined, &[]);
+                self.jump_if(Jmp::False, ok);
                 self.intrinsic("class_call_check", r, 1);
+                self.bind(ok);
             }
         }
         // A base class's fields, defined on `this` first.

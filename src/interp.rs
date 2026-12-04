@@ -2093,13 +2093,14 @@ handlers! {
         if is_cell(tag, f) && crate::object::Obj::from_ptr(as_object(f)).class() == Class::Function && (*crate::object::Obj::from_ptr(as_object(f)).code()).constructor() {
             // (The bridge after the class test: `Obj::of` wouldn't fold behind it.)
             let fo = crate::object::Obj::from_ptr(as_object(f));
+            // (Noted for compiled callers, which call it directly.)
+            if !callee_noted!(regs, ic_at(regs, pc, 4), fo) {
+                tail!(note_again, Value::UNDEFINED)
+            }
             let this = if (*crate::object::Obj::from_ptr(as_object(f)).code()).kind == 3 {
                 // (A derived class's `this` is its base's, from `super()`.)
                 Value::HOLE
             } else {
-                if !callee_noted!(regs, ic_at(regs, pc, 4), fo) {
-                    tail!(note_again, Value::UNDEFINED)
-                }
                 construct_this(regs, fo)
             };
             let args = reg(pc, 2, regs);
@@ -6164,6 +6165,7 @@ pub(crate) unsafe fn set_frame_func(regs: *mut Value, f: *mut Object) {
 /// reads a function's upvalues through it).
 pub(crate) const FUNC_OFF: usize = crate::layout::FUNC_OFF;
 const _: () = assert!(FUNC_OFF == 8 * FUNC);
+const _: () = assert!(crate::layout::FLAGS_OFF == 8 * FLAGS && crate::layout::CONSTRUCT_FLAG == CONSTRUCT);
 const _: () = assert!(crate::layout::EXIT_CODE_OFF == 8 * OSR_PC);
 
 /// The address of the compiled code whose exit left frame `regs` (see

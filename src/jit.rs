@@ -3309,6 +3309,8 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 Op::LdaUpvalue | Op::StaUpvalue if vm => imm = index_at(code, pc + 1) as i32,
                 // (`imm`: where the function is, which the lowering sets.)
                 Op::LdaCallee if vm => {}
+                // (The VM's pending target's address: the lowering's.)
+                Op::LdaNewTarget if vm => {}
                 Op::Nop | Op::Return | Op::LdaTrue | Op::LdaFalse | Op::LdaUndefined | Op::LdaNull | Op::LdaHole => {}
                 // (The binding's name, for the interpreter's error: an
                 // exit leaves the throw to it.)
@@ -3669,6 +3671,9 @@ pub(crate) enum Prop {
     /// A `CreateClosure` capturing registers of the compiled function's
     /// own frame: the callee's code (see `create_closure_local`).
     ClosureLocal { callee: u64 },
+    /// The compiled function's own `new.target` (`lda_new_target`): the
+    /// address of the VM's pending one (`Vm::new_target`).
+    NewTarget { at: u64 },
     /// An intrinsic through the runtime ([`Insn::rt_intrinsic`]): its
     /// descriptor ([`rt_intrinsic_desc`]), then, as after a call, the
     /// compiled function's epoch, and its address (`Code::field_deps`).
@@ -3739,6 +3744,10 @@ pub(crate) enum Prop {
         /// passed, or `Lowering::proven_callee`): `call_direct_nc`, without
         /// that check.
         proven: bool,
+        /// A direct `new` of a derived class's constructor: `this` is the
+        /// hole (`super()` makes it), not allocated (`call_direct`, not
+        /// `construct_direct`).
+        derived: bool,
         epoch: u32,
         epoch_addr: u64,
     },
@@ -4703,6 +4712,7 @@ fn may_exit_between(insn: &Insn) -> bool {
                 | Op::LdaSmi
                 | Op::LdaConstant
                 | Op::LdaCallee
+                | Op::LdaNewTarget
                 | Op::LdaUndefined
                 | Op::LdaNull
                 | Op::LdaHole
@@ -5379,7 +5389,7 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 t => t,
             });
             let base = match spec.props.get(i) {
-                Some(Prop::Call { direct: true, .. }) if insn.op == Op::Construct => "construct_direct",
+                Some(Prop::Call { direct: true, derived: false, .. }) if insn.op == Op::Construct => "construct_direct",
                 Some(Prop::Call { direct: true, .. }) => "call_direct",
                 _ => "call",
             };
@@ -5763,6 +5773,15 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             out.acc = Any;
             let name = if insn.frame == 0 { "lda_callee" } else { "lda_callee_fr" };
             return Sel { ops: Some((insn.imm, 0, 0)), ..Sel::new(name, "", out) };
+        }
+        // The compiled function's own `new.target` (an inlined frame's is a
+        // constant, or its function: see `Lowering`'s `LdaNewTarget`).
+        Op::LdaNewTarget => {
+            out.acc = Any;
+            let Some(Prop::NewTarget { at }) = spec.props.get(i).copied() else {
+                return Sel::new("bail", "", out);
+            };
+            return Sel { ops: Some((0, at, 0)), ..Sel::new("lda_new_target", "", out) };
         }
         // `lda_upvalue` finds the cell in the frame's function, at byte
         // `imm`: after the in-object slots every closure has
@@ -8701,6 +8720,7 @@ fn stencil_for(
                     | "lda_upvalue_c"
                     | "lda_callee"
                     | "lda_callee_fr"
+                    | "lda_new_target"
                     | "bail"
             ) {
                 box_acc(&mut pre);
@@ -8735,6 +8755,7 @@ fn acc_liveness(insns: &[Insn], reach: &[bool]) -> (Vec<bool>, Vec<bool>) {
             op,
             Op::Ldar
                 | Op::LdaCallee
+                | Op::LdaNewTarget
                 | Op::LdaSmi
                 | Op::LdaTrue
                 | Op::LdaFalse
@@ -11094,6 +11115,16 @@ impl JitCode {
                     hot.push(Piece {
                         imm64: site.closure,
                         ..Piece::with_imm("set_frame_func", (8 * site.frame) as i32 - interp::FUNC_OFF as i32)
+                    });
+                }
+                // `new` of one reading `new.target`: the function, left in
+                // the VM for its `lda_new_target` (the frame isn't marked
+                // as a `new` one; a call through the runtime clears it).
+                if insn.op == Op::Construct && !site.callee.is_null() && site.callee.live().uses_new_target {
+                    hot.push(Piece {
+                        imm64: unsafe { &raw mut (*site.vm).new_target } as u64,
+                        imm64b: site.closure,
+                        ..Piece::new("set_new_target", 0)
                     });
                 }
             }
@@ -14267,6 +14298,7 @@ fn reads_acc(insn: &Insn) -> bool {
             insn.op,
             Op::Ldar
                 | Op::LdaCallee
+                | Op::LdaNewTarget
                 | Op::LdaSmi
                 | Op::LdaUndefined
                 | Op::LdaNull
@@ -16209,6 +16241,36 @@ impl Lowering<'_> {
                         self.push(i, Prop::None);
                     }
                 }
+                // `new.target`: an inlined frame's, its function if inlined
+                // for `new` (as `LdaCallee`'s), else `undefined`; the
+                // compiled function's, from the VM and its frame's header
+                // (`lda_new_target`).
+                Op::LdaNewTarget if frame != 0 => {
+                    let f = self.out.frames[frame];
+                    if !f.construct {
+                        self.push(synth(Op::LdaUndefined, 0, frame, i.pc), Prop::None);
+                    } else if !f.func.is_null() {
+                        unsafe { (*self.state.vm).heap.keep(f.func as usize) };
+                        let prop = Prop::Const {
+                            value: crate::object::object_value(f.func).to_bits(),
+                            at: 0,
+                            expect: 0,
+                            ft: FieldType::Any,
+                            obj: 0,
+                        };
+                        self.push(synth(Op::LdaConstant, 0, frame, i.pc), prop);
+                    } else {
+                        let mut j = synth(Op::LdaCallee, 0, frame, i.pc);
+                        let off = (8 * f.base) as i32 - interp::FUNC_OFF as i32;
+                        j.bail = !(0..=MAX_SLOT_OFF).contains(&off);
+                        j.imm = off;
+                        self.push(j, Prop::None);
+                    }
+                }
+                Op::LdaNewTarget => {
+                    let at = unsafe { &raw mut (*self.state.vm).new_target } as u64;
+                    self.push(i, Prop::NewTarget { at });
+                }
                 // An upvalue: in an inlined frame, of its (checked) callee,
                 // whose cells are known; in the root frame, through the
                 // frame's function (`lda_upvalue`).
@@ -16532,10 +16594,12 @@ impl Lowering<'_> {
             }
         }
         let proven = direct && (guarded || self.proven_callee(frame, i.reg, fo));
+        let derived = direct && i.op == Op::Construct && site.callee.live().kind == 3;
         let p = Prop::Call {
             site: self.out.sites.len() as u32,
             direct,
             proven,
+            derived,
             // (The compiled function's own epoch: see `Code::field_deps`.)
             epoch: self.state.root.live().field_deps.get(),
             epoch_addr: self.state.root.live().field_deps.as_ptr() as u64,
@@ -16622,8 +16686,9 @@ impl Lowering<'_> {
             unsafe { (*self.state.vm).heap.note(crate::object::object_value(fo)) };
         }
         // A constructor's `this` is allocated by the call
-        // (`cloison_rt_construct`), with the shape its root has now.
-        if i.op == Op::Construct {
+        // (`cloison_rt_construct`), with the shape its root has now. (Not a
+        // derived class's: `super()` makes it.)
+        if i.op == Op::Construct && callee.live().kind != 3 {
             let (ctor, shape) = self.ctor_site(fo);
             site.this_shape = shape as u64;
             site.ctor = Some(ctor);
@@ -17279,11 +17344,16 @@ impl Lowering<'_> {
         let (w, argc) = (i.reg2 as usize, i.imm as usize);
         let has_this = i.op == Op::Call;
         let mut stores = Vec::new();
-        // `src`: a register, `undefined` (`None`), or the global object
-        // (`usize::MAX`: `this` of a call without a receiver).
+        // `src`: a register, `undefined` (`None`), the global object
+        // (`usize::MAX`: `this` of a call without a receiver), or the hole
+        // (`HOLE`: a derived class's `this`).
+        const HOLE: usize = usize::MAX - 1;
         let mut store = |cx: &mut Self, src: Option<usize>, j: usize| {
             match src {
                 Some(usize::MAX) => cx.global_this(frame, pc, callee.live().strict),
+                Some(HOLE) => {
+                    cx.push(synth(Op::LdaHole, 0, frame, pc), Prop::None);
+                }
                 Some(r) => {
                     cx.push(synth(Op::Ldar, r as u8, frame, pc), Prop::None);
                 }
@@ -17295,6 +17365,9 @@ impl Lowering<'_> {
         };
         if has_this {
             store(self, Some(w), 0);
+        } else if i.op == Op::Construct && callee.live().kind == 3 {
+            // A derived class's `this`, the hole until `super()` returns.
+            store(self, Some(HOLE), 0);
         } else if live[0] && i.op != Op::Construct {
             store(self, Some(usize::MAX), 0);
         }
@@ -20726,6 +20799,9 @@ extern "C" fn cloison_rt_call(a: Value, b: Value) -> Value {
 fn rt_call(regs: Value, site: Value) -> Value {
     unsafe {
         let site = &mut *(site.to_bits() as *mut CallSite);
+        // (The `new.target` a direct `new` left for its callee, which the
+        // runtime makes this call to instead: the frame it makes says it.)
+        (*site.vm).new_target = Value::EMPTY;
         (*site.vm).safepoint(regs.to_bits() as *mut Value);
         // `CLOISON_EXITS`: also the calls through the runtime, by callee and why.
         if *EXITS_ON.get_or_init(|| std::env::var_os("CLOISON_EXITS").is_some()) && !site.callee.is_null() {
@@ -21023,6 +21099,7 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
             | Prop::UpvalueAt { .. }
             | Prop::Delete { .. }
             | Prop::Intrinsic { .. }
+            | Prop::NewTarget { .. }
             | Prop::ClosureLocal { .. }
             | Prop::ArgumentsOf { .. }
             | Prop::Closure { .. }
@@ -21096,6 +21173,7 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
             Prop::ClosureLocal { .. } | Prop::InstanceOf { .. } => {}
             Prop::Upvalue { cell, .. } => out(cell),
             Prop::Delete { addr, .. } | Prop::Intrinsic { addr, .. } => out(addr),
+            Prop::NewTarget { at } => out(at),
             Prop::ArgumentsOf { func, .. } | Prop::Closure { func, .. } => out(func),
             Prop::Proto { addr, .. } => out(addr),
             Prop::Const { value, at, expect, obj, .. } => {

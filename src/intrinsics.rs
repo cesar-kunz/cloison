@@ -204,6 +204,8 @@ pub(crate) fn runs_compiled(id: u8) -> bool {
                 | "literal_proto"
                 | "define_method"
                 | "class_call_check"
+                | "super_call"
+                | "derived_return"
                 | "get_iterator"
                 | "iterator_step"
                 | "iterator_close"

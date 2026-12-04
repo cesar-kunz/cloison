@@ -91,7 +91,7 @@ mod layout;
 use layout::{
     CARD, COLOR, CONS_MIN, EVAC, DirectSite, GRANULE, SLICE, FIELD_ANY, FIELD_INT, FIELD_NUM, HEADER_WORDS, HeapPtrs, InstanceOfEntry, IterGuard,
     LARGE, MegaEntry, MegaStore, NO_ELEMENTS, PUSH_WAYS, PushCache, ShapeHead, VALUES, YOUNG, card_mark, cell,
-    Class, EXTERNAL, FAR, FROZEN, LENGTH_READ_ONLY, MAPPED, SEALED, SPARSE, FUNC_OFF, EXIT_CODE_OFF, Upvalue, class, color_byte, elems_cap, header, header_word, meta_load, meta_store, payload_cell, store_word, props_cap, set_header_word, dispatch_slot,
+    Class, EXTERNAL, FAR, FROZEN, LENGTH_READ_ONLY, MAPPED, SEALED, SPARSE, FUNC_OFF, FLAGS_OFF, CONSTRUCT_FLAG, EXIT_CODE_OFF, Upvalue, class, color_byte, elems_cap, header, header_word, meta_load, meta_store, payload_cell, store_word, props_cap, set_header_word, dispatch_slot,
     mega_index, mega_pair, shape_of, class_kind,
 };
 
@@ -6947,6 +6947,36 @@ stencil!("set_frame_func_r"; |s| {
 // target aarch64 lda_callee: 1 `ldur x20, [x21, #-80]`
 stencil!("lda_callee"; |s| {
     s.acc = *(s.regs.byte_sub(FUNC_OFF) as *const Value);
+    next!(s)
+});
+// `new.target` of the compiled function's own frame (`LdaNewTarget`, in
+// its prologue; an inlined frame's is a constant): the one the runtime
+// left for the frame starting (the VM's `new_target` at `imm64`, which it
+// takes), else the function if `new` made the frame (its flags), else
+// `undefined` (a direct call's frame: its flags 0, and `construct_direct`
+// leaves its target in the VM's).
+// target x86_64 lda_new_target: 8 fallthrough 5 no target pending: `movabs rax, imm64; mov r12, [rax]; test r12, r12; jne 1f; mov r12d, 0xa; test byte [r13-72], 1; je next; mov r12, [r13-80]` (the pending one's, laid first: `1: mov qword [rax], 0`, 5)
+// target aarch64 lda_new_target: 8 fallthrough 6 no target pending: address (3), `ldr x20, [x8]; cbnz x20, 1f; ldurb w8, [x21, #-72]; tbnz w8, #0, 2f; mov x20, #0xa` (or `2: ldur x20, [x21, #-80]`); the pending one's, laid first: `str xzr, [x8]`, 6
+stencil!("lda_new_target"; |s| {
+    let pending = imm64() as *mut u64;
+    let v = *pending;
+    s.acc = if v != 0 {
+        *pending = 0;
+        Value::from_bits(v)
+    } else if *(s.regs.byte_sub(FLAGS_OFF) as *const u64) & CONSTRUCT_FLAG != 0 {
+        *(s.regs.byte_sub(FUNC_OFF) as *const Value)
+    } else {
+        Value::UNDEFINED
+    };
+    next!(s)
+});
+// Before a direct `new` of a function reading `new.target`: the VM's
+// pending target (at `imm64`) is the function (`imm64b`), which its
+// `lda_new_target` takes. (A call through the runtime instead clears it.)
+// target x86_64 set_new_target: 3 `movabs rax, imm64; movabs r10, imm64b; mov [rax], r10`
+// target aarch64 set_new_target: 7 two addresses (3 each), `str`
+stencil!("set_new_target"; |s| {
+    *(imm64() as *mut u64) = imm64b();
     next!(s)
 });
 // target x86_64 lda_callee_fr: 1 `mov r12, [r13+imm32]`

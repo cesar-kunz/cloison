@@ -4148,14 +4148,15 @@ impl Vm {
 
     /// Note in `Vm::mega_stores` how `o.name` was just stored, `o` of
     /// shape `old` before: as `set_named_miss` would cache it, for a plain
-    /// object (not a prototype, nor the global object), in place or by a
-    /// transition `old` made the new shape by.
+    /// object or a typed array's named property (not a prototype, nor the
+    /// global object), in place or by a transition `old` made the new
+    /// shape by.
     pub(crate) fn mega_store_note(&mut self, o: Value, old: *const Shape, name: Atom) {
         if !o.is_cell() || self.proxy_protos || !self.realms.is_empty() {
             return;
         }
         let o = Obj::of(o);
-        if o.class() != Class::Plain
+        if !(o.class() == Class::Plain || self.typed_named(o, name))
             || o.flags() & PROTOTYPE != 0
             || o == self.global_obj()
             || o.shape().live().dictionary
@@ -4209,14 +4210,14 @@ impl Vm {
     }
 
     /// Note in `Vm::megas` where `o.name` is, if a data property's slot
-    /// is what `Vm::get` reads (not a proxy's, a typed array's, a
+    /// is what `Vm::get` reads (not a proxy's, a typed array's element, a
     /// `length`, an accessor, another realm's).
     pub(crate) fn mega_note(&mut self, o: Value, name: Atom) {
         if !o.is_cell() || name == self.a_length || self.proxy_protos || !self.realms.is_empty() {
             return;
         }
         let o = Obj::of(o);
-        if o.class() == Class::TypedArray || o.shape().live().dictionary {
+        if o.class() == Class::TypedArray && !self.typed_named(o, name) || o.shape().live().dictionary {
             return;
         }
         let Some((h, slot)) = self.lookup(o, name) else { return };
@@ -5069,6 +5070,15 @@ impl Vm {
     #[inline(always)]
     fn typed_may_answer(&self, o: Obj) -> bool {
         o.class() == Class::TypedArray || self.indices_protected
+    }
+
+    /// Whether `o` is a typed array and `name` one of its ordinary named
+    /// properties, which it keeps in slots as a plain object does: no
+    /// canonical numeric string (an element) nor `length` (the getter).
+    /// SheetJS's buffers, `Uint8Array`s, keep their read offset in `l`.
+    #[inline(always)]
+    pub(crate) fn typed_named(&self, o: Obj, name: Atom) -> bool {
+        o.class() == Class::TypedArray && name != self.a_length && !self.maybe_numeric(name)
     }
 
     /// Whether `name` may be a canonical numeric string, by its first
@@ -6577,7 +6587,8 @@ impl Vm {
     }
 
     /// `obj.name = value` for compiled code's runtime path: on a plain
-    /// object or an array, not a prototype or the global object (stores
+    /// object, an array or a typed array's named property
+    /// (`typed_named`), not a prototype or the global object (stores
     /// there move epochs compiled code relies on), and not through a
     /// setter; else nothing (`None`: the interpreter stores).
     pub(crate) fn set_named_rt(&mut self, obj: Value, name: Atom, value: Value) -> Option<()> {
@@ -6589,7 +6600,7 @@ impl Vm {
         // don't cache, come here once given up. Box2D's never set
         // `b2Distance.b2_gjkCalls`, `++`ed: `NaN`, stored at every
         // call, kept it constant, and each call exited there.)
-        if !matches!(o.class(), Class::Plain | Class::Array | Class::Function)
+        if !(matches!(o.class(), Class::Plain | Class::Array | Class::Function) || self.typed_named(o, name))
             || o.flags() & crate::object::PROTOTYPE != 0
             || o == self.global_obj()
         {

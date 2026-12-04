@@ -2960,7 +2960,7 @@ struct Insn {
     /// `Math.max` (8) or `Math.min` (9) of two, after a guard on the callee.
     /// (3: see `scalar_replace`.) A `CreateArguments` of an inlined frame
     /// (10) makes the frame's `arguments` from the array of its call's
-    /// arguments in `acc` (see `Prop::ArgumentsOf`).
+    /// arguments in `acc` (see `Prop::ArgumentsOf`). `Math.abs` (12).
     native: u8,
     /// For a `push` (`native` 1): onto an array this code made, not a
     /// call in the program. An array literal's element (`PushLiteral`,
@@ -3041,11 +3041,11 @@ impl Insn {
     }
 
     /// An inlined native taking its argument in `acc` (`push`,
-    /// `charCodeAt`, `fromCharCode`, `Math.sqrt`, `Math.pow`'s exponent;
-    /// see [`Insn::native`]), or an inlined frame's `arguments` made from
-    /// an array.
+    /// `charCodeAt`, `fromCharCode`, `Math.sqrt`, `Math.abs`, `Math.pow`'s
+    /// exponent; see [`Insn::native`]), or an inlined frame's `arguments`
+    /// made from an array.
     fn takes_acc(&self) -> bool {
-        matches!(self.native, 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10) || self.store_check
+        matches!(self.native, 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12) || self.store_check
     }
 
     fn reads_reg(&self) -> bool {
@@ -5254,6 +5254,16 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             out.acc = F64;
             let base = if insn.native == 6 { "math_sqrt" } else { "math_pow" };
             return Sel::new(base, case, out);
+        }
+        // `Math.abs`: its argument in `acc`; an int32 stays one (leaving at
+        // -2**31), a double's in `facc`, a boxed one's boxed.
+        _ if insn.native == 12 => {
+            let case = num_case(st.acc);
+            out.acc = match st.acc {
+                I32 | F64 => st.acc,
+                _ => Any,
+            };
+            return Sel::new("math_abs", case, out);
         }
         // `Math.max` and `Math.min`: the first in its window register (in
         // memory), the second boxed in `acc`; one of them, as it is (an
@@ -15849,15 +15859,16 @@ impl Lowering<'_> {
                     (f, 2) if f == vm.math_pow_fn => 7,
                     (f, 2) if f == vm.math_max_fn => 8,
                     (f, 2) if f == vm.math_min_fn => 9,
+                    (f, 1) if f == vm.math_abs_fn => 12,
                     _ => 0,
                 };
                 let exits = self.state.callee_exits.get(&origin).copied().unwrap_or(0);
                 if native != 0 && other.is_null() && exits < MAX_PROPERTY_EXITS {
-                    // `push`, `charCodeAt`, `fromCharCode` and `sqrt` take
-                    // their argument in `acc`, `pow`, `max` and `min` their
-                    // second (there already if the call's setup stored it
-                    // last).
-                    let last_arg = i.reg2 + if native >= 7 { 2 } else { 1 };
+                    // `push`, `charCodeAt`, `fromCharCode`, `sqrt` and `abs`
+                    // take their argument in `acc`, `pow`, `max` and `min`
+                    // their second (there already if the call's setup stored
+                    // it last).
+                    let last_arg = i.reg2 + if matches!(native, 7..=9) { 2 } else { 1 };
                     let stored = self
                         .out
                         .insns

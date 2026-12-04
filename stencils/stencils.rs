@@ -4216,6 +4216,29 @@ fn fneg(d: f64) -> f64 {
     }
 }
 
+/// `|d|`, its sign bit cleared: on x86-64 with the mask built in a
+/// register (all ones shifted right once), as `fneg`.
+#[inline(always)]
+fn fabs(d: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut d = d;
+        core::arch::asm!(
+            "pcmpeqd {x}, {x}",
+            "psrlq {x}, 1",
+            "andpd {d}, {x}",
+            d = inout(xmm_reg) d,
+            x = out(xmm_reg) _,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        d
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        d.abs()
+    }
+}
+
 // An int32's negation: 0 gives -0 and INT32_MIN 2^31, doubles: exit, and
 // once it has, `neg_iif` gives a double.
 // target x86_64 neg_i: 3 `test r12d, 0x7fffffff; jz exit; neg r12d` (docs/opcode-targets.md, group 3)
@@ -7976,6 +7999,77 @@ stencil!("math_sqrt_i"; |s| {
 });
 stencil!("math_sqrt_f"; |s| {
     s.facc = s.facc.sqrt();
+    next!(s)
+});
+
+// `Math.abs(x)` (`jit`'s `Insn::native` 12), after a guard on the callee:
+// `x` in `acc`, boxed (the result boxed: an int32 stays one, but
+// `abs(-2**31)` is a double), an int32 (`_i`: an int32, leaving at
+// -2**31, whose `abs` isn't one, with `acc` as it was) or a double (`_f`:
+// its sign bit cleared, in `facc`). Leave where `x` isn't a number
+// (converting it may run code).
+// target x86_64 math_abs: 7 the double: `cmp r12, r14; jae int; test r14, r12; je exit; add r12, r14; btr r12, 63; sub r12, r14`; an int32 `mov eax, r12d; neg eax; cmovs eax, r12d; test eax, eax; js big; mov r12d, eax; or r12, r14` (judged 2026-12-04)
+// target aarch64 math_abs: 7 the double: `cmp x20, x22; b.hs int; tst x22, x20; b.eq exit; add; and #0x7fff…; sub`; an int32 branch-free, `cneg` and `csel` (judged 2026-12-04)
+stencil!("math_abs"; |s| {
+    if s.tag.is_int32(s.acc) {
+        // (Branch-free: `neg; cmovs`, then the sign of `|-2**31|`.)
+        let a = int(s.acc).unsigned_abs() as i32;
+        s.acc = if a >= 0 { s.tag.box_i32(a) } else { s.tag.encode_f64(2147483648.0) };
+    } else if is_number(s.tag, s.acc) {
+        // The sign bit cleared in a general register.
+        let mut d = s.acc.to_bits().wrapping_add(s.tag.to_bits());
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("btr {d}, 63", d = inout(reg) d, options(pure, nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        {
+            d &= !(1 << 63);
+        }
+        s.acc = Value::from_bits(d.wrapping_sub(s.tag.to_bits()));
+    } else {
+        exit!(s)
+    }
+    next!(s)
+});
+// target x86_64 math_abs_i: 4 `mov eax, r12d; neg eax; jo exit; cmovns r12d, eax` (judged 2026-12-04)
+// target aarch64 math_abs_i: 3 now 4 `cmp w20, #0; cneg w20, w20, mi; tbnz w20, #31, exit`, the `tbnz` widened to `tst; b.ne` (build.rs, for exits past 32 KiB) (judged 2026-12-04)
+// In place, branch-free: on x86-64 `neg` of a copy, which overflows only
+// at -2**31 (`acc` unchanged then), and `cmovns`; LLVM tests the sign and
+// branches.
+stencil!("math_abs_i"; |s| {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut v = s.acc.to_bits();
+        core::arch::asm!(
+            "mov {t:e}, {v:e}",
+            "neg {t:e}",
+            "{{disp32}} jo {bad}",
+            "cmovns {v:e}, {t:e}",
+            v = inout(reg) v,
+            t = out(reg) _,
+            bad = label { unsafe {
+                s.acc = Value::from_bits(v);
+                exit!(s)
+            } },
+            options(nomem, nostack),
+        );
+        s.acc = Value::from_bits(v);
+        next!(s)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // `|-2**31|` wraps to itself: `acc` as it was where it leaves.
+        let a = int(s.acc).wrapping_abs();
+        s.acc = unboxed(a);
+        if a < 0 {
+            exit!(s)
+        }
+        next!(s)
+    }
+});
+// target x86_64 math_abs_f: 3 `pcmpeqd xmm8, xmm8; psrlq xmm8, 1; andpd xmm0, xmm8` (judged 2026-12-04)
+// target aarch64 math_abs_f: 1 `fabs d0, d0` (judged 2026-12-04)
+stencil!("math_abs_f"; |s| {
+    s.facc = fabs(s.facc);
     next!(s)
 });
 

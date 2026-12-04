@@ -248,6 +248,7 @@ realm_fields! {
     math_pow_fn: *mut Object = NULL => math_pow_fn;
     math_max_fn: *mut Object = NULL => math_max_fn;
     math_min_fn: *mut Object = NULL => math_min_fn;
+    math_abs_fn: *mut Object = NULL => math_abs_fn;
     shared_prototype: *mut Object = NULL => shared.prototype;
     shared_constructor: *mut Object = NULL => shared.constructor;
     error_prototypes: Vec<Obj> = Vec::new() => error_prototypes;

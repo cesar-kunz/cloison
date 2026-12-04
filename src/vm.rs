@@ -1778,8 +1778,8 @@ pub struct Vm {
     pub(crate) char_code_at_fn: *mut Object,
     // gc: realm
     pub(crate) from_char_code_fn: *mut Object,
-    /// `Math.sqrt`, `Math.pow`, `Math.max` and `Math.min`, which compiled
-    /// code computes itself.
+    /// `Math.sqrt`, `Math.pow`, `Math.max`, `Math.min` and `Math.abs`,
+    /// which compiled code computes itself.
     // gc: realm
     pub(crate) math_sqrt_fn: *mut Object,
     // gc: realm
@@ -1788,6 +1788,8 @@ pub struct Vm {
     pub(crate) math_max_fn: *mut Object,
     // gc: realm
     pub(crate) math_min_fn: *mut Object,
+    // gc: realm
+    pub(crate) math_abs_fn: *mut Object,
     /// The slack tracking of `new` for each prototype, for constructors
     /// that have made objects with several (see `Code::ctor_shared`).
     // gc: pinned ctor_protos_keys; pruned sweep_ctor_protos
@@ -2143,6 +2145,7 @@ impl Vm {
             math_pow_fn: std::ptr::null_mut(),
             math_max_fn: std::ptr::null_mut(),
             math_min_fn: std::ptr::null_mut(),
+            math_abs_fn: std::ptr::null_mut(),
             ctor_protos: HashMap::default(),
             ctor_cache: Box::new([(0, std::ptr::null()); CTOR_CACHE]),
             a_prototype: Atom(0),
@@ -2312,6 +2315,7 @@ impl Vm {
                 "pow" => vm.math_pow_fn = fo.ptr(),
                 "max" => vm.math_max_fn = fo.ptr(),
                 "min" => vm.math_min_fn = fo.ptr(),
+                "abs" => vm.math_abs_fn = fo.ptr(),
                 _ => {}
             }
         }

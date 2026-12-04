@@ -140,6 +140,7 @@ code. Another realm's builtin is another object.
 | `fromCharCode` (5) | `from_char_code*` | an int32 below 256 takes the table | Else the runtime (ToUint16); a non-number exits. |
 | `Math.sqrt` (6), `max`/`min` of two (8, 9) | `math_sqrt*`, `math_max*`, `math_min*` | numbers; a non-number exits (its conversion may run code) | NaN and ±0 handled. |
 | `Math.pow` (7) | `math_pow*` | | Always `math::pow`, the builtin's and `**`'s. |
+| `Math.abs` (12) | `math_abs*` | numbers; a non-number exits; `_i` exits at -2**31 (`acc` unchanged) | The sign bit cleared: -0 is +0, NaN stays NaN; the boxed form boxes `abs(-2**31)` as a double. |
 
 ## Iteration
 

@@ -468,6 +468,14 @@ fn prototype_of_target(vm: &mut Vm, nt: Value) -> Result<Fresh<'_>> {
 }
 
 fn prototype_of_target_raw(vm: &mut Vm, nt: Value) -> Result<Value> {
+    // A bytecode function's `prototype` (slot 0: a data property it can't
+    // lose, see `Vm::ctor_root`), read as is when an object.
+    if nt.is_cell() && Obj::of(nt).class() == Class::Function {
+        let p = Obj::of(nt).slot_value(crate::layout::slots_offset(Class::Function) as i32);
+        if crate::props::is_object(p) {
+            return Ok(p);
+        }
+    }
     let a = vm.a_prototype;
     let p = vm.get_atom_b(nt, a)?;
     if crate::props::is_object(p.peek()) {

@@ -1,396 +1,474 @@
 # Object model
 
-Design for JS objects in cloison. Goals, in order:
+How cloison represents JS objects: their layout, their shapes, their
+elements, the inline caches that read them, and what the JIT and the
+collector rely on. Goals, in order:
 
 1. **DeltaBlue-class code runs fast**: class hierarchies, prototype methods,
    polymorphic calls, object graphs held in collections.
-2. **Objects the outside world can't observe cost as little as possible,
-   already in the interpreter.** `const o = {x: a, y: b}; return o.x + o.y`
-   should run as `a + b`, and an object graph that never becomes externally
-   visible shouldn't pay for the general heap.
-3. **Dispatch stays as it is**: 3 instructions, and no extra work in handlers
-   that don't deal with objects.
+2. **Dispatch stays cheap**: a property access that hits its cache is a
+   shape compare and a load, and handlers that don't deal with objects pay
+   nothing for them.
+3. **Objects compiled code proves local cost nothing**: `const o = {x: a,
+   y: b}; return o.x + o.y` runs as `a + b` (scalar replacement, below).
 
-A note on the motivating example: with no declaration,
-`obj = {x: a, y: b}` assigns a **global** in sloppy mode (and throws in
-strict mode), so the object is externally visible (`globalThis.obj` after
-the call). Everything below assumes `let`/`const`.
+The code: `src/object.rs` (objects, shapes, field types),
+`src/layout.rs` (what compiled code reads of them), `src/vm.rs`
+(transitions, deletes, inline-cache misses), `src/props.rs` (property
+attributes, freezing), `src/far.rs` (far elements), `src/jit.rs`. The
+heap and the collector are in `docs/gc.md`; far arrays in
+`docs/sparse-arrays.md`; calls in `docs/direct-calls.md`.
 
-The collector parts of this design (the internal heap, its frame-rooted
-collection and bulk free, the externalization barrier, the transitive
-walk and the two-heap invariant) are superseded by `docs/gc.md`, which
-keeps one heap; scalar replacement (A), compact layouts (B) and the
-DeltaBlue measurement plan stand.
+## Objects
 
-## Internal and external
+### Header and layout
 
-An object is **external** if the outside world can observe it, and
-**internal** otherwise. "Outside" means anything beyond the running program
-fragment's own frames:
-
-- global variables and the global object;
-- objects handed to or obtained from the host (the embedder, I/O, timers,
-  `postMessage`);
-- native functions that keep a reference;
-- values returned to the host;
-- module exports, and anything else reachable from the outside.
-
-It's **transitive**. An object stored into an external object becomes
-external, and so does everything reachable from it. An object stored into an
-internal object stays internal. Returning an object to a caller, passing it
-as an argument, or storing it into an array are *not* escapes unless that
-caller, callee or array is itself external.
-
-**The invariant: no external object ever points to an internal one.**
-Internal objects may point to external ones (a constraint pointing to the
-global `Strength.REQUIRED` is fine).
-
-Execution is optimistic: **everything is allocated internal**, and becomes
-external lazily, when the program makes it observable. An allocation site
-whose objects nearly always become external gets that as feedback, and
-allocates external directly.
-
-## Three representations
-
-| kind | where | when | field access | memory |
-|---|---|---|---|---|
-| **virtual** | VM registers, one per field | the bytecode compiler proves the object never leaves its function | a register read (zero) | none |
-| **internal** | the internal heap | the default for every allocation | inline cache | bump allocation; collected from frame roots only; freed in bulk |
-| **external** | the external heap | the object became observable | inline cache | general GC |
-
-Internal and external objects have the **same layout and shapes**, so the
-same inline caches handle both, and no handler checks which kind it has.
-Only stores into external objects check (the externalization barrier
-below). A virtual object is an internal object the compiler took apart, with
-a descriptor (the VirtualObject) saying how to rebuild it.
-
-### Virtual objects: static scalar replacement
-
-For an allocation site whose object provably never leaves its function, and
-whose shape is static (an object literal or a known class constructor), the
-bytecode compiler doesn't allocate at all:
+Every object is a heap cell: a 32-byte header, then words that depend on
+the class, then its in-object slots.
 
 ```text
-const o = {x: a, y: b};      Ldar a; Star o.x     ; o.x, o.y are registers
-return o.x + o.y;            Ldar b; Star o.y
-                             Ldar o.x; Add o.y; Return
+ 0  shape       *const Shape     names → slots, prototype, in-object capacity
+ 8  class u8, flags u8, kind u8, cap_hi u8, elems_len u32
+16  props       *mut Value       out-of-line slots
+24  elems       *mut Value       elements (a string's units, a typed array's bytes)
+32  code        not in plain objects and arrays: a function's code, …
+40  aux         buffers, views, collection iterators, BigInts
+32, 40 or 48    in-object slots …
 ```
 
-After register coalescing, that is `Ldar a; Add b; Return`. The interpreter
-runs `a + b`, and so does every JIT tier, for free.
+`object::Object` is the runtime's view, `layout::Header` compiled code's,
+and `same_layout!` checks that they agree. Plain objects and arrays, most
+of what programs make, have no `code` word: their slots start at 32.
+Other classes have it, and a few an `aux` word too
+(`layout::extra_words`), so where the slots start depends on the class
+(`layout::slots_offset`).
 
-"Leaves its function" is stricter than "becomes external": stored into any
-object, returned, passed to a call the compiler can't see into, captured by
-a closure, thrown, used with a computed key or by an operation that needs a
-real object (`Object.keys`, `instanceof`, `for…in`, `delete`, getters and
-setters). Identity is static: a fresh object is `===` only to itself.
+`kind` and `cap_hi` hold the number of in-object slots the object was
+allocated with (`Object::inline_cap`). A shape's capacity may shrink
+after the object is made (slack tracking, below), so the collector sizes
+the cell from the header, not from the shape. A typed array has no
+in-object slots and keeps its element type in `kind` instead.
 
-**On a rare path, the object is rebuilt rather than given up.** At the use,
-the compiler emits `Materialize o`, carrying a VirtualObject descriptor
-(shape plus the registers holding the fields), which builds a real
-*internal* object. After that, that path uses the real object. Where
-materialized and virtual paths merge, the simple rule is to materialize on
-every incoming edge; Graal's partial escape analysis tracks state per path
-and is an option for later.
+`props` and `elems` point at arrays of values: separate cells whose
+header word holds their capacity (`VALUES | cap << 32`). `elems_len` is
+the number of elements in use.
 
-This is what the optimizing tiers of V8 (Turbofan's escape analysis,
-captured objects at deoptimization) and JSC (FTL's allocation sinking) do,
-moved to bytecode generation, where everything needed is statically known.
+The flags (`layout.rs`, `object.rs`):
 
-### Internal objects: the internal heap
-
-Every other allocation goes to the internal heap: bump allocation, the same
-header and slots as an external object.
-
-- **No barriers between internal objects.** Stores into internal objects,
-  returns and argument passing never check anything. In DeltaBlue's hot
-  loops, stores go into internal objects (variables, constraints, plans), so
-  nothing is checked there.
-- **Collection needs only the frames as roots.** By the invariant, nothing
-  external points in, so collecting the internal heap traces from the stack
-  (interpreter registers, the accumulator, JIT slots written back at the
-  safepoint) and never scans the external heap. No remembered set either.
-- **Bulk free.** When no frame references any internal object, for example
-  when a call from the host returns a number, the whole internal heap is
-  dropped in O(1). For DeltaBlue that's every call of `deltaBlue()`: its
-  objects die together and are never traced.
-- **A function-local object** (it never leaves its frame, but isn't
-  virtual, e.g. passed by reference to a known callee) can be bump-allocated
-  in the frame and freed at frame exit, as a refinement for later.
-
-Explicit dropping doesn't generalize: within an internal graph, aliasing
-makes "who frees this?" undecidable (DeltaBlue destroys constraints while
-other objects may still reference them). The frame-rooted collector is the
-cheap replacement.
-
-### Externalization
-
-The only barrier is on operations that make a value observable:
-
-- storing into an external object (a store into a global is a store into the
-  global object),
-- passing to the host, or to a native function that keeps it,
-- returning to the host.
-
-The check: **the target is external and the value is an internal object.**
-It's two header-bit tests, on stores only. In DeltaBlue's hot loops it never
-fires: `planner.currentMark = …` stores a number.
-
-When it fires, the value is **externalized transitively, in place**: set the
-external bit on it and on every internal object reachable from it, at a cost
-proportional to that subgraph. No copying and no reference rewriting happen
-then. The next internal collection, which traces anyway, moves
-external-marked objects to the external heap and updates references, as a
-copying collector does.
-
-The **external bit** goes in the object header (a bit in the shape word, or
-a per-page flag), not in references. A tag bit in references would make
-every dereference strip it, including every inline-cache hit, which is
-DeltaBlue's hot path.
-
-**Precedent:** thread-local heaps (Steensgaard 2000; Domani et al. 2002)
-use the same invariant and barrier, with "external" playing "shared": local
-heaps are collected without synchronization, and an object becomes shared
-when stored into a shared object.
-
-## When to flatten
-
-Being internal makes flattening *allowed*; whether it *pays* is a separate,
-cost-driven decision for the bytecode compiler. Two transformations go by
-that name:
-
-- **A. Scalar replacement:** the object disappears; its fields become VM
-  registers (the virtual kind).
-- **B. Compact layout:** the object still exists in the internal heap, but
-  with a layout the compiler fixes: static offsets with no inline-cache check
-  when its type is known, a smaller header, unused fields dropped, uniquely
-  owned children inlined.
-
-### A. Scalar replacement
-
-**What it buys.** No allocation: about 8–10 interpreter instructions, and
-internal-heap pressure. Each field access becomes a register access instead
-of an inline cache (about 7 instructions saved per access in the
-interpreter). It also exposes the values to the compiler: copy propagation
-turns `o.x` into `a`, unused fields vanish, and in the JIT the fields can
-take register homes.
-
-**What it costs, and when it loses:**
-
-- **Materialization on escaping paths.** If the object escapes on a path
-  that runs often, it's allocated anyway, plus the field copies and the
-  extra bytecode. Flattening only pays when escaping paths are cold.
-- **Frame size and register pressure.** Every field is a VM register. In the
-  interpreter that is just frame size, but in the JIT, fields compete for
-  slots (6 GPRs on x86-64, 12 on arm64) with everything else. Large objects
-  (a 40-field configuration literal) gain little and crowd out hotter values.
-- **Calls.** An internal object passed to a function the compiler doesn't
-  inline must exist. Keeping it flat across calls needs either bytecode-level
-  inlining, or callee variants taking fields as arguments. That duplicates
-  code, so it's worth it only for small hot callees (getters, `add(p, q)`).
-  The same goes for returning objects (`return {q, r}`), which needs
-  multi-value returns or inlining.
-- **Several allocation sites merging** (`const p = c ? {x: 1} : {x: 2}`).
-  With the same shape, the fields merge per register at the join (Graal's
-  partial escape analysis does this); with different shapes, materialize.
-- **Shape not static at every use.** Conditionally added properties,
-  `delete` or computed keys: either track presence per field, or don't
-  flatten. Not flattening is the sensible default.
-- **Allocation in a loop** while the previous instance is still referenced
-  (`prev = cur; cur = {…}`): two live instances of one site need two
-  register sets. Only flatten when at most one instance is live at the
-  allocation.
-- **Closures capturing the variable** put the object in a heap context:
-  that's leaving the function, so no flattening unless the closure is
-  inlined too.
-
-**The rule for the bytecode compiler,** which runs before any profile
-exists. Flatten a site when all of these hold:
-
-1. every use is a field read or write with a constant key, a `===` (which
-   folds), or a call the compiler inlines;
-2. the shape is the same at every use, or all merging sites share a shape;
-3. no path leaves the function, or only paths that are statically cold:
-   `throw`, `catch` blocks, assertion and error branches;
-4. at most one instance of the site is live at the allocation (for sites in
-   loops);
-5. at most K fields (K around 8 to 16).
-
-Everything else stays an internal heap object, which is still cheap: bump
-allocation and no barriers. Decisions that need profiles, such as "this
-escaping path is cold in practice", belong to the JIT, which has the
-feedback, exits and VirtualObjects to back out.
-
-### B. Compact layout
-
-Internal objects share the external layout so that inline caches serve both
-and externalization can happen in place. A different internal layout
-undoes both: every access site must handle both layouts, and
-externalization has to copy and convert. So compact layouts are only for
-sites the analysis proves **never externalize**, and whose type is known at
-their access sites:
-
-- **Static offsets with no shape check**, where the type at an access is
-  certain. Polymorphic sites (DeltaBlue's constraints) keep inline caches.
-- **A header of just the shape word**: a fixed-shape object never needs the
-  out-of-line properties or elements pointers. That's 16 bytes per object,
-  about 20% of a DeltaBlue `Variable` (7 fields).
-- **Dropping fields never read.** Nothing outside can observe them, so a
-  field written but never read (on any path) can go, e.g. debugging
-  names.
-- **Object inlining** (Dolby & Chien): a child object uniquely owned by its
-  parent (`rect.topLeft = {x, y}`, never aliased or compared) is laid out
-  inside the parent. That saves a header, a pointer and an indirection.
-  References to it would become (parent, offset) pairs, so it's only for
-  children never referenced on their own.
-
-These need a whole-program view (every access and every escape known),
-which a single script compiled at once gives. They're a later step than A,
-and the first candidate to measure on DeltaBlue.
-
-### Patterns
-
-| pattern | verdict |
+| flag | meaning |
 |---|---|
-| object literal used locally (`const o = {x: a, y: b}`) | **A**: becomes registers |
-| accumulator object updated in a loop (`acc.sum += x`) | **A**: fields in registers, JIT slot homes; a big win |
-| options object passed to a large function | internal heap object; flatten only if the callee is inlined |
-| iterator results `{value, done}`, destructuring `const [a, b] = f()` | **A** once the producer is inlined (`for…of` over arrays, generators: bytecode-level inlining matters) |
-| small value objects through small helpers (`add(p, q)`) | **A** with bytecode-level inlining or field-passing callee variants |
-| object returned from a non-inlined function | internal heap object |
-| conditionally shaped objects, `delete`, computed keys | internal heap object, inline caches |
-| large literals (dozens of fields) | internal heap object |
-| objects compared by identity with others, used as `Map` keys | internal heap object (stored into the `Map`) |
-| long-lived graphs in collections (DeltaBlue) | internal heap objects; **B** where types are known; bulk free |
-| uniquely owned sub-objects (`rect.topLeft`) | **B**: object inlining |
-| linked lists and trees | internal heap objects |
+| `EXTERNAL` | always set; a leftover of an abandoned two-heap design |
+| `PROTOTYPE` | the object is some shape's prototype |
+| `SPARSE` | it has integer keys stored as named properties (see Elements) |
+| `NOT_EXTENSIBLE`, `SEALED`, `FROZEN` | `Object.preventExtensions`, `seal`, `freeze` |
+| `LENGTH_READ_ONLY` | an array's `length` is read-only |
+| `FAR` | an array's `length` and its elements past the dense prefix are in the far store |
 
-### Measuring before deciding
+Bits 64 and 128 mean other things in other classes (`MAPPED`,
+`RAW_JSON`, `ERROR`, `DETACHED`, `FN_NAME_DELETED`…), each documented
+in `object.rs`.
 
-The thresholds above (K, which paths count as cold, what to inline) should
-come from measurement: classify allocation sites in DeltaBlue, Richards and
-the rest of Octane, plus real-world code, by which rules they meet, and
-count dynamic allocations and field accesses per class. That's a cheap
-first experiment once the front end parses them, and it tells the bytecode
-compiler where flattening matters.
+The marker thread reads objects while the mutator writes them. So
+`shape`, `props`, `elems` and `code` are `layout::Racy` or
+`layout::Published` words: a shape changes only through
+`object::set_shape`, and slots through `layout::store_word` or
+`heap::store`. `layout::Header`'s docs give the contract.
 
-## External objects, shapes and inline caches
+### In-object and out-of-line slots
 
-The general heap, and the standard design of V8, JSC and SpiderMonkey, which
-internal objects share:
+A shape's first `capacity` slots are in the object, the rest in `props`.
+An inline cache that checked the shape knows where a property lives, and
+keeps it as one `i32` (`Shape::location`): a byte offset from the object
+if non-negative, else `!index` into `props`. `props` grows by doubling
+(`Vm::reserve_props`).
 
-- **Header:** a pointer to the object's **shape** (hidden class, V8's map,
-  JSC's structure), then pointers to out-of-line properties and to elements.
-- **In-object slots** sized by the constructor's slack tracking, so
-  `this.x = …` in a constructor writes a fixed offset.
-- **A shape** maps names to slot offsets and attributes, links to the
-  prototype, and records transitions, so objects built the same way share
-  shapes.
-- **Prototype chains** cached through validity cells: a prototype method
-  load checks the receiver's shape and one cell, not the whole chain.
-- **Dictionary mode** for objects used as maps; **arrays** with elements
-  kinds (packed int, double, object; holey).
+How many slots an object gets in itself is decided per allocation site:
 
-Property bytecodes carry a **feedback slot**:
+- **Constructors** use slack tracking (`Code::ctor_capacity`,
+  `Vm::construct_done`). Until the first `new` returns, objects get
+  `MAX_INLINE_CAPACITY` (64) slots and a root shape of their own. Then
+  the shapes reached from that root shrink, in place, to the most
+  properties any object has (at least 1), and later objects get that.
+  The capacity grows again, with a new root, if an object outgrows it. A
+  constructor shared by several prototypes (`CtorProto`) settles once 8
+  objects have been made, so it counts properties added after the
+  constructor too (Raytrace's `IntersectionInfo`).
+- **Object literals** get room for their properties (`CreateObject`'s
+  count).
 
-```text
-GetNamed r, name, slot     acc = r.name
-SetNamed r, name, slot     r.name = acc          (externalization check here)
-CallProperty r, name, slot, args   acc = r.name(args), with r as this
-Construct r, args, slot
-```
+## Shapes
 
-The slot caches what was seen: monomorphic (one shape and an offset),
-polymorphic (up to 4, covering DeltaBlue's constraint hierarchy at
-`c.execute()`-style sites), or megamorphic (a global lookup cache). The hit
-path is: load the receiver's shape, compare it to the cached one, load the
-slot, dispatch. That's about 7 or 8 instructions plus dispatch. A miss goes
-to a cold runtime path.
+### Transitions and slot tables
 
-These slots are the **type feedback** the JIT needs. With objects, the types
-of the values at entry say nothing about the shapes a loop will see, but
-the inline caches do. That's why tiering is the default.
+A shape (`object::Shape`, V8's map, JSC's structure) holds the class, the
+prototype, the in-object capacity and the slots: for each, the property,
+its attributes (`READ_ONLY`, `DONT_ENUM`, `DONT_DELETE`, `ACCESSOR`) and
+its field cell (see Field types). Shapes are Rust allocations
+(`ShapeSlab`), not heap cells.
+
+Objects built the same way share shapes. Roots are keyed by class,
+prototype and capacity (`Vm::roots`). Adding a property follows the
+transition for that name and those attributes, or makes it
+(`Vm::transition_with`). A shape with many transitions (16,
+`WIDE_TRANSITIONS`) also keeps them in a hash table
+(`Vm::wide_transitions`).
+
+A lineage of shapes shares one slot table (`object::SlotTable`), each
+shape a prefix of it (`object::Slots`), as V8's maps share descriptor
+arrays. A transition from the shape that has all of the table appends in
+place; a branch copies. So an object's properties cost one slot each, not
+one copy of the slots per shape. Lookups scan up to 8 slots linearly,
+then use an index the table builds once linear scans have cost about as
+much.
+
+Each shape knows the one it was made from (`Shape::parent`), and what
+compiled code assumed of it:
+
+- **Stable** (`Shape::is_stable`, V8's stable maps): no object of it has
+  gained a property or moved to other elements yet. Compiled code may then
+  treat an object of at least this shape as one of exactly it; the first
+  transition from it drops that code (`Shape::relied`,
+  `Vm::shape_left_stable`).
+- **Left** (`Shape::left`): an object of it or of a descendant lost a
+  property, or changed attributes or its prototype. An object "of at least
+  this shape" may then lack its slots, and code that assumed otherwise is
+  dropped (`lineage_relied`, `Vm::shape_left`).
+- **Fixed** (`Shape::fixed`): shared by objects that take no new
+  properties (`fix_shape`, for `preventExtensions`, `seal`, `freeze`).
+  A property added anyway gets an unshared successor.
+
+### Prototypes
+
+An object that becomes a prototype (`Vm::make_prototype`) gets the
+`PROTOTYPE` flag and a **unique** shape: never shared, never cached as a
+transition source. A property added to it makes a fresh unique successor.
+
+Every change to a prototype's shape bumps `Vm::proto_epoch`. Inline
+caches for prototype loads hold the holder object and the epoch they were
+filled under, so one counter invalidates every cached prototype-chain
+load at once. V8 and JSC invalidate per prototype with validity cells;
+the global epoch is the simple version. A store transition is cached with
+the epoch too: a prototype may have gained a setter or a read-only
+property of that name since. A property found nowhere is cached as a load
+from `Vm::missing_holder`, an object whose one slot holds `undefined`.
+
+Compiled code keeps working across most prototype changes. A lookup it
+compiled marks the shapes of the prototypes on its way
+(`jit::rely_on_protos`, `Shape::proto_relied`), and a prototype slot whose
+value it folded (a method, say) goes in `Vm::relied_slots`. A change to
+such a prototype or slot drops all compiled code
+(`Vm::prototypes_changed`, which bumps `jit_proto_epoch` too). A change to
+any other prototype, such as a class being set up, bumps `proto_epoch`
+alone (`Vm::prototype_reshaped`). A prototype moving to a new shape
+carries its `proto_relied` mark along (`set_shape`).
+
+A prototype with an indexed accessor or a read-only element, or a proxy
+as a prototype, sets `Vm::indices_protected` (`protect_indices`): from
+then on a store adding an element looks up the chain, and compiled code
+that stores elements without looking is dropped.
 
 ### Deletes and dictionary mode
 
 A `delete` gives the object a shape without the property
-(`Vm::delete_named`). From a shared shape, a plain object takes that
-shape's successor for the delete, which every object of it deleting that
-property shares (a transition under the name with the attributes
-`DELETED`, keeping the fields' cells); other objects get a **unique** shape
-of their own, with a table and field cells of their own. Deleting the
-property it got last instead takes it back to the shared shape it got it
-from (`Vm::parent_without_last`).
-Caches still hold it, so an object that deletes once and is read after
-keeps its reads cached. A plain object deleting **again** (from a unique
-shape or a delete's successor, `Shape::from_delete`; not a prototype, nor
-the global object, nor one with flags) goes to **dictionary mode**
-(`Shape::dictionary`): its shape is its own and changes in place, a
-delete burying the property's slot (`Vm::dict_remove`),
-an add appending one (`Vm::transition_with`), the fields all one cell
-typed `Any` (`Vm::dictionary_cell`). No new shape, table or cell per add
-or delete: one object's add/delete churn makes none (del.js, issue #6:
-14.5 s and 718 MB on the master of 2026-10-29, 1 s and 16 MB).
+(`Vm::delete_named`):
 
-A slot buried keeps its place, its key a private name's atom of no symbol
-(`Vm::a_hole`: no lookup asks for it and no listing of keys shows a
-private name), its value `undefined`; the slots after it and their values
-don't move, so a delete's time doesn't grow with the object. The last
-slot deleted is dropped, with those buried before it; once over half the
-slots are buried (and more than 8), the others move down in order
-(`Vm::dict_compact`), as they do before the shape is copied. Moving them
-at each delete made deleting 100,000 of a table's 300,000 keys take 37 s
-(V8 95 ms; 56 ms now). Deleting the last property of a shared shape
-checks that its parent's slots are a prefix of its own by their table,
-the same one most often, and not key by key (a table of 200,000 emptied
-from its last: 17 s, 51 ms now).
+- Deleting the property added **last** takes the object back to the
+  shared shape it got it from (`Vm::parent_without_last`), as V8 rolls a
+  map back. Without it, each of MathJax's 430,000 bound functions (whose
+  closure's last property is `prototype`) got two shapes of its own.
+- Otherwise, from a **shared** shape, a plain object takes that shape's
+  successor for the delete: a transition under the name with attributes
+  `DELETED`, which keeps the other fields' cells and which every object of
+  that shape deleting that property shares. Caches still hold it, so an
+  object that deletes once and is read after keeps its reads cached.
+- Other objects get a **unique** shape, with a table and field cells of
+  their own.
+
+A plain object deleting **again** (from a unique shape, or from a delete's
+successor or a shape made from one, `Shape::from_delete`) goes to
+**dictionary mode** (`Shape::dictionary`, `Vm::to_dictionary`). Not a
+prototype, nor the global object, nor one with flags
+(`may_be_dictionary`). Its shape is its own and changes in place: a
+delete buries the property's slot (`Vm::dict_remove`), an add appends one
+(`Vm::transition_with`), and the fields all share one cell typed `Any`
+(`Vm::dictionary_cell`). So one object's add/delete churn makes no
+shapes, tables or cells.
+
+A buried slot keeps its place. Its key is `Vm::a_hole`, a private name's
+atom no lookup asks for and no key listing shows; its value is
+`undefined`. The slots after it don't move, so a delete's time doesn't
+grow with the object. The last slot deleted is dropped, with the buried
+ones before it. Once more than 8 slots are buried and they are over half
+of them, the others move down in order (`Vm::dict_compact`), as they do
+before the shape is copied.
 
 An object used as a **table** goes there without a delete: a plain object
-with 128 properties that gets one more by a computed key (`o[k] = v`,
-`Vm::set`; `JSON.parse`, `Object.fromEntries`, `Object.groupBy` and a
-spread, `Vm::create_data_property`), one no object of its shape got
-before (`Vm::keyed_table`). Keyed by names made at run time, it made a
-shape, a transition and a field cell for each (the SheetJS app 705,000
-shapes, 230 MiB of the 400 it had allocated at its exit; 243 MiB now, and
-3.7 s of collection pauses for 6.0). Its first 128 keys' shapes stay; an
-object whose next shape is there already (named stores or a literal made
-it) takes it, and named stores always add a shape, since caches and the
-JIT read such objects by shape (a dictionary at every add past 128 made
-the TypeScript app a quarter slower). `CLOISON_DICTIONARY_AT` sets the
-count (0: never). V8 normalizes an object past 128 properties out of the
-object, and past 12 on a keyed store (`Map::TooManyFastProperties`).
+with 128 properties (`DICTIONARY_AT`; `CLOISON_DICTIONARY_AT` sets it, 0
+for never) that gets one more by a computed key, one no object of its
+shape got before (`Vm::keyed_table`, from `Vm::set` and
+`Vm::create_data_property`: `o[k] = v`, `JSON.parse`,
+`Object.fromEntries`, `Object.groupBy`, spreads). Keyed by names made at
+run time, such an object would make a shape, a transition and a field
+cell per key (the SheetJS app made 705,000 shapes). An object whose next
+shape exists already (named stores or a literal made it) takes it, and
+named stores always add a shape: caches and the JIT read such objects by
+shape. V8 normalizes past 128 properties out of the object, and past 12
+on a keyed store (`Map::TooManyFastProperties`).
 
-Since its slots change without its address changing, nothing may rely on
-one: no inline cache holds one (`install`, `note_accessor`), nor the VM's
-lookup, megamorphic load and store tables (`Vm::lookup`, `mega_note`,
-`mega_store_note`, the interpreter's `Vm::interp_megas`), nor a
-constructor's result (`construct_done`), nor a field's or the elements' type (`FieldType::of`, `push_key`), nor the JIT's
-types (`Ty::of`); its elements are `Any`, so no elements transition copies
-it. Every access to it takes the miss path. Anything else that would copy
-its shape (attributes, extensibility, the prototype, becoming a prototype,
-elements with attributes) first leaves dictionary mode for a unique shape
+Since a dictionary shape's slots change without its address changing,
+nothing may rely on one: no inline cache holds one (`install`,
+`note_accessor`), nor the lookup and megamorphic tables (`Vm::lookup`,
+`mega_note`, `mega_store_note`, `Vm::interp_megas`), nor a constructor's
+result (`construct_done`), nor a field's or the elements' type
+(`FieldType::of`, `push_key`), nor the JIT's types (`Ty::of`). Its
+elements are `Any`, so no elements transition copies it. Every access to
+it takes the miss path. Anything that would copy its shape (attributes,
+extensibility, the prototype, becoming a prototype, elements with
+attributes) first takes it out of dictionary mode, to a unique shape
 (`Vm::leave_dictionary`).
 
 V8 (`LookupIterator::Delete`, `Map::Normalize`) normalizes at the first
-delete instead, to a dictionary map that objects normalized alike share,
-their properties in each one's own hash table; its inline caches keep
-that map with handlers that look the name up there (`LoadNormal`,
-`StoreNormal`). Here the shape's slots stay what every generic path reads
-(keys, descriptors, `for-in`, JSON, freezing), and the miss path does the
-lookup; a handler of that kind is the next step if objects in dictionary
-mode turn out hot at cached sites.
+delete instead, to a dictionary map shared by objects normalized alike,
+each with its own hash table; its caches keep that map with handlers that
+look the name up (`LoadNormal`, `StoreNormal`). Here the shape's slots
+stay what every generic path reads (keys, descriptors, `for-in`, JSON,
+freezing), and the miss path does the lookup. A handler of V8's kind
+would help if objects in dictionary mode turn out hot at cached sites.
+
+### Field types
+
+Each slot has a field cell (`object::FieldCell`), made by the transition
+that added the field and shared by every shape descending from it. It
+holds a `FieldType`: what every value stored in the field has been.
+
+| type | meaning |
+|---|---|
+| `None` | nothing stored yet |
+| `Int` | int32s |
+| `Num` | numbers, stored as doubles (V8's double fields, boxed the NaN way) |
+| `Obj(s)` | objects that had shape `s` when stored |
+| `Any` | anything |
+
+A type only generalizes: `Vm::store_field` joins the stored value's type
+in. Generalizing a type that compiled code relied on
+(`Shape::field_type_relied`, recorded in `Vm::field_deps`) drops that
+code. In a `Num` field every store converts int32s, so compiled code reads
+a double in the object without a check. A field that was `Int` keeps its
+int32s until the JIT compiles a load from it; then those in objects' own
+memory become doubles (`Vm::int_fields_to_doubles`). Out-of-line ones may
+stay int32s, so loads from there check.
+
+`Obj(s)` gives the JIT `Ty::Ext(s)` for a load: the object may have gained
+properties since it was stored, but transitions only append slots, so
+`s`'s own properties are where `s` has them. A prototype has its own copy
+of its shape: a lineage one of whose objects became a prototype
+(`Shape::proto_lineage`) makes stores into objects typed by it go
+through `store_field`.
+
+A cell also says whether the field is **constant**: every store either
+filled it (it held `undefined`) or stored what it held. On the global
+object and on functions (constructors' statics, DeltaBlue's
+`Direction.FORWARD`), compiled code takes a constant field's value as a
+constant without a check (`jit::fold_constant_loads`). A store that
+changes it makes it mutable and drops that code; inline caches cache
+stores to such fields only once they are mutable.
+
+## Elements
+
+An object's elements are a dense array of values in `elems`, with
+`elems_len` in use. A hole is `Value::EMPTY`; there is no separate holey
+kind. A load that finds a hole looks the index up the prototype chain. A
+store into a hole takes the fast path unless `Vm::indices_protected` is
+set (see Prototypes).
+
+**Elements' type.** The shape holds the type of every element stored in
+objects of it (`Shape::elems`, a `FieldType`, with `elems_code` the encoded
+form stores check). Unlike a field's type it is part of the shape, as
+V8's elements kinds are part of the map: an element store that doesn't
+fit moves the object to a shape with a more general type
+(`Vm::store_element`, `Vm::elements_transition`). So a shape guard also
+guarantees the elements' type. An array with no elements yet has
+`NO_ELEMENTS`, which no value fits, so its first store picks a type. A
+shape has at most 8 element transitions to object shapes
+(`MAX_ELEM_SHAPES`); past them, elements are `Any`.
+
+Shapes that differ only by their elements' type form a **family**
+(`Shape::family`). They find the same property in the same prototype, so
+a polymorphic load can guard on the family rather than on each shape
+(`family_*` stencils). Element transitions made by pushes are cached in
+the shape (`Shape::push`, a `layout::PushCache` keyed by the pushed
+value's `object::push_key`), so the `array_push` stencils make them
+without calling the runtime.
+
+**Sparse keys.** An integer key too far past an object's elements
+(`SPARSE_GAP`), or an element with attributes of its own or an accessor,
+is a named property of the shape, and the object gets the `SPARSE` flag:
+keyed accesses check those after the elements.
+
+**Far arrays.** An array whose elements are a small share of its length,
+or longer than `MAX_ELEMENTS` (2^28), is **far** (`far.rs`,
+`docs/sparse-arrays.md`): the `FAR` flag, a dense prefix in `elems` as
+usual, and the length and the other elements in a hash table (the far
+store) kept in the last word of the elements' cell. `far::Density`
+decides when an array goes far and back. Compiled code exits on `FAR`
+where it reads a length, and a far array's shape takes no store's fast
+path.
+
+`SEALED` and `FROZEN` cover the dense and far elements; `elems` of
+buffers, views and strings hold bytes or units, and those classes have no
+own indexed properties of the usual kind (`Class::no_elements`).
+
+## Inline caches
+
+Property bytecodes carry an inline-cache slot: `GetNamed`, `SetNamed`,
+`GetKeyed`, `SetKeyed`, `LdaGlobal`, `StaGlobal`, `CreateObject`, `Call`
+and `Construct`, among others. A method call is a `GetNamed` and a `Call`
+with the receiver as `this`. The property name lives apart, in
+`Code::ic_names`, as only misses need it.
+
+A slot (`vm::Ic`, 32 bytes) has 4 ways (`IC_WAYS`): a named access is
+polymorphic up to four receiver shapes. A way holds:
+
+- `shape`: the receiver's;
+- `loc`: where the property is (`Shape::location`), or a special value:
+  an array's `length` (`LENGTH_LOC`), a typed array's, buffer's or
+  string's bytes (`BYTES_LOC`), an append at an array's length
+  (`APPEND_LOC`), an accessor in a prototype (`ACCESSOR_LOC`, which the
+  JIT inlines);
+- `holder`: for a prototype load, the prototype holding the property; for
+  a store, the field's type, encoded (`FieldType::encode`), which the
+  stored value must fit or the store takes the slow path;
+- `new_shape`: for a store, a cached transition (in the interpreter,
+  always to an in-object slot);
+- `epoch`: the prototype epoch, for prototype loads and transitions.
+
+The interpreter's hit path checks way 0 only: load the receiver's shape,
+compare, load the slot, dispatch. A miss checks the other ways before the
+lookup. Global loads use way 0 only, with the global object's shape.
+
+**Megamorphic sites.** When all ways are taken, a new shape replaces way
+0 (`install`). Behind the caches:
+
+- `Vm::lookups`: a table of lookups by shape and name, for the miss path
+  (`Vm::lookup`);
+- `Vm::interp_megas`: the interpreter's table of own data properties by
+  shape and name, probed before a miss's lookup;
+- `Vm::megas` and `Vm::mega_stores` (`layout::MegaEntry`, `MegaStore`):
+  the tables compiled code probes inline at sites given up on as
+  megamorphic (`Vm::megamorphic`; the `get_named_rt` and `set_named_rt`
+  stencils), filled by `mega_note` and `mega_store_note`.
+
+The caches are the JIT's **type feedback**: the types of values at a
+function's entry say nothing of the shapes its loops will see, but the
+caches do.
 
 ## The JIT
 
-- **Property-access stencils** with the shape check and offset patched in as
-  holes, fed by inline-cache feedback; a shape mismatch leaves through the
-  existing exit stubs.
-- **Scalar replacement in the JIT** (in place: see Status) keeps the
-  objects it removed in its exit metadata, and allocates them at the exits
-  that need them (`materialize`), on the one heap of `docs/gc.md`.
-- **Collections and externalization are safepoints.** JIT code caches VM
-  registers in machine registers, so the slots have to be written back
-  where the collector can see and update them, as an exit already does.
+- **Shape guards.** Property accesses compile to stencils with the shape
+  and the offset patched in, fed by the inline caches. A mismatch exits to
+  the interpreter. A polymorphic access dispatches on up to four shapes or
+  families.
+- **Types.** The JIT's lattice has `Obj(s)` (exactly shape `s`) and
+  `Ext(s)` (`s` or a descendant). A guard that passed, a shape seen at
+  entry, a field's type or an array's elements' type mean no further
+  guard. A transitioning store forgets every `Obj` fact but its
+  receiver's.
+- **Constants.** Loads of globals, of constant fields and of prototype
+  methods fold to their values (`fold_constant_loads`), guarded by the
+  epochs and the relied marks above.
+- **Calls** are inlined behind a guard on the callee (or a dispatch on up
+  to four), called straight into the callee's compiled code, or through
+  the runtime (`docs/direct-calls.md`). `f.call(r, …)` is compiled as a
+  call of `f` (`VIA_CALL`).
+
+### Scalar replacement
+
+An inlined `new` whose object never escapes is not allocated
+(`jit::scalar_replace`). "Never escapes": no call, store, comparison or
+return sees it, only loads and stores of its own properties, on every
+path from the allocation while a register holding it is live, and it is
+not live into a loop header (code may be entered there with a real
+object). The allocation becomes a check that what the object's shape
+depends on is unchanged (`ctor_check`), each property a register: a store
+is a `Star`, a load an `Ldar`.
+
+Where the object is live, an exit allocates it first. `Lowered::mats`
+lists, per instruction, the objects to rebuild (`jit::Mat`: the shape it
+has there, the registers holding its fields, those holding it); the
+exit's `materialize` stencils call `rt_materialize`, which allocates the
+object and stores its fields through `Vm::store_field`, so their types
+stay right. A `catch` or `finally` that may read the object counts as a
+use where an exception goes there, so an exit there allocates it too.
+
+So `const o = {x: a, y: b}`-style temporaries made by inlined
+constructors cost nothing on the paths that don't exit. What this
+doesn't cover: object literals, objects passed to calls that aren't
+inlined, objects stored anywhere, and objects live across a loop header.
+
+## How the collector sees objects
+
+The collector (`docs/gc.md`) sizes an object from its class and
+`inline_cap`, with no need for its shape (`heap::cell_size`), and traces
+its in-object slots, `props`, `elems` and the class's extra words
+(`gc::trace_with`). `docs/gc.md`'s "Cells" table lists what each kind of
+cell refers to.
+
+Shapes and field cells are not cells. An object keeps its shape alive,
+with the shapes it was made from and their prototypes
+(`gc::mark_object_shape`, which sets `Shape::mark`). Compiled code pins
+the shapes it gives objects (`Shape::pinned`). After a full collection,
+shapes no object can have any more become zombies (`Vm::sweep_shapes`):
+their transitions, push caches and prototypes dropped, their capacity
+impossible, so no comparison with one succeeds. Zombies are freed once
+no cache, table or compiled code may compare a shape with them
+(`free_zombies`, `free_condemned_shapes`), and field cells with them once
+no slot table has them.
+
+The collector may move objects (evacuation). Tables keyed by or holding
+object addresses, such as inline caches' holders and the lookup tables,
+are updated or forgotten when cells move (`docs/gc.md`, "Tables that keep
+addresses").
+
+## Designs not built
+
+These were designed before the JIT did scalar replacement, and stay
+candidates.
+
+**Scalar replacement in the bytecode compiler.** For a site whose object
+provably never leaves its function and whose shape is static, the
+bytecode compiler would emit registers instead of an allocation, and a
+`Materialize` instruction with a descriptor on rare escaping paths. The
+interpreter would then run `a + b` for `const o = {x: a, y: b}; return
+o.x + o.y`. It pays only when:
+
+- every use is a constant-key read or write, a `===`, or an inlined call;
+- the shape is the same at every use (no conditional adds, `delete` or
+  computed keys);
+- the paths that escape are cold (`throw`, `catch`, error branches): a
+  hot escaping path allocates anyway, plus the copies;
+- at most one instance of the site is live at the allocation (no
+  `prev = cur; cur = {…}`);
+- the object has few fields (8 to 16): each is a register, and in the JIT
+  they compete for machine registers.
+
+Small helpers (`add(p, q)`) and returned objects (`return {q, r}`) need
+inlining at the bytecode level, or callee variants that take fields as
+arguments. Decisions that need profiles ("this escaping path is cold in
+practice") belong to the JIT, which has the feedback and the exits to
+back out: that is why scalar replacement landed there first.
+
+**Compact layouts.** For objects whose type is known at every access and
+that nothing can observe the layout of (no enumeration, no reflection),
+which needs a whole-program view:
+
+- static offsets with no shape check;
+- slots assigned by class hierarchy (a field declared by a base class at
+  the same offset in every subclass), with the enumeration order kept in
+  the shape apart from the slot order;
+- fields written but never read dropped;
+- **object inlining** (Dolby & Chien): a child uniquely owned by its
+  parent (`rect.topLeft = {x, y}`, never aliased or compared) laid out
+  inside it, saving a header, a pointer and an indirection.
 
 ## DeltaBlue, in its own code
 
@@ -402,169 +480,30 @@ below are quoted from Octane's `deltablue.js` (Copyright 2008 the V8 project
 authors, Copyright 1996 John Maloney and Mario Wolczko, GPL-2.0-or-later;
 not vendored here). Line numbers refer to that file.
 
-### What is external
-
-Everything reachable from a global. These are setup-time objects, built
-once per load:
+### Constants behind property loads
 
 ```js
-// deltablue.js:26
-var DeltaBlue = new BenchmarkSuite('DeltaBlue', [66118], [
-  new Benchmark('DeltaBlue', true, false, 4400, deltaBlue)
-]);
-// deltablue.js:49
-Object.defineProperty(Object.prototype, "inheritsFrom", {
-  value: function (shuper) {
-    function Inheriter() { }
-    Inheriter.prototype = shuper.prototype;
-    this.prototype = new Inheriter();
-    this.superConstructor = shuper;
-  }
-});
-// deltablue.js:137
-Strength.REQUIRED        = new Strength(0, "required");
 // deltablue.js:335
 var Direction = new Object();
 Direction.NONE     = 0;
-```
-
-- `new Inheriter()` is stored into a constructor's `prototype`, `new
-  Strength(…)` into a property of the `Strength` constructor, and `new
-  Object()` into a global. Each externalizes at its store, but each is a
-  leaf with nothing internal behind it, so the transitive walk is one
-  object. These sites run once. Allocation-site feedback would make them
-  allocate external directly, but it's not worth it for a single run.
-- **Advantage:** none of this matters for the hot code. Instances point
-  *to* these objects (`this.strength = Strength.REQUIRED`), which the
-  invariant allows, and the store needs no barrier: the target is internal.
-- **Issue: constants behind property loads.** `Direction.FORWARD` and
-  `Strength.REQUIRED` are reloaded in every hot method:
-
-  ```js
-  // deltablue.js:414
-  BinaryConstraint.prototype.output = function () {
-    return (this.direction == Direction.FORWARD) ? this.v2 : this.v1;
-  }
-  ```
-
-  That's a global load plus a named load (two inline caches), around 15
-  interpreter instructions for what is the constant `1`. This is unrelated
-  to internal/external. It needs **constant-property tracking** on external
-  objects: a property written once and never again is marked constant in its
-  shape, and a dependent compiler folds it with a watchpoint (V8's const
-  field tracking, JSC's watchpoints). The bytecode compiler can't fold it,
-  since nothing stops a later script from writing `Direction.FORWARD = 7`.
-  The JIT can.
-- **Issue: `inheritsFrom` lives on `Object.prototype`.** Every prototype
-  chain ends there, so a property miss anywhere walks to it. Validity cells
-  make hits cheap. A miss (e.g. `out.determinedBy` read before it's
-  written) would walk the chain each time, but DeltaBlue's constructors
-  initialize every field they read, so misses don't happen on hot paths.
-
-### The global `planner`, and why it doesn't drag the graph out
-
-```js
-// deltablue.js:878
-var planner = null;
-// deltablue.js:801  (chainTest)
-  planner = new Planner();
-// deltablue.js:573
-function Planner() {
-  this.currentMark = 0;
+// deltablue.js:414
+BinaryConstraint.prototype.output = function () {
+  return (this.direction == Direction.FORWARD) ? this.v2 : this.v1;
 }
 ```
 
-The planner is stored into a global, so it's **external** from the start.
-Constraint methods call it with themselves as the argument:
+`Direction.FORWARD` and `Strength.REQUIRED` are reloaded in every hot
+method: a global load plus a named load for what is the constant `1`.
+The bytecode compiler can't fold it, since a later script may write
+`Direction.FORWARD = 7`. Compiled code does: `Direction` is a global that
+holds what it held, and `FORWARD` an int32 field of an object so loaded,
+so both loads become constants after a check (`fold_constant_loads`).
 
-```js
-// deltablue.js:163
-Constraint.prototype.addConstraint = function () {
-  this.addToGraph();
-  planner.incrementalAdd(this);
-}
-```
-
-- **Advantage: passing to an external object's method is not an escape.**
-  `incrementalAdd(this)` binds `c` in a frame. Externalization happens only
-  if the planner *stores* the constraint into itself, and it never does: all
-  its state is `currentMark`, a number. Its worklists (`todo`, `unsatisfied`)
-  are locals. Under an "anything touching an external object escapes" rule
-  (or V8's escape analysis, which gives up on non-inlined calls), the whole
-  graph would be lost here, through the hottest call in the program.
-- **The cost:** each `newMark()` does `++this.currentMark`, a store into an
-  external object, so it runs the barrier: is the target external (yes), is
-  the value an internal object (no, a number). The second test fails fast,
-  two header-bit checks, and only on `SetNamed`.
-- **Issue: `planner` is a mutable global.** `chainTest` and `projectionTest`
-  each assign it, and Octane calls `deltaBlue()` many times. A JIT that folds
-  `planner` as a constant would be invalidated twice per run. It should
-  treat `planner` as a mutable global cell whose *shape* is stable: load the
-  cell, skip the shape check.
-- **Fragility:** one innocent edit, e.g. `Planner.prototype.incrementalAdd`
-  doing `this.last = c` for debugging, externalizes `c`, its variables,
-  their `OrderedCollection`s, every constraint reachable from them, and so
-  the whole graph, on the first call. That's correct, but it's a cliff. The
-  fix is allocation-site feedback: after the first walk, `Variable` and the
-  constraint constructors allocate external directly, and the program runs
-  like it would in V8. **It must never be worse than the external-only
-  baseline by more than that one walk.**
-
-### The graph is built by constructors, and stays internal
-
-```js
-// deltablue.js:805
-  for (var i = 0; i <= n; i++) {
-    var name = "v" + i;
-    var v = new Variable(name);
-    if (prev != null)
-      new EqualityConstraint(prev, v, Strength.REQUIRED);
-    …
-    prev = v;
-  }
-```
-
-`new EqualityConstraint(…)` is used for its side effects only: the result
-is dropped. The constructor calls `this.addConstraint()`, which pushes
-`this` into both variables' collections:
-
-```js
-// deltablue.js:384
-BinaryConstraint.prototype.addToGraph = function () {
-  this.v1.addConstraint(this);
-  this.v2.addConstraint(this);
-  this.direction = Direction.NONE;
-}
-// deltablue.js:554
-Variable.prototype.addConstraint = function (c) {
-  this.constraints.add(c);
-}
-```
-
-- **Advantage:** the constraint escapes the constructor into a
-  `Variable`'s collection, and the variable into a local. Under the
-  transitive definition, neither is external: no barrier on any of these
-  stores, bump allocation, and when `deltaBlue()` returns `undefined`, the
-  whole graph is garbage without being traced.
-- **Bulk free, made precise.** The harness (Octane's `base.js`) calls
-  `deltaBlue()` from JS, with live harness frames below. They hold only
-  external objects (the `Benchmark` is stored in `BenchmarkSuite.suites`),
-  but proving that needs a scan. A cheaper rule covers this case: **a call
-  whose arguments, receiver and closure context hold no internal object,
-  and that returns no internal object, leaves nothing it allocated
-  internally reachable.** By the invariant, the callee can't reach anything
-  internal from before the call, and anything it made reachable from
-  outside was externalized. So the bump pointer can be reset to its value at
-  entry. `deltaBlue()` takes no arguments, its context is the global scope,
-  and it returns `undefined`, so each iteration of the benchmark is a free
-  region. It doesn't apply to `change(v, newValue)`, whose `v` is
-  internal. Checking the condition costs a header test per argument at
-  call sites that opt in. A collection during the call must then respect
-  the region mark (collect only above it, or forget the mark).
-- **Issue: no flattening here.** Every graph object is reachable from other
-  heap objects, and many are created in loops while earlier ones stay live
-  (`prev = v`). Rules 3 and 4 rule out A. Graph objects are internal heap
-  objects, as they should be.
+`inheritsFrom` lives on `Object.prototype`, so every prototype chain
+ends at an object with a user property. Prototype loads are cached with
+the holder and the epoch, so hits don't walk the chain; DeltaBlue's
+constructors initialize every field they read, so misses don't happen on
+hot paths.
 
 ### Same methods, different shapes
 
@@ -587,37 +526,25 @@ function ScaleConstraint(src, scale, offset, dest, strength) {
 ```
 
 An `EqualityConstraint` gets fields in the order `strength, v1, v2,
-direction`, while a `ScaleConstraint` gets `direction, scale, offset,
-strength, v1, v2`. Shared methods such as `BinaryConstraint.prototype.output`
-(above) load `this.direction` and `this.v1` at **different offsets**
-depending on the receiver.
+direction`, a `ScaleConstraint` `direction, scale, offset, strength, v1,
+v2`. Shared methods such as `BinaryConstraint.prototype.output` load
+`this.direction` and `this.v1` at **different offsets** depending on the
+receiver.
 
-- **Issue:** the inline caches in every `BinaryConstraint` method are
-  polymorphic (two shapes in `projectionTest`), and B's static offsets
-  don't apply.
-- **Tradeoff, specific to internal objects:** property order is observable
-  only through enumeration (`for…in`, `Object.keys`, `JSON.stringify`,
-  spread). DeltaBlue never enumerates instances. So for internal objects,
-  the compiler may **assign slots by class hierarchy** (a field declared by
-  `BinaryConstraint` at the same offset in every subclass), keeping the
-  enumeration order in the shape apart from the slot order. Externalization
-  stays in place: the shape still describes the object. This is the most
-  valuable B transformation for DeltaBlue, and it needs the whole-program
-  view: no enumeration of these objects anywhere, which a single script
-  shows.
-- **`superConstructor.call(this, …)`** goes through `Function.prototype.call`
-  on every construction. It needs a fast path that turns `f.call(r, args…)`
-  into a direct call with `r` as `this`, since it's on the construction path
-  of every constraint. In `ScaleConstraint.prototype.addToGraph` it's even
-  `ScaleConstraint.superConstructor.prototype.addToGraph.call(this)`: three
-  dependent loads before the call.
-- **The calls are polymorphic, but mildly.** `c.execute()` in
-  `Plan.execute` sees an `EditConstraint` plus `EqualityConstraint`s (in
-  `chainTest`) or `ScaleConstraint`s (in `projectionTest`), so 2-way
-  polymorphic inline caches are enough. `chooseMethod`, `isSatisfied` and
-  `output`, called from `Planner` on every constraint kind, see 4 shapes.
+- The inline caches in every `BinaryConstraint` method are polymorphic:
+  two shapes in `projectionTest`. `c.execute()` in `Plan.execute` sees an
+  `EditConstraint` plus `EqualityConstraint`s or `ScaleConstraint`s;
+  `chooseMethod`, `isSatisfied` and `output`, called from `Planner` on
+  every constraint kind, see 4 shapes. Four ways cover them.
+- Slots assigned by class hierarchy (Designs not built) would make
+  these loads monomorphic in offset; DeltaBlue never enumerates its
+  instances, so the order isn't observable.
+- `superConstructor.call(this, …)` goes through `Function.prototype.call`
+  on every construction. The call cache records the function `call`
+  called (`VIA_CALL`), and the JIT compiles it as a direct call with `r`
+  as `this`.
 
-### Wrappers: where flattening would pay
+### Wrappers
 
 `OrderedCollection` is a one-field wrapper around an array, and its methods
 are one-liners:
@@ -656,44 +583,24 @@ Planner.prototype.addPropagate = function (c, mark) {
   }
   return true;
 }
-// deltablue.js:741
-Planner.prototype.addConstraintsConsumingTo = function (v, coll) {
-  var determining = v.determinedBy;
-  var cc = v.constraints;
-  for (var i = 0; i < cc.size(); i++) {
-    var c = cc.at(i);
-    if (c != determining && c.isSatisfied())
-      coll.add(c);
-  }
-}
 ```
 
-- **Advantage: A applies to the wrapper.** `todo` never leaves
-  `addPropagate` except as the argument to `addConstraintsConsumingTo`,
-  which is small and only calls `coll.add`. Inline `add`, `size`,
-  `removeFirst` and `addConstraintsConsumingTo` at bytecode level, and the
-  `OrderedCollection` becomes one VM register holding `elms`. The *array*
-  stays a heap object, since its length is dynamic. That saves one
-  allocation per call and one dependent load per access (`todo.elms`), in
-  the solver's inner loop.
-- **The limit: method calls are dynamic.** `todo.add(c)` is a
-  `CallProperty` on `OrderedCollection.prototype.add`, which a later script
-  could replace. The bytecode compiler can inline it only with the
-  whole-program view (no writes to `OrderedCollection.prototype` after
-  setup), or with a guard (check the prototype's validity cell, fall back
-  to materializing `todo`). This is the "calls" cost from A, and it's the
-  common case in DeltaBlue-style code: almost every use is a method call.
-- **Issue: the same wrapper is not always local.** `removePropagateFrom`
-  *returns* `unsatisfied`, and `makePlan` consumes its caller's `sources`
-  (`var todo = sources;` then `todo.removeFirst()`). Those stay internal
-  heap objects, unless the caller is inlined too.
-- **A per-site decision:** the same class is flattened at one allocation
-  site (`addPropagate`'s `todo`), stays a heap object at another
-  (`removePropagateFrom`'s `unsatisfied`), and is inlined into its owner at
-  a third (below). Flattening decisions belong to allocation sites, not
-  classes.
+- `todo` never leaves `addPropagate` but as the argument to
+  `addConstraintsConsumingTo`, which only calls `coll.add`. With those
+  calls inlined, the wrapper could be one register holding `elms`; the
+  array stays a heap object, its length being dynamic. That saves an
+  allocation per call and a dependent load per access, in the solver's
+  inner loop.
+- The JIT's scalar replacement doesn't take it: `todo` is live into the
+  `while` loop's header. The bytecode-level version would, but needs
+  `add`, `size` and `removeFirst` inlined, which is safe only with a
+  guard on `OrderedCollection.prototype` or a whole-program view.
+- The same class is local at one site (`addPropagate`'s `todo`), returned
+  at another (`removePropagateFrom`'s `unsatisfied`), and owned by an
+  object at a third (below): such decisions belong to allocation sites,
+  not classes.
 
-### Owned children: object inlining
+### Owned children
 
 ```js
 // deltablue.js:540
@@ -710,33 +617,16 @@ function Variable(name, initialValue) {
 function Plan() {
   this.v = new OrderedCollection();
 }
-Plan.prototype.execute = function () {
-  for (var i = 0; i < this.size(); i++) {
-    var c = this.constraintAt(i);
-    c.execute();
-  }
-}
 ```
 
-- **Advantage:** each `Variable` and `Plan` uniquely owns its
-  `OrderedCollection`, which is never reassigned or compared. Laying it out
-  inside its owner (B, object inlining) turns `v.constraints.elms.length`
-  into `v.elms.length`: one header and one dependent load less, in the loops
-  that walk constraints. `Plan.execute`, the hottest loop of `chainTest`
-  (100 runs over a 101-constraint plan), goes from `this.v.elms[i]` behind
-  three calls to one load once inlined.
-- **Issue: the child is referenced on its own.** `var cc = v.constraints;`
-  (above) takes a reference to it. Object inlining is still possible if
-  every use of `cc` inlines (`cc.size()`, `cc.at(i)`), so it can be
-  rewritten to `v`-relative accesses. If `cc` were passed to a non-inlined
-  function, it would need a real object. The analysis has to check every
-  read of the field, not just the allocation.
-- **Dropping a field: `name`.** `Variable.name` is written and never read
-  anywhere in the program. Since the variables are internal, nothing can
-  observe it, so the field goes, and with it `var name = "v" + i;`
-  (concatenating a string and a number has no side effects): 101 string
-  allocations per `chainTest`, 200 per `projectionTest`. `Strength.name` is
-  never read either, but `Strength` objects are external, so it stays.
+Each `Variable` and `Plan` uniquely owns its `OrderedCollection`. Object
+inlining would turn `v.constraints.elms.length` into `v.elms.length`: a
+header and a dependent load less in the loops that walk constraints. But
+`var cc = v.constraints;` (in `addConstraintsConsumingTo`) takes a
+reference to the child, so every use of `cc` must be rewritten too, and
+the analysis has to check every read of the field, not just the
+allocation. `Variable.name` is written and never read: a compact layout
+could drop it, and with it the `"v" + i` string built for each variable.
 
 ### Numbers in fields
 
@@ -751,128 +641,8 @@ ScaleConstraint.prototype.execute = function () {
 }
 ```
 
-`Variable.value` holds int32 values in this benchmark (the division,
-`(1050 - 1000) / 10`, is exact), but nothing guarantees that statically.
-This is the slot-level version of the JIT's unboxed int32 work: a field
-representation in the shape (int32, double, tagged), generalized on a
-store that doesn't fit, like V8's field representations. With NaN-boxing,
-an int32 or double in a field is already unboxed, so it's only worth doing
-to let the JIT skip type checks on loads.
-
-### Summary for DeltaBlue
-
-| site | kind | why |
-|---|---|---|
-| `Strength.*`, `Direction`, prototypes, `Inheriter` instances, the `Benchmark` | external | stored into globals at setup; leaves, cheap to externalize |
-| `planner` | external | a global; holds only a number, so no internal object follows it out |
-| `Variable`, constraints | internal heap | escape into each other's collections, not into anything external |
-| `Variable.constraints`, `Plan.v` | internal, inlined into owner (B) | uniquely owned; every use inlines |
-| `todo` in `addPropagate`, `removePropagateFrom` | virtual (A) for the wrapper; its array internal | local, used through small inlinable methods |
-| `unsatisfied`, `edits`, `sources`, plans | internal heap | returned or passed to non-inlined calls |
-| everything internal after `deltaBlue()` returns | freed as a region | the call takes and returns no internal object |
-
-The biggest wins in DeltaBlue aren't from flattening. They're from the
-internal heap (no barriers, no tracing, region free), consistent slot
-offsets across the hierarchy, object inlining of the collections, and fast
-polymorphic calls. A buys little beyond the worklist wrappers, but it
-doesn't have to: it targets local temporaries, which DeltaBlue's style
-barely has. Richards and real-world code (iterator results, options
-objects, `{x, y}` points) are where A should be measured.
-
-## Risks and open questions
-
-- **What counts as external** has to be complete, or the invariant breaks
-  silently: every host API, every native that retains, every global path
-  (including `globalThis` properties, prototype objects reachable from
-  globals, closures stored in them). Mistakes there are memory-safety bugs
-  (an external object pointing into a freed internal heap), so the barrier
-  should sit at a few choke points (the store paths and the host boundary)
-  and be fuzzed, e.g. with a debug mode that verifies the invariant at each
-  collection.
-- **Externalizing a large graph** costs time proportional to it. That's fine
-  if rare, and allocation-site feedback catches the sites where it isn't.
-- **Prototype objects** are external but written during setup (methods
-  installed), and instances point to them, which is allowed. An
-  instance stored *into* a prototype (a cached singleton, say) externalizes.
-- **Closures** capture environments: a closure stored externally
-  externalizes its context and what it reaches.
-- **Generators and async functions** suspend frames into objects. Those are
-  internal unless stored externally; the internal collector must trace
-  suspended frames held by internal objects.
-- **`eval`, `with`, `arguments`, debuggers** defeat static analysis: no
-  virtual objects in such functions. Internal objects still work.
-- **GC.** Superseded by `docs/gc.md`: one generational mark-region heap,
-  mostly non-moving, marked concurrently, no internal heap.
-
-## Plan
-
-1. **Objects and shapes**, one heap first with the external bit in the
-   header but always set, plus a simple GC: get correctness right.
-2. **Bytecodes with feedback slots** (`GetNamed`, `SetNamed`,
-   `CallProperty`, `Construct`, `CreateObjectLiteral`), interpreter inline
-   caches (monomorphic, polymorphic, megamorphic), function calls and
-   frames. **A JS front end** to run real programs such as DeltaBlue.
-3. **The internal heap**: allocate internal by default, the externalization
-   barrier and transitive externalization, the frame-rooted collector, bulk
-   free, an invariant-checking debug mode. Dropped for `docs/gc.md`'s
-   collector.
-4. **Virtual objects**: escape analysis and scalar replacement in the
-   bytecode compiler, `Materialize` with VirtualObject descriptors.
-5. **JIT**: property-access stencils fed by inline caches, shape checks as
-   exits, VirtualObjects at exits.
-
-### Status
-
-Steps 1 and 2 are done, step 3 is dropped (see `docs/gc.md`), and step 4
-is not started (scalar replacement happens in the JIT instead, below).
-The JS front end (`src/js/`) parses the whole language; its output for
-the reference listings in `bench/bytecode/` is checked instruction by
-instruction (`tests/bench_bytecode.rs`). The bytecode runs on
-`src/object.rs` (objects, shapes), `src/heap.rs` and `src/gc.rs` (the heap
-and its collector), `src/vm.rs` (inline-cache
-misses, closures, arrays, natives) and the interpreter (`src/interp.rs`).
-In place:
-
-- Shapes with shared transition trees, roots keyed by class, prototype and
-  in-object capacity, and slack tracking per constructor (settled in place
-  after the first `new`, to exactly the properties its objects have).
-  A lineage of shapes shares one slot table, each shape a prefix of it
-  (`object::Slots`, as V8's maps share descriptor arrays), so an object's
-  properties cost one slot each, not one copy of its slots per shape.
-  Shapes are traced, not roots: an object keeps its shape, the shapes it
-  was made from and their prototypes; at a full collection the shapes no
-  object can have any more become zombies (`Vm::sweep_shapes`), whose
-  prototypes may die and whose addresses are never reused.
-- Scalar replacement of objects that never escape compiled code, which
-  allocates them only at exits.
-- Inline caches for `GetNamed`, `SetNamed` (including cached transitions
-  to in-object slots), `LdaGlobal` and `StaGlobal`, holding the shape and
-  the location; named accesses are polymorphic (up to four shapes). Prototype loads cache the holder too. Prototypes
-  get unique shapes, and adding a property to one bumps a global
-  epoch that every cached prototype load checks. That is simpler than
-  per-prototype validity cells. Compiled code is dropped only if it
-  relied on the prototype that changed (`Shape::proto_relied`).
-- Frames on a VM stack, entered and left by tail calls; `Construct` with
-  the `this`-or-object rule; natives (`Array.prototype.push`).
-- The external bit, always set.
-
-Step 5 has started too. Hot loops in VM frames tier up into the JIT
-(on-stack replacement from the interpreter), and calls to hot functions
-with loops, large ones or recursive ones enter their compiled code
-(`Scan::has_loop` in `src/vm.rs`). Property accesses compile
-to stencils fed by the inline caches, with shape guards as exits. The JIT's
-type lattice knows objects of a known shape (`Obj(shape)`), so a guard
-that passed, or a shape seen at entry, isn't checked again. Fields have
-types (`object::FieldType`), which loads in compiled code take, so objects
-reached through fields need no guards either; arrays' shapes carry their
-elements' type (`Shape::elems`), likewise. Calls are compiled too: inlined
-behind a guard on the callee (or a dispatch on up to four callees),
-straight into the callee's compiled code (itself included, for
-recursion; the result then has the callee's return type, checked), or
-through the runtime (see `docs/direct-calls.md`).
-
-What this list once had missing from steps 1–2 has since landed: the
-collector (`docs/gc.md`), megamorphic caches (in compiled code, and for
-loads in the interpreter, `Vm::interp_megas`), property attributes,
-strings, sloppy-mode `this`, exceptions, closures over variables, and the
-opcodes the front end rejected.
+`Variable.value` holds int32s in this benchmark (the division,
+`(1050 - 1000) / 10`, is exact), but nothing guarantees it statically.
+The field's type (`Int`, generalizing to `Num` if a double is stored)
+lets compiled code load it without a type check, and `this.v1`, typed
+`Obj` of `Variable`'s shape, needs no shape guard before `.value`.

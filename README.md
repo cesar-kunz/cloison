@@ -72,7 +72,7 @@ and KetteVM:
 - [Octane](docs/bench/octane.md): scores and instruction counts, with and without JITs
 - [Real web apps](docs/bench/webapps.md): 15 open-source applications, time and what is still slow
 - [Memory](docs/bench/memory.md): sizes, startup, peak RSS
-- [V8's tiers](docs/octane-tiers.md): cloison against Ignition, Sparkplug, Maglev and Turbofan over time
+- [Tiers](docs/bench/octane.md#against-each-engines-tiers-higher-is-better): cloison against V8's Ignition, Sparkplug, Maglev and TurboFan, and the other engines' baseline and mid tiers
 
 ## GC safety the compiler checks
 

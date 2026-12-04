@@ -3,7 +3,7 @@ then a geomean per engine with its ratio to the best and its rank."""
 import collections, math, os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from eng import OUT, JIT, NOJIT
+from eng import OUT, JIT, NOJIT, TIERS
 BENCHES = ("richards deltablue crypto raytrace earley-boyer regexp splay navier-stokes "
            "pdfjs mandreel gbemu code-load box2d zlib typescript").split()
 
@@ -87,6 +87,10 @@ if __name__ == "__main__":
     print("## T4: Octane score (higher is better)")
     table("JIT engines", o, "score", JIT, True)
     table("Interpreters", o, "score", NOJIT, True)
+    # cloison's two tiers against each engine's capped at a tier: V8's
+    # Ignition (--jitless), Sparkplug, Maglev, all (TurboFan); JSC's
+    # Baseline and DFG; SpiderMonkey's Baseline.
+    table("Tiers", o, "score", ["cloison-nojit", "cloison", "v8-jitless"] + TIERS[:2] + ["v8"] + TIERS[2:], True)
     print("\n## T5: fixed work (the deterministic run), lower is better")
     table("Instructions (G), JIT engines", o, "instructions", JIT, False, 1e-9)
     table("Instructions (G), interpreters", o, "instructions", NOJIT, False, 1e-9)

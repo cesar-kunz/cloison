@@ -258,16 +258,13 @@ after each run), the bytecode ones
 `tests/octane/`, which carry Node's value as the reference
 (`tests/interp.rs` tests the interpreter alone). Several tests are
 mutation checks that fail when a specific conversion or undo piece is
-removed. test262 runs with `scripts/test262-editions.py` (a
-checkout in `test262/`), which writes the table above;
-`scripts/test262-check.py` compares its failures with those known
-(`tests/test262-known-fails.txt`, which names the test262 commit).
+removed.
 
 GitHub Actions runs, for every pull request and push to master
 (`.github/workflows/ci.yml`), the tests on x86-64 (also with `gc-check`,
 and with debug assertions), the scripts with Rust's native roots
 dropped and a collection at every safepoint, the GC hazard analysis,
-`cargo fmt --check`, the unsafe and `take` checks, and
+`cargo fmt --check`, the unsafe, `take` and `// gc:` field checks, and
 `cargo clippy --all-targets -- -D warnings` (also with `intl`); and
 nightly the tests on arm64 and with the `intl` feature, the scripts with
 every collection moving and in every tier, and test262 against the
@@ -280,101 +277,276 @@ cargo test --release --target aarch64-unknown-linux-musl   # arm64 under qemu-aa
 scripts/tsan.sh                                            # under ThreadSanitizer
 ```
 
-`scripts/tsan.sh` runs tests (the unit tests, `tests/heaps.rs` and
-`tests/js.rs` and `tests/scripts/` by default, or cargo test's arguments) under
-ThreadSanitizer on x86-64 Linux, with `-Zbuild-std` (`rustup component
-add rust-src`): it finds races between the mutator, the concurrent
-marker and agents in the Rust code, not in compiled code or asm, which
-TSan doesn't see (the JIT is
-off but where a test sets the tier, as the JavaScript tests do). `CYCLES=1`
-adds `CLOISON_GC_CYCLES`. Such a build moves the heap's reservation and
-side tables below 2 TiB, out of TSan's shadow memory, with room for 128
-heaps of 8 GiB (`cloison_tsan` in `build.rs`); `scripts/tsan.supp` lists
-the reports known benign, each with why.
+Scripts that test and check, in `scripts/`:
 
-Scripts in `scripts/`: `stencil-listing.py` lists every stencil as the
-JIT emits it, with instruction counts (`docs/arm64-targets.md` holds
-them against handwritten arm64 code); `tiers.sh` times every micro in
-cloison and in V8 capped at each tier; `octane.sh` runs Octane, cloned
-into `$OCTANE`, which it and the scripts built on it need (`SCORE=1` for
-scores); `perf.sh --ab` compares two builds; `jit-asm.sh` and
-`stencils-asm.sh` disassemble generated code and stencils; `sizes.sh
---record` appends sizes; `octane-sizes.sh` reports per Octane benchmark
-the bytecode, the machine code and the compile time cloison spends,
-against V8, JavaScriptCore, SpiderMonkey and QuickJS (installed with
-`jsvu`, measured once per version: `bench/octane-sizes-engines.tsv`),
-with each engine's runtime size; `--record` appends cloison's to
-`bench/octane-sizes.tsv`. `octane-memory.sh` reports per Octane
-benchmark the peak and mean RSS of cloison and of those engines
-(`bench/octane-memory-engines.tsv`), and cloison's collections: pauses,
-the heap's peak against the most found live; `--record` appends
-cloison's to `bench/octane-memory.tsv`. `octane-tiers.sh` scores Octane
-in cloison's interpreter and JIT and in each of V8's tiers
-(`docs/octane-tiers.md`); `quiet.sh` runs a command pinned to the idlest
-core; `vs-v8.sh` times every micro against Node and `vs-maglev.sh`
-compares the machine code with Maglev's, function by function;
-`jit-profile.sh` profiles compiled code per stencil piece;
-`dispatch-asm.sh` disassembles the interpreter's handlers;
-`stencil-targets.py` counts each hot stencil family's instructions
-against the handwritten target in its `// target` comment (`--check`
-fails on a change). `bench/sparse/sweep.sh` and `pareto.py` choose the
-sparse-array settings (`bench/sparse/README.md`). `scripts/compare/`
-compares cloison with the jsvu engines, with and without their JITs:
-`startup.py` (an empty script's time, instructions and memory),
-`octane.py` (scores, and the fixed work's instructions, CPU time and
-peak RSS), `gcgen.py` (generations and pauses from each collector's
-trace), `m3.py` (bytes per object of each kind, from the RSS `probe.py`
-samples after full collections), `compile.py` (loading, JIT compile
-time, deoptimizations), `probes.py` (memory given back, limits, realms),
-`webapps.py` (real web apps' bundles: time, peak RSS and whether they
-did the reference's work), `report.py` (the tables, ratios and ranks)
-and `chart.py` (the README's chart, from `octane.tsv` and
-`startup.tsv`), results in `bench/compare/`.
+- `test262-editions.py [FILTER]`: runs test262 (a checkout in
+  `test262/`) and writes the table above (`editions.tsv`) and the
+  failures (`fails-all.txt`) in the current directory; `--intl402` and
+  `--staging` add those folders (`--only` runs them alone), `--cloison
+  PATH` runs another build, `FILTER` keeps the paths that contain it.
+- `test262-check.py KNOWN FAILS`: compares a run's failures with those
+  known (`tests/test262-known-fails.txt`, which names the test262
+  commit), and fails on a new one; `--update` rewrites `KNOWN`.
+- `tsan.sh`: runs tests (the unit tests, `tests/heaps.rs` and
+  `tests/js.rs` and `tests/scripts/` by default, or cargo test's
+  arguments) under ThreadSanitizer on x86-64 Linux, with `-Zbuild-std`
+  (`rustup component add rust-src`). It finds races between the mutator,
+  the concurrent marker and agents in the Rust code, not in compiled code
+  or asm, which TSan doesn't see (the JIT is off but where a test sets
+  the tier, as the JavaScript tests do). `CYCLES=1` adds
+  `CLOISON_GC_CYCLES`. Such a build moves the heap's reservation and side
+  tables below 2 TiB, out of TSan's shadow memory, with room for 128
+  heaps of 8 GiB (`cloison_tsan` in `build.rs`); `scripts/tsan.supp`
+  lists the reports known benign, each with why.
+- `evacuation-stress.py [SCRIPT…]`: runs `tests/scripts/` through the
+  CLI, compiled and interpreted, with every collection full and moving
+  and one at every safepoint (nightly); `--bin`, `--jobs`, `--limit`
+  (seconds, 120).
+- `tier-diff.py [PATH…]`: runs `tests/scripts/`, `tests/octane/` and
+  `bench/micro/` (or the paths given) in every tier, each a process, and
+  reports where outputs differ (nightly); `--test262[=FILTER]` runs
+  test262's script tests too; `--bin`, `--jobs`, `--limit` (seconds, 60).
+- `gc-hazards.sh`: the GC hazard analysis (CI; see
+  [gc-hazards.md](gc-hazards.md)); `--update` rewrites its baseline,
+  `GC_HAZARDS_FEATURES` sets cargo features, `GC_HAZARDS_TARGET` the
+  target directory.
+- `unsafe-count.py`: lines with `unsafe` per file against
+  `scripts/unsafe-baseline.txt` (CI); `--update` writes the counts.
+- `brand-takes.py`: every raw value taken out of a branded result and
+  bound to a name has its `// take:` reason (CI; see
+  [gc-branding.md](gc-branding.md)).
+- `gc-fields.py`: every `Vm` field that keeps an address says how it
+  stays valid, on a `// gc:` line (CI; see [gc.md](gc.md)); `--list`
+  prints them.
 
-Environment flags: `CLOISON_NO_JIT` (the interpreter alone),
-`CLOISON_NO_RX_JIT` (regexps interpreted), `CLOISON_WARM` (compile warm
-first), `CLOISON_TIER=<back edges>`, `CLOISON_TIME`,
-`CLOISON_JIT_TIME`, `CLOISON_SIZES` (functions, bytecode, machine code and
-compile time over the run; the collections: pauses, heap peak, live peak; and what the JIT keeps, by kind), `CLOISON_EXITS` (exits, entries and runtime calls by count; an exit's kind in brackets: `[runtime]` where a site given up on left through the runtime, `[bail]` at an instruction not compiled, `[prop]`, `[guard]`, `[check]`, `[call]`, `[result]`, `[hoisted]`),
-`CLOISON_JIT_DUMP` (`CLOISON_JIT_DUMP_FN=<name>` for one function),
-`CLOISON_JIT_LOG`, `CLOISON_KEYED` (keyed loads' shapes as compiled),
-`CLOISON_JIT_COMPILES` (a function's compilations, 32),
-`CLOISON_JIT_COMPILE_SIZE` (instructions past which it gets fewer, and
-its entries fewer versions, 400), `CLOISON_JIT_VERSIONS` (versions an
-entry keeps before compiling for any types, 4) and
-`CLOISON_JIT_RESERVE_CALLS` (calls a spent function's start waits for its
-last compilation, 1,000), `CLOISON_JIT_REGRANTS` (compilations more for a
-function out of them still hot, 8) and `CLOISON_JIT_REGRANT_CALLS` (the
-calls refused the first waits for, 10,000, a loop's entry counting 10
-and an exit 1; each next waits twice as long), also read when building,
-`CLOISON_PERF_MAP` (names JIT code for `perf`),
-`CLOISON_NO_QUICKEN`, `CLOISON_COUNT`, `CLOISON_CODE_SHIFT`; for the collector,
-`CLOISON_GC_STATS` (each collection), `CLOISON_GC_FRAG` (blocks by occupancy and what could not move, after stop-the-world full collections), `CLOISON_GC_NURSERY` (MiB, fixed; else 8 to 32, grown on minor collections' share of the time),
-`CLOISON_HEAP_LIMIT` (MiB; past it the shell exits with code 5, see docs/gc.md), `CLOISON_GC_GROWTH` (the share of its live size the heap grows by before a
-full collection, a percentage, 50), `CLOISON_GC_MIN_HOLE` (bytes; smaller holes wait
-for the next collection), `CLOISON_GC_ROOTS` (what each kind of root
-reaches), `CLOISON_GC_VERIFY=<KiB>` (collect that often,
-checking references and poisoning what is freed), `CLOISON_GC_STRESS`
-(collect at every safepoint), `CLOISON_GC_FULL` (every collection full),
-`CLOISON_GC_STW` (full collections stop the world, no marker thread),
-`CLOISON_GC_EVACUATE` (`0` none, `all` the moving stress mode; the
-policy's knobs are `CLOISON_GC_EVACUATE_*`, see `gc::Policy`),
-`CLOISON_GC_NO_NATIVE_ROOTS` (`pin`, the default: Rust frames older than any compiled code running pin what their native stack words point to but don't keep it; `off` keeps it; `drop` neither, a checker of Rust's roots under `CLOISON_GC_STRESS`, with evacuation off whatever `CLOISON_GC_EVACUATE` says, as a rooted cell's Rust copies aren't updated; `report` names the frames whose words kept a cell, on Linux; another value is refused),
-`CLOISON_GC_SLOTS` (check that slots reach every marked cell and none
-refers to a moved one, nor an address the JIT or a kept cell's owner holds,
-compiled code's immediates among them on x86-64),
-`CLOISON_GC_CYCLES` (major cycles back to back),
-`CLOISON_GC_THREADS` (threads a pause scans cards and traces with; 1 for none),
-`CLOISON_GC_CHECK_BARRIER` (find missed barriers), `CLOISON_HEAP_HIST` (cells by
-kind and size), `CLOISON_SEGV` (a backtrace on a crash); for objects,
-`CLOISON_DICTIONARY_AT` (properties from which a keyed store's new key
-makes a plain object a dictionary, 128; 0 never); for arrays,
-`CLOISON_ARRAY_DENSE_MIN`, `CLOISON_ARRAY_DENSE_BACK`, `CLOISON_ARRAY_WASTE`
-and `CLOISON_ARRAY_PREALLOC` (also read when building: see
-`docs/sparse-arrays.md`). `gc-bench.sh` times
-Octane's deterministic runs with their peak RSS. `gc-micro.sh` runs
-the collector's microbenchmarks in `bench/gc/`, which reproduce what it
-still does badly.
+### Measuring
+
+The scripts are in `scripts/` unless a path says otherwise. `octane.sh`
+clones Octane into `$OCTANE`, which it and the scripts built on it need,
+and writes the benchmarks' runs to `target/octane/`.
+
+Benchmarks:
+
+- `octane.sh [BENCH…]`: runs Octane, deterministically, and says whether
+  each benchmark runs to the end; `SCORE=1` for scores, next to V8's.
+- `octane-tiers.sh [BENCH…]`: scores Octane in cloison's interpreter and
+  JIT and in each of V8's tiers; `V8=1`
+  measures V8 again.
+- `tiers.sh`: times every micro in cloison and in V8 capped at each
+  tier; `--v8` measures V8 again.
+- `vs-v8.sh`: times every micro against Node; `--cloison` measures
+  cloison alone.
+- `perf.sh --ab [REV]`: compares two builds (the working tree against
+  `REV`, `HEAD` by default); `--record`, `--backfill` and `--history`
+  keep a per-host history.
+- `quiet.sh CMD`: runs a command pinned to the idlest core.
+- `gc-bench.sh [BENCH…]`: times Octane's deterministic runs with their
+  peak RSS.
+- `gc-micro.sh [FILE…]`: runs the collector's microbenchmarks in
+  `bench/gc/`, which reproduce what it still does badly.
+- `bench/sparse/sweep.sh` and `bench/sparse/pareto.py`: choose the
+  sparse-array settings (`bench/sparse/README.md`).
+
+Sizes and memory:
+
+- `sizes.sh`: the runtime's, the stencils' and the generated code's
+  sizes; `--record` appends them to `bench/sizes.tsv`.
+- `octane-sizes.sh [BENCH…]`: per Octane benchmark, the bytecode, the
+  machine code and the compile time cloison spends, against V8,
+  JavaScriptCore, SpiderMonkey and QuickJS (installed with `jsvu`,
+  measured once per version: `bench/octane-sizes-engines.tsv`), with each
+  engine's runtime size; `--record` appends cloison's to
+  `bench/octane-sizes.tsv`.
+- `octane-memory.sh [BENCH…]`: per Octane benchmark, the peak and mean
+  RSS of cloison and of those engines (`bench/octane-memory-engines.tsv`),
+  and cloison's collections: pauses, the heap's peak against the most
+  found live; `--record` appends cloison's to `bench/octane-memory.tsv`.
+
+Generated code and stencils:
+
+- `stencil-listing.py [--target TRIPLE]`: lists every stencil as the JIT
+  emits it, with instruction counts (`docs/arm64-targets.md` holds them
+  against handwritten arm64 code).
+- `stencil-targets.py`: counts each hot stencil family's instructions
+  against the handwritten target in its `// target` comment (`--check`
+  fails on a change; `--arch`, `--counts`).
+- `jit-asm.sh PROGRAM CODEGEN [aarch64]`: disassembles the code the JIT
+  generates for a `dispatch_bench` program.
+- `stencils-asm.sh [aarch64]`: disassembles the stencils.
+- `dispatch-asm.sh [aarch64]`: disassembles the interpreter's handlers.
+- `vs-maglev.sh`: compares the machine code with Maglev's, function by
+  function (`--asm` for one function, `--pieces` per stencil).
+- `jit-profile.sh LISTING`: profiles compiled code per stencil piece.
+
+Comparisons with the jsvu engines, with and without their JITs, in
+`scripts/compare/` (results in `bench/compare/`):
+
+- `startup.py`: an empty script's time, instructions and memory.
+- `octane.py`: scores, and the fixed work's instructions, CPU time and
+  peak RSS.
+- `gcgen.py`: generations and pauses from each collector's trace.
+- `m3.py`: bytes per object of each kind, from the RSS `probe.py`
+  samples after full collections.
+- `compile.py`: loading, JIT compile time, deoptimizations.
+- `probes.py`: memory given back, limits, realms.
+- `webapps.py`: real web apps' bundles (in `$WEBAPPS`): time, peak RSS
+  and whether they did the reference's work.
+- `report.py`: the tables, ratios and ranks.
+- `chart.py`: the README's chart, from `octane.tsv` and `startup.tsv`.
+
+### Environment flags
+
+A flag that is only switched on is read when set, whatever its value.
+
+Tiers and the JIT:
+
+- `CLOISON_NO_JIT`: the interpreter alone (regexps interpreted too).
+- `CLOISON_NO_RX_JIT`: regexps interpreted.
+- `CLOISON_WARM`: compile warm first, then hot.
+- `CLOISON_TIER=<back edges>`: loop back edges before compiling (1,000).
+- `CLOISON_NO_QUICKEN`: bytecode not quickened (no superinstructions).
+
+What the JIT spends, its budget (also read when building, as the
+default):
+
+- `CLOISON_JIT_COMPILES`: a function's compilations (32).
+- `CLOISON_JIT_COMPILE_SIZE`: instructions past which it gets fewer, and
+  its entries fewer versions (400).
+- `CLOISON_JIT_VERSIONS`: versions an entry keeps before compiling for
+  any types (4).
+- `CLOISON_JIT_RESERVE_CALLS`: calls a spent function's start waits for
+  its last compilation (1,000).
+- `CLOISON_JIT_REGRANTS`: compilations more for a function out of them
+  still hot (8).
+- `CLOISON_JIT_REGRANT_CALLS`: the refused calls the first waits for
+  (10,000; a loop's refused entry counts 10, an exit 1); each next waits
+  twice as long.
+
+Code aging:
+
+- `CLOISON_JIT_IDLE_UNBIND`, `CLOISON_JIT_IDLE_RETIRE`: full collections
+  a function's compiled code is idle before the calls bound to it are
+  unbound, then before it is retired (2 each; `CLOISON_JIT_IDLE_UNBIND=0`
+  turns aging off; see [gc.md](gc.md)).
+
+Measuring (reports go to standard error):
+
+- `CLOISON_TIME`: the run's time, in ms.
+- `CLOISON_JIT_TIME`: the JIT's lowering and compile time, and counts.
+- `CLOISON_SIZES`: functions, bytecode, machine code and compile time
+  over the run; the collections: pauses, heap peak, live peak; and what
+  the JIT keeps, by kind.
+- `CLOISON_EXITS`: exits, entries and runtime calls by count; an exit's
+  kind in brackets: `[runtime]` where a site given up on left through the
+  runtime, `[bail]` at an instruction not compiled, `[prop]`, `[guard]`,
+  `[check]`, `[call]`, `[result]`, `[hoisted]`.
+- `CLOISON_COUNT`: each stencil's executions in hot code (x86-64).
+- `CLOISON_PERF_MAP`: names JIT code for `perf` (`fn`: each piece after
+  its function too).
+- `CLOISON_CODE_SHIFT=<bytes>`: starts every piece that much later (0 to
+  63), to see what alignment alone does.
+
+Debugging the JIT:
+
+- `CLOISON_JIT_LOG`: each compilation's stencils and sizes (`pieces`:
+  bytes per stencil too).
+- `CLOISON_JIT_DUMP=<file>`: writes the last compilation's hot code (`%n`
+  in the name: the compilation's number); `CLOISON_JIT_DUMP_FN=<name>`
+  (or `name:line:col`) for one function.
+- `CLOISON_KEYED`: keyed loads' shapes as compiled.
+- `CLOISON_SEGV`: a backtrace on a crash.
+
+The collector, reports:
+
+- `CLOISON_GC_STATS`: each collection.
+- `CLOISON_GC_FRAG`: blocks by occupancy and what could not move, after
+  stop-the-world full collections.
+- `CLOISON_GC_ROOTS`: what each kind of root reaches.
+- `CLOISON_HEAP_HIST`: cells by kind and size.
+
+The collector, settings:
+
+- `CLOISON_GC_NURSERY=<MiB>`: a fixed nursery; else 8 to 32, grown on
+  minor collections' share of the time.
+- `CLOISON_HEAP_LIMIT=<MiB>`: past it the shell exits with code 5 (see
+  docs/gc.md).
+- `CLOISON_GC_GROWTH`: the share of its live size the heap grows by
+  before a full collection, a percentage (50).
+- `CLOISON_GC_MIN_HOLE=<bytes>`: smaller holes wait for the next
+  collection (256).
+- `CLOISON_GC_THREADS`: threads a pause scans cards and traces with (the
+  cores, up to 8; 1 for none).
+- `CLOISON_GC_STW`: full collections stop the world, no marker thread.
+- `CLOISON_GC_EVACUATE`: `fragmented` (the default) moves cells out of
+  fragmented blocks, `0` or `off` none, `1` or `all` the moving stress
+  mode; another value is refused. The policy's knobs, defaults in
+  brackets (see `gc::Policy`):
+  - `CLOISON_GC_EVACUATE_RATIO`: small blocks in use past this many
+    times the bytes live in them [2];
+  - `CLOISON_GC_EVACUATE_MIN_MIB`: the candidates give back at least
+    this [32]...
+  - `CLOISON_GC_EVACUATE_FULL_SHARE`, `CLOISON_GC_EVACUATE_SHARE`: ...and
+    this percent of the small blocks in use, after a stop-the-world full
+    collection, or at a cycle's start [10, 10];
+  - `CLOISON_GC_EVACUATE_FULL`: a block is a candidate under this
+    percent full [50];
+  - `CLOISON_GC_EVACUATE_MIB`: bytes a collection moves at most [32];
+  - `CLOISON_GC_EVACUATE_GAIN_MIB`: what the final pause's move must
+    give back at least, or the next cycles choose none [8];
+  - `CLOISON_GC_EVACUATE_INTERVAL_MS`: a cycle chooses candidates only
+    this long after the last started [500; 0: always];
+  - `CLOISON_GC_EVACUATE_SPACING`: ...and this many times as long after
+    the last evacuation as it took [0: always];
+  - `CLOISON_GC_EVACUATE_FRESH`: copies may take fresh blocks [1; 0: only
+    those the heap has].
+- `CLOISON_GC_STRONG_KEPT`: full markings hold what compiled code refers
+  to strongly, not weakly (see [gc.md](gc.md)).
+
+The collector, testing:
+
+- `CLOISON_GC_STRESS`: collect at every safepoint.
+- `CLOISON_GC_FULL`: every collection full.
+- `CLOISON_GC_CYCLES`: major cycles back to back.
+- `CLOISON_GC_VERIFY=<KiB>`: collect that often (256 if not a number),
+  checking references and poisoning what is freed; the shell checks the
+  heap at the end too.
+- `CLOISON_GC_NO_NATIVE_ROOTS`: what Rust frames' native stack words do
+  (another value is refused):
+  - `pin`, the default: Rust frames older than any compiled code running
+    pin what their native stack words point to but don't keep it;
+  - `off` (or `0`): keeps it;
+  - `drop`: neither, a checker of Rust's roots under
+    `CLOISON_GC_STRESS`, with evacuation off whatever
+    `CLOISON_GC_EVACUATE` says, as a rooted cell's Rust copies aren't
+    updated;
+  - `report`: names the frames whose words kept a cell, on Linux.
+- `CLOISON_GC_SLOTS`: check that slots reach every marked cell and none
+  refers to a moved one, nor an address the JIT or a kept cell's owner
+  holds, compiled code's immediates among them on x86-64.
+- `CLOISON_GC_CHECK_BARRIER`: find missed barriers.
+- `CLOISON_GC_ATOMS_POISON`: a freed atom's index isn't used again, and
+  reading its name panics.
+
+Objects, and the rest:
+
+- `CLOISON_DICTIONARY_AT`: properties from which a keyed store's new key
+  makes a plain object a dictionary (128; 0 never).
+- `CLOISON_INTL_DATA`: the `intl` feature's locale data file (default
+  `data/intl/icu4x.postcard`).
+
+Arrays' density, also read when building (see `docs/sparse-arrays.md`);
+a share is a fraction (`1/16`) or a decimal, bytes take `k`, `m`, `g` or
+`inf`:
+
+- `CLOISON_ARRAY_DENSE_MIN`: an array stays or goes dense only while its
+  elements are at least this share of its length (1/16).
+- `CLOISON_ARRAY_DENSE_BACK`: a far array goes dense again once its
+  elements are this share of its length (1/8, at least
+  `CLOISON_ARRAY_DENSE_MIN`).
+- `CLOISON_ARRAY_WASTE`: an array whose holes take at most these bytes
+  stays dense, however sparse (8k).
+- `CLOISON_ARRAY_PREALLOC`: the same for a length set with no element,
+  `new Array(n)` or `a.length = n` (16m).
 
 ## Building
 
@@ -405,10 +577,17 @@ deliberate change. The build checks every stencil's code for what the
 JIT relies on (`build/verify.rs`: it decodes, its relocations are
 branches' or operands' fields, its local branches stay inside, it
 references no data, an exit comes before any store) and fails otherwise.
-`scripts/stencil-snapshot.sh` compares the stencils of two toolchains
-(snapshots kept in `$STENCIL_SNAPSHOTS`), `scripts/stencils-asm.sh`
-disassembles them, and the generated `stencils.rs` (in
-`target/*/build/cloison-*/out/`) can be diffed between targets.
+To see what a toolchain or a target makes of them:
+
+- `scripts/stencil-snapshot.sh [aarch64]`: snapshots this toolchain's
+  stencils into `$STENCIL_SNAPSHOTS` (required); `--compare [A B]` lists
+  the stencils whose code changed between two snapshots (the newest two
+  by default), `--diff NAME [A B]` shows one stencil's code in both.
+- `scripts/stencils-asm.sh [aarch64]`: disassembles them, with their
+  relocations.
+- the generated `stencils.rs` (in the build directory's
+  `build/cloison/*/out/`, e.g. `target/release/build/cloison/*/out/`)
+  can be diffed between targets.
 
 ## Where it falls short
 

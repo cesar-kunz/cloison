@@ -934,8 +934,9 @@ already made. A version compiled after the cell moved read its old copy
 
 ### What `object-model.md` keeps
 
-Virtual objects at the bytecode level (A), compact layouts (B), the
-measurement plan for DeltaBlue's allocation sites. The externalization
+Its object layout, shapes, inline caches and the JIT's scalar
+replacement; virtual objects at the bytecode level and compact layouts
+are there as designs not built. The externalization
 barrier, the external bit, the transitive walk and the two-heap invariant
 go.
 

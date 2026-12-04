@@ -38,7 +38,7 @@ and two more stop at a TypeError or a declaration error. A geomean over fewer be
 - **With its JIT**, cloison scores 0.38× V8, 0.40× JavaScriptCore, 0.62×
   SpiderMonkey and 5.7× ARK's JIT (on its six). Against V8's tiers it is
   3.2× Sparkplug and 0.48× Maglev, ahead of Maglev on Richards and level
-  on DeltaBlue ([octane-tiers.md](../octane-tiers.md)).
+  on DeltaBlue ([against each engine's tiers](#against-each-engines-tiers-higher-is-better)).
 - Its peak RSS is close to V8's: see [memory.md](memory.md).
 
 ## Scores with a JIT (higher is better)
@@ -90,6 +90,42 @@ With the JIT, CodeLoad scores 22% less than on 2026-11-27 (29,797),
 mostly the check that each for-in key still exists ("Check every for-in
 key still exists", 2026-11-30), a runtime call per key; its functions
 also exit and compile again more often (208 compiles, 91 before).
+
+## Against each engine's tiers (higher is better)
+
+Octane's scores in cloison's two tiers and in each engine capped at one
+of its own, from the same runs: V8's Ignition (`--jitless`, which also
+turns off its regular expression compiler), Sparkplug (`--max-opt=1`),
+Maglev (`--max-opt=2`) and all its tiers (TurboFan);
+JavaScriptCore's Baseline JIT (`--useDFGJIT=false`) and DFG
+(`--useFTLJIT=false`); SpiderMonkey's Baseline (`--no-ion`).
+
+| | cloison interp | cloison JIT | Ignition | Sparkplug | Maglev | TurboFan | JSC Baseline | JSC DFG | SM Baseline |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| richards | 3,089 | 41,215 | 1,927 | 1,906 | 29,347 | 61,238 | 6,425 | 17,192 | 3,484 |
+| deltablue | 2,889 | 60,511 | 1,970 | 3,540 | 61,800 | 137,982 | 5,693 | 26,077 | 4,020 |
+| crypto | 3,483 | 25,225 | 1,403 | 2,879 | 35,974 | 51,477 | 8,625 | 40,551 | 3,291 |
+| raytrace | 7,429 | 44,399 | 5,522 | 8,533 | 98,049 | 161,170 | 10,466 | 48,839 | 9,876 |
+| earley-boyer | 10,226 | 27,546 | 8,058 | 14,158 | 76,580 | 119,088 | 21,455 | 63,897 | 17,538 |
+| regexp | 3,387 | 4,479 | 3,792 | 8,191 | 13,583 | 14,141 | 8,866 | 13,520 | 4,823 |
+| splay | 14,021 | 18,653 | 12,463 | 12,127 | 91,245 | 79,142 | 42,190 | 84,304 | 27,277 |
+| navier-stokes | 5,702 | 21,284 | 2,283 | 4,155 | 40,324 | 47,245 | 8,236 | 26,458 | 4,564 |
+| pdfjs | 11,716 | 19,872 | 10,824 | 20,989 | 72,465 | 78,270 | 27,524 | 62,906 | 23,080 |
+| mandreel | 5,558 | 34,036 | 3,221 | 4,911 | 54,236 | 76,559 | 9,637 | 48,017 | 6,244 |
+| gbemu | 16,593 | 72,164 | 9,755 | 16,623 | 122,090 | 130,658 | 31,546 | 110,607 | 24,251 |
+| code-load | 28,962 | 23,383 | 52,517 | 51,435 | 52,440 | 52,169 | 47,460 | 47,067 | 53,685 |
+| box2d | 9,935 | 36,906 | 5,894 | 10,458 | 126,584 | 130,669 | 17,821 | 93,072 | 13,355 |
+| zlib | 4,044 | 39,446 | 2,401 | 5,275 | 60,045 | 72,219 | 13,067 | 75,576 | 6,479 |
+| typescript | 30,286 | 43,310 | 26,753 | 46,214 | 136,224 | 137,844 | 52,558 | 104,342 | 39,908 |
+| **geomean** | **7,806** | **29,256** | **5,613** | **9,033** | **61,233** | **77,866** | **15,911** | **48,570** | **10,785** |
+
+cloison's JIT, a baseline JIT that specializes on types, scores 3.2×
+Sparkplug, 1.8× JavaScriptCore's Baseline and 2.7× SpiderMonkey's, and
+0.48× Maglev and 0.60× DFG, the mid tiers. It is ahead of Maglev on
+Richards, level on DeltaBlue, and furthest behind it on Splay (0.20×), PdfJS (0.27×),
+Box2D (0.29×), TypeScript (0.32×), RegExp and EarleyBoyer (0.33× and
+0.36×). cloison's interpreter is ahead of Ignition on 13 of 15 and of
+Sparkplug on 5.
 
 ## Fixed work without a JIT: G instructions (lower is better)
 

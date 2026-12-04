@@ -1,77 +1,263 @@
-# arm64 targets: the comparison round
+# arm64 code: stencils, targets and gaps
 
-Status: 2026-10-10, on Apple silicon (the first arm64 hardware the project
-has run on). The stencils added since group 1 (polymorphism, calls,
-constructors, arrays, constants, upvalues, typed arrays, frames) held
-against handwritten arm64 code, as `docs/opcode-targets.md` did for the
-arithmetic, then the systematic gaps closed and the round measured.
+How cloison's JIT code looks on arm64: how a stencil becomes arm64 code,
+the registers and conventions the code keeps, how the JIT patches and
+links it, and what the main families of stencils emit against the code a
+person would write. `docs/opcode-targets.md` is the x86-64 counterpart,
+and holds the reasoning behind most targets. Every sequence below is
+taken from the stencil table of an `aarch64-unknown-linux-musl` build
+(`scripts/stencil-targets.py` and `aarch64-linux-gnu-objdump`, see
+[Checking](#checking)); holes show as zero immediates and offsets.
 
-Reproducing:
+## From Rust to arm64 code
 
-- `scripts/stencil-listing.py [name-prefix …]` lists every stencil as the
-  JIT emits it (from the generated table, after `build.rs`'s rewrites)
-  with its instruction count, holes and template fields. It needs
-  capstone's `cstool`.
-- `scripts/stencil-targets.py` checks every stencil against its target, the
-  `target` comments in `stencils/stencils.rs` that this document's and
-  `docs/opcode-targets.md`'s tables became, on both architectures, and
-  lists the families with no target yet.
-- `CLOISON_JIT_LOG=1 target/release/cloison file.js` prints each compilation's
-  hot code size, so a benchmark's compiled code is `bytes / 4`
-  instructions.
-- `node bench/run.mjs --engine target/release/cloison --time --reps 11` times
-  every microbenchmark.
+`build.rs` compiles `stencils/stencils.rs` on its own for the target
+(`-Copt-level=3`, `-Crelocation-model=static`, `-Ccode-model=small`; on
+macOS also `-Ctarget-cpu=generic`, so the bytes match Linux's). For every
+`cloison_stencil_*` function it takes the machine code and relocations,
+then rewrites them:
 
-Registers: `acc` x20, `regs` x21, `tag` x22 (`NUMBER_TAG`), `ctx` x23,
-slots x24–x28 and x0–x6 (x24, `g0`, in the examples), a keyed store's key
-x15, scratch x8–x17. Counts exclude the trailing `b cloison_continue`, which
-the JIT trims when the next piece follows.
+- `fold_arm64_stubs`: LLVM puts a conditional tail call as `b.cc stub`
+  and `stub: b helper` at the end, after the hot path's `b
+  cloison_continue`. The branches are aimed at the helper directly and
+  the stub goes, so the final `b` can be trimmed.
+- `retarget_arm64_jumps`: a local branch to a `b <symbol>` is aimed at the
+  symbol, with a relocation of its own.
+- `invert_arm64_branch_over_jump`: `b.cond L; b sym; L:` becomes
+  `b.!cond sym`.
+- `widen_arm64_tbz`: `tbz`/`tbnz` reach only 32 KiB, and their targets lie
+  in the cold part after all the hot code. Each becomes `tst Rt, #(1 <<
+  b); b.eq`/`b.ne`, which reach 1 MiB.
+- On macOS, `macho_holes`: Mach-O has no relocation for a `movz`/`movk`
+  immediate, so a stencil writes each hole part as a magic immediate
+  (`0xB0<hole><part>`), which `build.rs` turns into the ELF relocation and
+  zeroes.
 
-## What was systematically off, and is now fixed
+`build/verify.rs` then checks every stencil (it decodes to its end, each
+relocation patches one instruction, no PC-relative reference without a
+relocation, no store before an exit), and a violation fails the build.
+Last, `compact_arm64` folds each family of slot variants (`ldar_g0` …
+`ldar_g11`) into one template plus the positions of its register fields:
+an arm64 register is a 5-bit field at bit 0, 5, 10 or 16, so the JIT
+writes the slot register in while it copies (`arch::patch_reg`).
 
-Three mechanisms cost one instruction each at nearly every use. None was
-specific to one stencil, so none showed in a per-opcode comparison of the
-arithmetic, and all three compound in the object stencils: a property
-load paid for all of them.
+The JIT copies one stencil per bytecode instruction, with conversions on
+edges, register loads at entry and spills before exits. A stencil whose
+last instruction is `b cloison_continue` falls into the next piece with
+that `b` dropped. The counts below leave it out.
 
-1. **64-bit immediates took four instructions.** A `movz` and three
-   `movk` for every shape, slot address, call site and constant. Every
-   address is 47 bits on Linux and macOS, so the fourth part was always
-   zero. `imm64_of!` is now `movz` + two `movk` (48 bits), and the JIT
-   asserts the value fits when patching. Holes that can hold any 64 bits,
-   a folded constant, an exit's constant, the word `guard_word` and
-   `ctor_check` expect, and `mod_smi`'s multiplier, keep the fourth part
-   (`imm64_full_of!`). −1 at 300 stencils.
-2. **A property slot was `movz` + a register-indexed load.** The offset
-   hole could only be an absolute `movz`, and LLVM indexed with it. The
-   access is now the asm itself, `ldr x20, [x24, #off]`, with the offset
-   in the instruction's `imm12` through a `:lo12:` relocation
-   (`LDST64_ABS_LO12_NC`, whose field the JIT now patches with the whole
-   offset: below 32 KiB, which it checks, falling back as it did past 64
-   KiB) or Mach-O's `@PAGEOFF`. −1 per slot access (`ldst_imm!`).
-3. **A memory-home register likewise.** `ldar_m`, `star_m`, `enter_*`,
-   `spill_*`, every `_m` stencil: `ldr x20, [x21, #off]` now, and an
-   int32 home enters its slot with one `ldr w` (`load_m_unboxed`).
+## Registers
 
-The x86-64 stencils are byte for byte what they were (checked against the
-previous table): x86-64 folds all three into addressing modes and
-`movabs`, which is why they were never visible there.
+The machine state is the stencils' arguments, so it stays in fixed
+registers through the whole compiled code (`extern
+"rust-preserve-none"`, which passes 23 integer arguments on arm64):
 
-Across the arm64 table: 9,822 → 9,442 instructions, 308 stencils
-shorter, none longer.
+| role | register | contents |
+|---|---|---|
+| `acc` | x20 | the accumulator; an int32 in the low 32 bits, the high bits 0 or the tag |
+| `regs` | x21 | the VM register file of the running frame |
+| `tag` | x22 | `NUMBER_TAG` |
+| `ctx` | x23 | the exit record (the exiting instruction's bytecode offset) |
+| GPR slots `g0`–`g11` | x24–x28, x0–x6 | VM registers cached boxed (`_g<k>`) or as raw int32 (`_u<k>`) |
+| `facc` | d0 | the accumulator when it is an unboxed double |
+| FP slots `f0`–`f6` | d1–d7 | VM registers cached as unboxed doubles |
+| keyed store's key | x15 | the key of `o[k] = acc` (`key_*`) |
+| scratch | x8–x17, d16–d31 | |
 
-## Stencils against the targets
+x18 is never used: it is a temporary on Linux (C code may clobber it) and
+reserved on macOS. x29 and x30 are the frame pointer and the link
+register, saved by whatever calls.
 
-Before → now → target. The target is what the stencil mechanism can
-express today; "further" is what a different mechanism would give.
+## Holes
 
-### Guards and property access
+Operands are holes: the address of an `extern` static, which the JIT
+patches with the operand's value through the relocation.
 
-`check_shape_g` (the receiver is a cell of shape `imm64`): 10 → 9 → 9.
+- **32-bit immediate** (`imm()`): `movz w8, #lo; movk w8, #hi, lsl
+  #16` (`MOVW_UABS_G0_NC`, `G1_NC`). A `_k16` variant, which the JIT picks
+  when the value fits 16 bits, is the `movz` alone.
+- **Address** (`imm64()`, `imm64b()`): `movz` and two `movk`, 48 bits.
+  Every value such a hole holds is a user-space address or a small
+  constant; the JIT asserts the top 16 bits are zero when patching.
+- **Any 64 bits** (`imm64_full()`): a fourth `movk` (`MOVW_UABS_G3`), for
+  a `Value` (`lda_constant`), the word `guard_word` expects and
+  `mod_smi`'s multiplier.
+- **Slot offset** (`ldst_imm!`): the access itself, `ldr x20, [x24,
+  #off]`, with the offset in the instruction's `imm12`. The relocation is
+  `LDST64_ABS_LO12_NC`, whose field the JIT fills with the whole offset
+  (not an address's low 12 bits), scaled by 8: below 32 KiB, which the
+  JIT checks.
+- **Register in memory** (`cloison_hole_reg`): the same `imm12` field, the
+  VM register's index times 8: `ldr x20, [x21, #off]`.
+
+The JIT applies `ABS64`, the four `MOVW_UABS_G*`, `ADR_PREL_PG_HI21`,
+`ADD_ABS_LO12_NC`, the five `LDST*_ABS_LO12_NC`, `CONDBR19`, `TSTBR14`,
+`JUMP26` and `CALL26` (`arch::patch` in `src/jit.rs`). A pc-relative
+field that can't reach its target isn't patched: `patch` says so, and
+the compilation is dropped.
+
+## Calls to the runtime
+
+A stencil calls the runtime with `rt_call!` (or `rt_call_at!` for a
+function that may collect), an inline `asm!` `bl` to a wrapper:
+
+- the two arguments in x8 and x9, the result in x8;
+- the slot registers x0–x6 and v0–v7 are in/out operands, so LLVM keeps
+  nothing else in them; x24–x28 are callee-saved under the C ABI anyway;
+- the wrapper may clobber x7, x9–x17, x18 (Linux) and v16–v31, and `bl`
+  x30;
+- `rt_call_at!` holds `regs` in x21 at the call, which the wrapper passes
+  as the C function's third argument (`layout::TAKES_FRAME`).
+
+The JIT emits one wrapper per runtime function a region calls, in JIT
+memory, so the `CALL26` stays inside it (`arch::runtime_wrapper`). It
+saves only the slot registers the region uses, moves x8 and x9 to x0 and
+x1 (and x21 to x2), loads the C function's address from a literal after
+its code and calls it:
 
 ```text
-orr   x8, x22, #2            ; NOT_CELL_MASK: the tag plus bit 1 (no
-tst   x24, x8                ;   logical immediate encodes it)
+stp   x29, x30, [sp, #-16]!
+mov   x29, sp
+sub   sp, sp, #frame          ; when the region has slots to save
+str   x0, [sp]                ; … each saved slot register
+mov   x0, x8
+mov   x1, x9
+mov   x2, x21                 ; a function taking the frame
+ldr   x16, lit
+blr   x16
+mov   x8, x0
+ldr   x0, [sp]                ; … restores
+add   sp, sp, #frame
+ldp   x29, x30, [sp], #16
+ret
+lit:  .quad target
+```
+
+The stencil side, `for_in_keys` (10 instructions to its `b`):
+
+```text
+stp   x29, x30, [sp, #-16]!
+mov   x29, sp
+movz  x8, #a0 ; movk x8, #a1, lsl #16 ; movk x8, #a2, lsl #32   ; the VM
+mov   x9, x20
+bl    wrapper                 ; CALL26
+cbz   x8, 1f
+mov   x20, x8
+ldp   x29, x30, [sp], #16
+b     continue
+1: ldp x29, x30, [sp], #16
+b     exit
+```
+
+## Direct calls and entry
+
+A call to compiled code doesn't go through the runtime. `arch::direct_call`
+in `src/jit.rs` assembles it by hand: the callee is `preserve_none` and
+keeps only x29 and x30, so the piece saves the link register and the slot
+registers live after the call on the native stack. Its hot path:
+
+```text
+stp   x29, x30, [sp, #-16]!
+sub   sp, sp, #area ; str …   ; live slot registers
+movz/movk x9, site            ; 4 instructions
+ldr   x10, [x9]               ; the entry
+cbz   x10, slow
+ldr   x16, [x21, #f] ; ldr x17, [x9, #closure] ; cmp x16, x17 ; b.ne dispatch
+ldr   x16, [x9, #end_off] ; add x16, x16, x21
+ldr   x17, [x9, #stack_end] ; cmp x16, x17 ; b.hi slow        ; VM stack
+ldr   x16, [x9, #limit] ; ldr x16, [x16]
+mov   x17, sp ; cmp x17, x16 ; b.lo slow                      ; native stack
+add   x21, x21, #frame
+stur  xzr, [x21, #-flags]
+mov   x20, #undefined
+blr   x10
+sub   x21, x21, #frame
+ldr   w16, [x23] ; cmn w16, #1 ; b.ne exit                     ; the callee exited
+mov   x20, x0
+ldr …  ; add sp, sp, #area ; ldp x29, x30, [sp], #16
+```
+
+The closure check, when the site has one, compares the callee register
+(in the frame) with the site's closure. On a mismatch, `dispatch` looks
+the closure up in the site's table
+(`ubfx x17, x16, #4, #10; ldr x9, [x10, x17, lsl #3]`) and calls the
+site found the same way.
+`call_done` then checks the result and the code epoch (9 instructions).
+`arch::enter_wrapper` is the call into compiled code from a runtime call
+(`cloison_rt_enter`): it also saves the C ABI's callee-saved registers the
+callee may use (x19, x21, x24–x28, d8–d15).
+
+## Branch reach and veneer islands
+
+| branch | reach | in cloison |
+|---|---|---|
+| `b`, `bl` | ±128 MiB | `arch::MAX_CODE`: a compilation's largest code |
+| `b.cond`, `cbz`, `cbnz` | ±1 MiB | `arch::SHORT_REACH` |
+| `tbz`, `tbnz` | ±32 KiB | none left: `build.rs` widens them |
+
+The hot code's conditional branches go to exits, edge stubs and `__slow`
+helpers in the cold part, after all of the hot code, so in a function
+larger than 1 MiB they don't reach. Such code gets islands of veneers
+between its pieces (`Islands` in `src/jit.rs`, from 2026-12-03, "Reach far
+targets through veneer islands"):
+
+- the code is laid out first without islands;
+- an island may stand at the start of a piece every eighth of the reach;
+- a short branch a quarter of the reach or more from its target goes to a
+  veneer instead, a `b` to the target, in the first island after it, one
+  veneer per target there;
+- an island starts with a `b` over itself, for the code falling into it,
+  and is padded to 16 bytes;
+- positions then move past the islands before them, so code within the
+  reach has none and keeps its layout.
+
+Within the reach this keeps every short branch in range, and
+`arch::patch` checks each one anyway. Code larger than 128 MiB, or where a
+branch still doesn't reach, isn't compiled: the function runs in the
+interpreter (`JitFunction::too_large`; 2026-12-03, "Leave code past
+branch reach to the interpreter"). The regular expression JIT
+(`src/jit/rx.rs`) uses the same islands for its branches to its failure
+piece. Both came in as PR #376, "Keep arm64 code past branch reach
+compiled". On x86-64 every branch is `rel32`, so there are no islands.
+
+## Executable memory
+
+Code is carved from a reserved range (`ExecMem`): pages are mapped
+read-write, the code is written and patched, the instruction cache is
+made coherent (`dc cvau` per data line, `dsb ish`, `ic ivau` per
+instruction line, `dsb ish; isb`, line sizes from `CTR_EL0`;
+`sys_icache_invalidate` on macOS), then the pages become read-execute
+(`mprotect`). No page is writable and executable at once. Freed code's
+pages go back to the system but their addresses stay reserved, never
+reused for other code. The stencils have no BTI landing pads or pointer
+authentication, and the JIT maps its pages without `PROT_BTI`.
+
+## Stencils against their targets
+
+A target is the instruction count of the hot path a person would write,
+next to the stencil in `stencils/stencils.rs` as `// target aarch64 <key>:
+<n> [now <m>] …` (see [Checking](#checking)). Below, `x24` stands for any
+GPR slot, `exit` for the instruction's exit stub, `L` for a jump target.
+
+### Registers and moves
+
+| stencil | count | target | code |
+|---|---:|---:|---|
+| `ldar_m`, `star_m` | 1 | 1 | `ldr x20, [x21, #off]` / `str` |
+| `star_m_i` | 2 | 2 | `orr x20, x22, x20; str x20, [x21, #off]` |
+| `enter_g` | 1 | 1 | `ldr x24, [x21, #off]` |
+| `spill_u` | 2 | 2 | `orr x8, x24, x22; str` |
+| `lda_constant` | 4 | 4 | `movz x20` and three `movk`: a `Value` is 64 bits |
+
+### Guards and property loads
+
+The cell test is `orr; tst; b.ne`: `NOT_CELL_MASK` (the tag plus bit 1)
+is no logical immediate, so it is built from x22. A shape is an address,
+three instructions. `check_shape_g` (9):
+
+```text
+orr   x8, x22, #0x2
+tst   x24, x8
 b.ne  exit
 ldr   x8, [x24]
 movz  x9, #s0 ; movk x9, #s1, lsl #16 ; movk x9, #s2, lsl #32
@@ -79,190 +265,235 @@ cmp   x8, x9
 b.ne  exit
 ```
 
-Further: the mask in a pinned register (2 instructions for the cell test;
-it would need a seventh state register), the shape as a literal after the
-piece (`ldr x9, lit`: 7), or 32-bit shape IDs (`ldr w8; movz; movk; cmp
-w8, w9`: 8).
+`get_own_g` (10) is the same guard and `ldr x20, [x24, #off]`.
 
-| stencil | before | now | target | notes |
-|---|---:|---:|---:|---|
-| `get_own_g` | 12 | 10 | 10 | guard + `ldr x20, [x24, #off]` |
-| `get_own_nc_g` | 2 | 1 | 1 | |
-| `get_oop_nc_g` | 3 | 2 | 2 | `ldr x8, [x24, #16]; ldr x20, [x8, #off]` |
-| `get_proto_g` | 15 | 13 | 13 | guard, then the slot's address (3) and `ldr`; a literal: 11 |
-| `get_proto_nc_g` | 5 | 4 | 4 | a literal: 2 |
-| `set_own_g` | 12 | 10 | 10 | |
-| `set_tr_g` | 17 | 14 | 14 | the new shape (3), `str` it, `str` the value |
-| `shape_guard_g` | 7 | 6 | 6 | |
-| `family_guard_g` | 8 | 7 | 7 | `ldr x8, [x24]; ldr x8, [x8, #8]`, family (3), `cmp`, `b.ne` |
-| `guard_cell_g` | 3 | 3 | 3 | 2 with the mask pinned |
-| `guard_word` | 11 | 10 | 10 | address (3), `ldr`, word (4: any value), `cmp`, `b.ne`; 9 when the JIT knows the word is a pointer |
-| `ctor_check` | 12 | 11 | 11 | `guard_word` + `mov w20, #undefined` |
-| `check_callee_g`, `callee_jne_g` | 6 | 5 | 5 | callee (3), `cmp`, branch |
-| `lda_constant` | 4 | 4 | 4 | a `Value`: 64 bits; a literal: 1 |
-| `lda_global` | 13 | 10 | 10 | global object (3), `ldr` shape, shape (3), `cmp`, `b.ne`, `ldr x20, [x8, #off]` |
-| `lda_upvalue` | 5 | 4 | 4 | `ldur` func, `ldr [x8, #off]`, `ldr`, `ldr` |
-| `lda_upvalue_c` | 6 | 5 | 5 | cell (3), `ldr`, `ldr` |
-
-### Calls, constructors, frames
-
-| stencil | before | now | target | notes |
-|---|---:|---:|---:|---|
-| `call_done` | 10 | 9 | 8 | `cbz`, epoch address (3), `ldr w`, epoch (2), `cmp`, `b.ne`; a `_k16` epoch: 8 |
-| `create_object_N` | 18 | 16 | 16 | heap (3), `ldp`, `sub`, `cmp`, `b.lo`, `movi`, `add`, `str`, `mov w9, #0x100`, shape (3), `stp`, `stp q8, q8` |
-| `create_array` | 10 | 9 | 9 | a runtime call |
-| `materialize` | 9 | 8 | 8 | a runtime call |
-| `set_frame_func` | 7 | 6 | 6 | function (3), offset, `str` |
-| `enter_g`, `enter_u` | 2 | 1 | 1 | `ldr x24, [x21, #off]` / `ldr w24, …` |
-| `enter_f_i` | 3 | 2 | 2 | `ldr w8`, `scvtf` |
-| `spill_g` | 2 | 1 | 1 | |
-| `spill_u` | 3 | 2 | 2 | `orr x8, x24, x22; str` |
-| `ldar_m`, `star_m` | 2 | 1 | 1 | |
-| `star_m_i` | 3 | 2 | 2 | `orr x20, x22, x20; str` |
-| `exit` | 5 | 5 | 4 | the bytecode offset in one `movz` when it fits (`_k16`); cold |
-| `return` | 2 | 2 | 2 | |
-
-The direct call itself (`arch::direct_call`) and the runtime-call and
-enter wrappers are hand-assembled in `src/jit.rs`, so they are their own
-targets; they were checked under qemu when written.
-
-### Arrays and keyed access
-
-| stencil | before | now | target | notes |
-|---|---:|---:|---:|---|
-| `get_length_nc_g` | 1 | 1 | 1 | |
-| `get_keyed_i_nc_g` | 7 | 7 | 7 | the load lands in x8 and moves to x20 after the hole check: an exit needs `acc` (the key) intact |
-| `array_push_i_nc_g` | 13 | 13 | 12 | `mov w10, w20; orr x10, x22, x10` boxes the int32: with `acc`'s invariant (high bits 0 or the tag) `orr x10, x22, x20` alone does |
-| `array_push_nc_g` | 26 | 26 | 26 | four-way elements' type dispatch; the ideal is the same shape |
-| `array_pop_nc_g` | 13 | 13 | 10 | LLVM indexes `elems + len*8` then `ldur`/`stur` at −8; `sub` first and `ldr`/`str [x9, w8, uxtw #3]` saves the `add` and the two unscaled forms |
-| `set_keyed_nc_i_g` | 10 | 10 | 9 | the same redundant `mov w8, w20` |
-| `tget_i32_g`, `tset_b32_i_g` | 5 | 5 | 5 | |
-| `key_u` | 1 | 1 | 1 | |
-
-### Arithmetic with immediates (from group 1)
-
-| stencil | now | target | notes |
+| stencil | count | target | notes |
 |---|---:|---:|---|
-| `jlt_smi_i_k16` | 3 | 2 | `cmp w20, #k; b.lt`: needs the immediate in `imm12` |
-| `addi_u_k16` | 3 | 2 | `adds w24, w24, #k; b.vs` |
-| `incjlt_u_k16` | 5 | 4 | `adds; b.vs; cmp w24, #k; b.lt` |
+| `guard_cell_g` | 3 | 3 | `orr; tst; b.ne` |
+| `check_shape_g` | 9 | 9 | |
+| `get_own_g` | 10 | 10 | |
+| `get_own_nc_g` | 1 | 1 | `ldr x20, [x24, #off]`, no guard |
+| `get_oop_nc_g` | 2 | 2 | `ldr x8, [x24, #16]; ldr x20, [x8, #off]` |
+| `get_proto_g` | 13 | 13 | the guard, the slot's address (3), `ldr` |
+| `shape_guard_g` | 6 | 6 | |
+| `family_guard_g` | 7 | 7 | |
+| `guard_word` | 10 | 10 | address (3), `ldr`, word (4: any 64 bits), `cmp`, `b.ne` |
+| `check_callee_g` | 5 | 5 | callee (3), `cmp`, `b.ne` |
+| `lda_global` | 10 | 10 | global object (3), `ldr` shape, shape (3), `cmp`, `b.ne`, `ldr x20, [x8, #off]` |
+| `lda_upvalue` | 4 | 4 | `ldur x8, [x21, #-80]; ldr x9, [x8, #off]; ldr; ldr` |
+
+### Stores and the write barrier
+
+A store that may write a cell runs the barrier (`barrier_rust` in
+`stencils/stencils.rs`; x86-64 has it in asm). `set_own_nc_g`, the store
+with no guard (22):
+
+```text
+str   x20, [x24, #off]
+mov   w8, #0x20                ; NOT_CELL
+tst   x22, x20
+ccmp  x20, x8, #0, eq
+b.lo  continue                 ; a number, or not a cell
+lsr   x9, x24, #4
+mov   x8, #0x80000000000       ; the side table (SIDE, 1 << 43)
+ldrb  w10, [x9, x8]
+cmp   w10, #0x80
+b.eq  continue                 ; a young host
+lsr   x10, x20, #4
+and   x9, x9, #0xfffffff80000000   ; the slice's first granule
+mov   w11, #0x8b               ; YOUNG | COLOR | EVAC
+ldrb  w10, [x10, x8]
+ldrb  w8, [x9, x8]
+and   w9, w10, w11
+cmp   w9, w8
+b.eq  continue                 ; the value has the heap's color
+lsr   x8, x24, #7              ; the card
+mov   x9, #0x80000000000
+mov   w10, #1
+strb  w10, [x8, x9]
+```
+
+`set_own_g` (27) is the guard (9), the `str` and the barrier, with the
+card mark moved to the cold part.
+
+| stencil | count | target | notes |
+|---|---:|---:|---|
+| `set_own_n_nc_g` | 1 | 1 | a number: `str x20, [x24, #off]`, no barrier |
+| `set_own_nc_g` | 22 | 16 | the barrier |
+| `set_own_g` | 27 | 25 | the guard (9), `str`, the barrier |
+| `set_tr_g` | 31 | 29 | the guard, the new shape (3), `str` it, `str` the value, the barrier |
+| `set_keyed_nc_i_g` | 10 | 9 | an int32 in an int32 array: `mov w8, w20; orr x8, x22, x8` where `orr` alone does |
+| `sta_global` | 27 | 25 | |
+| `sta_upvalue` | 29 | 22 | |
+
+### Arithmetic with overflow
+
+int32 arithmetic side-exits on overflow with `b.vs` (`smull` and a
+sign-extension compare for a product).
+
+| stencil | count | target | code |
+|---|---:|---:|---|
+| `add_ii_u` | 3 | 2 | `adds w8, w20, w24; b.vs exit; mov x20, x8`; the target is in place, `adds w20, w20, w24`, with an undo stub |
+| `addi_u_k16` | 3 | 2 | `movz w8, #k; adds w24, w24, w8; b.vs exit`; the target has `k` in the `adds`' `imm12` |
+| `addi_u` | 4 | 4 | `movz; movk; adds w24, w24, w8; b.vs exit` |
+| `mul_into_u_u` | 5 | 5 | `smull x8, w24, w25; cmp x8, w8, sxtw; b.ne exit; cbz w8, slow; mov w24, w8` |
 | `andi_u_k16` | 2 | 1 | `and w24, w24, #k` for a logical immediate |
 
-These need `imm12` fields the assembler won't relocate: `#:lo12:` and
-`@PAGEOFF` are accepted on `add` only, not on `adds`, `cmp` or `and`
-(checked). The mechanism is the one the macOS holes use, a magic
-immediate that `build.rs` turns into a relocation, and `_k12` variants
-the JIT picks when the constant fits. Not done in this round.
+### Calls
 
-## Benchmarks
+`call`, through the runtime (18 to its `b`):
 
-Every microbenchmark on Apple silicon, before and after the three fixes: the
-hot code the JIT compiled for it in all (`CLOISON_JIT_LOG`, bytes / 4), and
-its time as a whole process (`bench/run.mjs --time`, the median of 11
-runs, 0.3 ms of it startup). Times on this machine vary by about ±5%
-from run to run; the two files that got slower have fewer instructions.
+```text
+stp   x29, x30, [sp, #-16]!
+mov   x29, sp
+movz/movk x9, site            ; 3
+mov   x8, x21
+bl    wrapper                 ; cloison_rt_call
+cbz   x8, exit                ; an error
+movz/movk x9, epoch address   ; 3
+ldr   w9, [x9]
+movz w10, #e0 ; movk w10, #e1, lsl #16
+cmp   w9, w10
+b.ne  exit                    ; the callee changed what the code assumes
+mov   x20, x8
+ldp   x29, x30, [sp], #16
+```
 
-| benchmark | hot instructions before | now | Δ | time before (ms) | now | Δ |
-|---|---:|---:|---:|---:|---:|---:|
-| 01-int-loop | 17 | 15 | -11.8% | 3.79 | 3.32 | -12.4% |
-| 02-int-compare-ternary | 122 | 118 | -3.3% | 4.0 | 4.11 | +2.8% |
-| 03-double-scale | 62 | 58 | -6.5% | 3.59 | 3.83 | +6.7% |
-| 04-int-to-double-field | 170 | 155 | -8.8% | 3.87 | 3.46 | -10.6% |
-| 05-logical-or-default | 66 | 62 | -6.1% | 3.94 | 3.56 | -9.6% |
-| 06-switch-int | 97 | 93 | -4.1% | 4.61 | 4.02 | -12.8% |
-| 07-string-concat-number | 42 | 40 | -4.8% | 6.43 | 6.24 | -3.0% |
-| 08-do-while | 54 | 51 | -5.6% | 4.13 | 3.71 | -10.2% |
-| 09-loose-equality | 127 | 123 | -3.1% | 5.02 | 4.54 | -9.6% |
-| 10-call-global-function | 45 | 43 | -4.4% | 4.5 | 4.06 | -9.8% |
-| 11-call-static-method | 59 | 54 | -8.5% | 4.16 | 3.68 | -11.5% |
-| 12-call-this-static | 81 | 72 | -11.1% | 4.74 | 4.01 | -15.4% |
-| 13-missing-arguments | 548 | 498 | -9.1% | 6.56 | 6.17 | -5.9% |
-| 14-parent-constructor-call | 116 | 111 | -4.3% | 4.33 | 3.91 | -9.7% |
-| 15-super-method-call | 160 | 142 | -11.2% | 4.69 | 3.77 | -19.6% |
-| 16-inner-function | 42 | 42 | +0.0% | 16.54 | 15.74 | -4.8% |
-| 17-constructor-side-effects | 332 | 299 | -9.9% | 6.47 | 6.11 | -5.6% |
-| 18-constructor-calls-override | 1748 | 1600 | -8.5% | 7.15 | 6.78 | -5.2% |
-| 19-cold-path-throw | 114 | 104 | -8.8% | 5.88 | 4.77 | -18.9% |
-| 20-constructor-fields | 138 | 134 | -2.9% | 7.05 | 6.58 | -6.7% |
-| 21-monomorphic-get | 66 | 59 | -10.6% | 4.96 | 4.23 | -14.7% |
-| 22-monomorphic-set | 163 | 153 | -6.1% | 5.05 | 4.4 | -12.9% |
-| 23-prototype-method | 31 | 27 | -12.9% | 6.08 | 3.58 | -41.1% |
-| 24-inherited-method | 28 | 24 | -14.3% | 3.99 | 3.41 | -14.5% |
-| 25-polymorphic-get | 89 | 77 | -13.5% | 5.31 | 4.59 | -13.6% |
-| 26-polymorphic-call | 90 | 79 | -12.2% | 5.51 | 4.78 | -13.2% |
-| 27-shared-method-two-layouts | 126 | 108 | -14.3% | 6.45 | 5.91 | -8.4% |
-| 28-define-on-object-prototype | 44 | 40 | -9.1% | 28.36 | 25.3 | -10.8% |
-| 29-property-miss | 35 | 30 | -14.3% | 3.48 | 3.12 | -10.3% |
-| 30-new-object-constants | 52 | 50 | -3.8% | 4.71 | 4.17 | -11.5% |
-| 31-constant-props-in-methods | 79 | 68 | -13.9% | 4.16 | 3.68 | -11.5% |
-| 32-identity-singletons | 67 | 62 | -7.5% | 4.37 | 3.68 | -15.8% |
-| 33-null-fields | 97 | 87 | -10.3% | 4.28 | 3.64 | -15.0% |
-| 34-chained-loads | 107 | 80 | -25.2% | 4.98 | 4.24 | -14.9% |
-| 35-chained-assignment | 51 | 40 | -21.6% | 4.85 | 3.94 | -18.8% |
-| 36-boolean-and-chain | 80 | 67 | -16.2% | 5.29 | 4.71 | -11.0% |
-| 37-prefix-increment-field | 30 | 24 | -20.0% | 5.63 | 3.32 | -41.0% |
-| 38-mixed-depth-polymorphic-call | 275 | 235 | -14.5% | 10.26 | 9.75 | -5.0% |
-| 39-empty-polymorphic-methods | 202 | 181 | -10.4% | 7.89 | 7.16 | -9.3% |
-| 40-array-push-length | 77 | 71 | -7.8% | 4.82 | 4.44 | -7.9% |
-| 41-array-pop-worklist | 213 | 204 | -4.2% | 4.79 | 4.3 | -10.2% |
-| 42-array-index-load | 38 | 34 | -10.5% | 3.74 | 3.36 | -10.2% |
-| 43-array-compact-remove | 442 | 424 | -4.1% | 4.72 | 4.23 | -10.4% |
-| 44-array-scan-filter | 129 | 120 | -7.0% | 4.83 | 4.48 | -7.2% |
-| 45-collection-wrapper | 213 | 194 | -8.9% | 4.11 | 3.65 | -11.2% |
-| 46-polymorphic-elements-scan | 727 | 650 | -10.6% | 15.29 | 13.72 | -10.3% |
-| 50-global-object-in-hot-method | 103 | 89 | -13.6% | 6.24 | 5.56 | -10.9% |
-| 51-global-reassigned | 50 | 41 | -18.0% | 6.14 | 5.7 | -7.2% |
-| 52-global-store-number | 129 | 115 | -10.9% | 5.64 | 5.09 | -9.8% |
-| 53-top-level-loop | 94 | 76 | -19.1% | 4.08 | 3.51 | -14.0% |
-| 54-global-reentrant-calls | 2394 | 2069 | -13.6% | 11.4 | 10.24 | -10.2% |
-| 60-local-worklist-wrapper | 514 | 475 | -7.6% | 4.28 | 3.75 | -12.4% |
-| 61-worklist-passed-to-helper | 509 | 464 | -8.8% | 5.27 | 4.78 | -9.3% |
-| 62-returned-collection | 323 | 299 | -7.4% | 4.56 | 4.05 | -11.2% |
-| 63-consume-callers-collection | 1070 | 989 | -7.6% | 5.83 | 5.37 | -7.9% |
-| 64-owned-child | 239 | 213 | -10.9% | 5.22 | 4.63 | -11.3% |
-| 65-dead-field | 62 | 59 | -4.8% | 8.36 | 8.08 | -3.3% |
-| 66-graph-by-constructors | 956 | 860 | -10.0% | 5.61 | 5.07 | -9.6% |
-| 67-arg-to-external-method | 211 | 197 | -6.6% | 4.82 | 4.01 | -16.8% |
-| 68-externalize-graph-once | 1154 | 1073 | -7.0% | 6.65 | 6.24 | -6.2% |
-| 69-region-per-call | 242 | 224 | -7.4% | 8.18 | 7.61 | -7.0% |
-| 70-alloc-in-loop-prev-live | 104 | 92 | -11.5% | 5.9 | 5.54 | -6.1% |
-| 71-short-lived-per-call | 1350 | 1198 | -11.3% | 7.07 | 6.63 | -6.2% |
-| 80-plan-execute-copy | 438 | 348 | -20.5% | 4.74 | 4.15 | -12.4% |
-| 81-plan-execute-scale | 548 | 462 | -15.7% | 4.59 | 4.17 | -9.2% |
-| 82-propagate-walk | 1420 | 1272 | -10.4% | 6.55 | 5.86 | -10.5% |
-| 83-collect-and-readd | 534 | 486 | -9.0% | 5.31 | 4.83 | -9.0% |
-| 84-build-and-tear-down | 1530 | 1400 | -8.5% | 8.79 | 8.01 | -8.9% |
-| 85-plan-extraction | 1256 | 1118 | -11.0% | 9.74 | 8.81 | -9.5% |
-| 86-alternating-phases | 3202 | 2859 | -10.7% | 8.77 | 8.65 | -1.4% |
-| 87-constraint-solver | 72905 | 64278 | -11.8% | 44.71 | 40.97 | -8.4% |
-| 90-recursive-fib | 347 | 334 | -3.7% | 4.55 | 4.1 | -9.9% |
-| 91-mutual-recursion | 1096 | 1058 | -3.5% | 5.16 | 4.18 | -19.0% |
-| 92-tail-recursion | 48 | 45 | -6.2% | 4.1 | 3.39 | -17.3% |
-| 93-constructor-loop | 122 | 116 | -4.9% | 3.3 | 3.27 | -0.9% |
-| 94-constructor-and-native | 129 | 121 | -6.2% | 4.09 | 3.88 | -5.1% |
+| stencil | count | target | notes |
+|---|---:|---:|---|
+| `call` | 18 | 17 | an epoch in 16 bits (`_k16`) saves one |
+| `call_done` | 9 | 8 | `cbz x20, exit`, the epoch check as in `call` |
+| `return` | 2 | 2 | `mov x0, x20; ret` |
+| `exit` | 4 | 4 | `movz w8; movk w8; str w8, [x23]; b` to the exit tail |
 
-Geometric mean of the ratios: hot instructions: 0.902x; Geometric mean of the ratios: time: 0.890x; total hot 100770 -> 89432.
+### Loops, iteration and arrays
 
-Hot code: −9.8% of instructions overall, −11% of time. The object
-benchmarks gain most (23, 37: −41%, whose loops are a property access and
-little else; 34, 35, 80: −20% of their code); the arithmetic loops least,
-since their `_k16` immediates and slot registers were already right.
+A counted loop's tail is fused (`incjlt_u_k16`, 5):
 
+```text
+adds  w24, w24, #1
+b.vs  exit
+movz  w8, #n
+cmp   w24, w8
+b.lt  L
+```
 
-## Gaps left, ranked by what they cost
+`scripts/jit-asm.sh const smi aarch64` shows it in place: `dispatch_bench`'s
+loop `s += 3` while `i < n`, with `s` and `i` unboxed in x24 and x25, is
+seven instructions, the `b.vs` going to exit stubs in the cold part:
 
-1. **`imm12` immediates** (above): a loop tail of a counted loop with a
-   small bound is 5 instructions where 4 would do, and every `jlt_smi` /
-   `addi` with a constant below 4096 one more than needed.
-2. **The boxing of an int32 `acc`** in `array_push_i` and `set_keyed_i`:
-   `mov w, w; orr` where `orr` alone does. One instruction per push and
-   keyed store. A source change (`rebox` instead of `from_i32`) that
-   would also change the x86-64 bytes, so it waits for an x86-64 round.
-3. **`array_pop`'s addressing**: 3 instructions of LLVM's choosing.
-4. **Literal pools for shapes and addresses**: a `ldr x9, lit` where
-   three `movz`/`movk` go, with the literal placed after the piece (the
-   JIT lays pieces out, so it can). Two instructions per guard, but a
-   load on the guard's critical path, so it needs measuring.
-5. **The cell test** needs `NOT_CELL_MASK` in a register: 1 instruction
-   per guard, at the cost of a seventh state register in every stencil's
-   signature (or x16/x17, which calls clobber).
+```text
+c8: movz  w8, #3
+    adds  w24, w24, w8        ; s += 3 (addi_u_k16)
+    b.vs  exit
+    adds  w25, w25, #1        ; i++, and the loop's test (incjlt_u_k16)
+    b.vs  exit
+    movz  w8, #10
+    cmp   w25, w8
+    b.lt  c8
+```
+
+A warm loop header counts the function's heat down (`tier_count`, 7):
+the counter's address (3), `ldr; subs #1; str; b.mi exit`. `for … in`
+asks the runtime for its keys (`for_in_keys`, above).
+
+`get_keyed_i_nc_g`, `o[i]` on an array known to hold its elements (7):
+
+```text
+ldr   w8, [x24, #12]          ; length
+cmp   w8, w20
+b.ls  exit
+ldr   x8, [x24, #24]          ; elements
+ldr   x8, [x8, w20, uxtw #3]
+cbz   x8, exit                ; a hole
+mov   x20, x8
+```
+
+The load lands in x8 and moves after the hole check: an exit needs `acc`,
+the key, intact.
+
+| stencil | count | target | notes |
+|---|---:|---:|---|
+| `jump` | 1 | 1 | `b L` |
+| `incjlt_u_k16` | 5 | 4 | `n` in the `cmp`'s `imm12` |
+| `jlt_smi_i_k16` | 3 | 2 | `cmp w20, #k; b.lt L` |
+| `tier_count` | 7 | | no target yet |
+| `get_length_nc_g` | 1 | 1 | `ldr w20, [x24, #12]` |
+| `get_keyed_i_nc_g` | 7 | 7 | |
+| `array_push_i_nc_g` | 15 | 14 | the capacity checks, `mov w10, w20; add w20, w9, #1; orr x10, x22, x10; str x10, [x8, x9, lsl #3]; str w20, [x24, #12]` |
+| `array_pop_nc_g` | 14 | 12 | the flags test is `ldrh; movz w9, #0xf4ff; and; cmp`: 0xf4ff isn't a logical immediate |
+
+## Known gaps
+
+`scripts/stencil-targets.py --arch aarch64` reports 93 stencil keys with
+a known gap (`now <m>`), none over it. What they come from:
+
+1. **Immediates outside `imm12`.** `jlt_smi_i_k16`, `addi_u_k16`,
+   `incjlt_u_k16`, `teq_smi_j*_i_k16`, `test_eq_smi_i_k16`,
+   `bit_and_smi_i_k16`, `andi_u_k16`: the constant goes through a `movz`
+   into a scratch register where the instruction's own immediate would
+   do. The assembler relocates `#:lo12:` on `add` and loads only, not on
+   `adds`, `cmp` or `and`, so it would take a magic immediate that
+   `build.rs` turns into a relocation, as the macOS holes are, and `_k12`
+   variants. One instruction each.
+2. **The write barrier.** Its common path is 17 instructions after the
+   store. The color mask `YOUNG | COLOR | EVAC`, 0x8b (bits 0, 1, 3 and
+   7), is no arm64 logical immediate, so a `mov w11, #0x8b` builds it for
+   the `and`; the side table's base is built again for the card mark.
+   Every store of a value that may be a cell pays it: `set_own*`,
+   `set_tr*`, `set_oop_nc`, `set_tro_nc`, `sta_global*`, `sta_upvalue`.
+   Their annotations record that instruction in the known gap.
+3. **Not in place.** `add_ii`, `sub_ii`, `inc_i`, `add_smi_wrap_i_k16`:
+   LLVM computes into w8 and moves it to the result after the overflow
+   check; the target writes in place and undoes the operation in the exit
+   stub, as `addi_u` does.
+4. **Boxing an int32 `acc`.** `star_g_i`, `set_keyed_nc_i`,
+   `array_push_i_nc`: `mov w8, w20; orr x8, x22, x8`, where `acc`'s
+   invariant (high bits 0 or the tag) makes `orr x8, x22, x20` enough.
+5. **Frames around runtime calls.** `add_f`, `test_eq_f`, `teq_*_f`: the
+   stencil sets up `x29` (`stp; mov x29, sp`) where saving x30 alone
+   would do.
+6. **The code epoch.** `call`, `call_done`, `call_direct_code`: the epoch
+   takes `movz; movk`, where a `_k16` variant would take one.
+7. **Masks.** `array_pop_nc` (0xf4ff), `jrel_m`/`test_rel_m`: a constant
+   built by `movz` for want of a logical immediate.
+8. **Widened `tbz`.** `get_length_g`, `get_length_na_g`: a bit test that
+   would be one `tbnz` is `tst; b.ne` so that it reaches the cold part.
+9. **Addresses as `movz`/`movk`.** Every shape, site and address is three
+   instructions. A literal after the piece (`ldr x9, lit`) would take one,
+   but puts a load on the guard's critical path: not measured.
+
+The rest of the 93 (`create_object`, `test_instanceof_m`, the keyed and
+named runtime paths, `tget_f32`, `mod_smi_i_s*`) are LLVM's scheduling and
+register choices, a few instructions each; their annotations say what
+the ideal code is. 378 of 628 stencil families have no arm64 target yet.
+
+## Checking
+
+- `scripts/stencil-targets.py --arch aarch64` reads the newest generated
+  table (`target/aarch64-unknown-linux-musl/release/build/cloison/*/out/stencils.rs`,
+  or a native arm64 build's) and checks every `// target aarch64`
+  annotation: ok, gap, over, under, `path` (a `fallthrough`), stale. It
+  says when the table is older than `stencils/stencils.rs`. `--show
+  'get_own_g{}'` gives one key's count, `--disasm 'get_own_g{}'` its code
+  (decoded with `objdump -m aarch64`, so an objdump that knows arm64);
+  `--check` exits 1 on a stencil over its target beyond a known gap, and
+  `--counts` ranks the families with no target by what a run executes.
+- Build the table: `cargo build --release --lib --target
+  aarch64-unknown-linux-musl`, or `cargo check --release` for the same
+  target (`build.rs` runs either way). `.cargo/config.toml` links with
+  `rust-lld` and runs the binaries under `qemu-aarch64`, so `cargo test
+  --release --target aarch64-unknown-linux-musl` runs the tests,
+  including `jit::tests::islands_keep_short_branches_in_reach` and
+  `code_with_islands_runs_compiled`.
+- `scripts/stencils-asm.sh aarch64` disassembles the raw object
+  (`stencils.o`) with its relocations, before `build.rs`'s rewrites
+  (stubs not folded yet, `tbz` not widened).
+- `scripts/stencil-listing.py --target aarch64-unknown-linux-musl
+  [prefix …]` lists the stencils after the rewrites, with holes and
+  template fields marked (it needs capstone's `cstool`).
+- `scripts/jit-asm.sh <program> <codegen> aarch64` runs a
+  `dispatch_bench` program under qemu with `CLOISON_JIT_DUMP` and
+  disassembles the code the JIT laid out for it.
+- `STENCIL_SNAPSHOTS=<dir> scripts/stencil-snapshot.sh aarch64` records
+  every stencil's code, to compare across a toolchain bump.

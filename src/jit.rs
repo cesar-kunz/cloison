@@ -13002,7 +13002,17 @@ impl CallSite {
         // (A stub isn't compiled yet: its registers aren't known. Nor
         // `undefined` in a local an argument past its parameters lands
         // in, nor the other `this` of a callee of other strictness.)
-        if callee.live().lazy.is_some() {
+        // Nor one `Lowering::direct_target` would not call directly: one
+        // that must run interpreted for more than its handlers (its
+        // compiled code exits at once), or that finds its arguments
+        // through its frame's header (a rest parameter, `arguments`,
+        // passing them on), which a direct call's frame doesn't have: its
+        // exit, made into an interpreter frame with no caller, read some
+        // other call's.
+        if callee.live().lazy.is_some()
+            || callee.live().interpreted && !callee.live().catches_only
+            || callee.live().frame_args
+        {
             return self;
         }
         let live = unsafe { (*self.vm).jit_caches.entry_live(callee) };

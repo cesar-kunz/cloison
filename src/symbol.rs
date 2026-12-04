@@ -843,7 +843,20 @@ fn step<const VALUE: bool>(vm: &mut Vm, it: Value, next: Value) -> Result<Option
     }
     // (The result rooted across `done`'s getter.)
     let s = Scope::new(vm);
-    let r = vm.call_b(next, it, &[])?.root(&s);
+    // (A generator's builtin `next`: resumed at once, the result object
+    // it would make unobservable as an array iterator's; the inner result
+    // a `yield*` yields as it is read as any.)
+    let r = if it.is_cell()
+        && Obj::of(it).class() == Class::Generator
+        && is_native(vm, next, crate::generator::generator_next)
+    {
+        match crate::generator::step(vm, it)? {
+            Ok(v) => return Ok(only_done(v)),
+            Err(r) => s.root(r),
+        }
+    } else {
+        vm.call_b(next, it, &[])?.root(&s)
+    };
     if !is_object(r.v()) {
         return Err(Error::type_error(format!("Iterator result {} is not an object", crate::vm::shown(r.v()))));
     }

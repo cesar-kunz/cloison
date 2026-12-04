@@ -11,7 +11,7 @@
 5 src/dispose.rs
 11 src/far.rs
 243 src/gc.rs
-15 src/generator.rs
+16 src/generator.rs
 49 src/heap.rs
 136 src/interp.rs
 2 src/intl/mod.rs

@@ -175,10 +175,17 @@ pub(crate) unsafe fn suspend(vm: &mut Vm, g: Value, regs: *mut Value, code: *con
     let Some(st) = state_of(g) else { return };
     let n = code.live().nregs as usize;
     let to = regs_at(st, code);
-    for i in 0..n {
-        unsafe {
-            let v = *regs.add(i);
-            crate::heap::store(st.cast::<u8>().sub(8), to.add(i), v);
+    let host = st.cast::<u8>().wrapping_sub(8);
+    // (A young state, as most are: no barrier to run, the registers copied
+    // at once, word by word only while a marking runs.)
+    if vm.heap.is_young(Value::from_bits(host as u64)) {
+        unsafe { vm.heap.move_values(regs, to, n) };
+    } else {
+        for i in 0..n {
+            unsafe {
+                let v = *regs.add(i);
+                crate::heap::store(host, to.add(i), v);
+            }
         }
     }
     set(vm, st, PC, Value::from_i32(pc as i32));

@@ -1087,3 +1087,52 @@ fn a_prototype_built_property_by_property_takes_linear_time() {
     let out = output_within("proto-built", src, false).expect("past 10 s");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "150000 5\nundefined\n");
 }
+
+/// An async function's variables no nested function names live in
+/// registers, kept across each `await` (its jobs run after the script's
+/// value: their output is what shows them). Those a closure names stay
+/// shared with it, each loop iteration's binding its own; one awaiting
+/// in a hot loop runs it as before, compiled or not; a rejection still
+/// rejects its promise, after its `finally`.
+#[test]
+fn async_function_variables_live_across_awaits() {
+    let src = r#"
+        async function awaiting(n) {
+          let s = 0, late = 0;
+          const later = () => late, fs = [];
+          for (let i = 0; i < n; i++) {
+            s += await i;
+            late = s;
+            fs.push(() => i);
+          }
+          return s + "/" + later() + "/" + fs.map((f) => f()).join("");
+        }
+        async function failing(log) {
+          let step = "start";
+          try {
+            step = "awaited";
+            await null;
+            throw new RangeError(step);
+          } finally {
+            log.push(step);
+          }
+        }
+        async function hot(a) {
+          let x = 0;
+          for (let i = 0; i < 20000; i++) x = (x + a[i & 7]) | 0;
+          await x;
+          for (let i = 0; i < 20000; i++) x = (x ^ i) | 0;
+          return x;
+        }
+        (async () => {
+          const out = [];
+          for (let r = 0; r < 300; r++) out[0] = await awaiting(5);
+          const log = [];
+          await failing(log).catch((e) => out.push(e.name + ":" + e.message + ":" + log));
+          for (let r = 0; r < 50; r++) out[2] = await hot([1, 2, 3, 4, 5, 6, 7, 8]);
+          print(out.join(" "));
+        })();
+        undefined;
+    "#;
+    prints_in_both_modes("async-registers", src, &[], "10/10/01234 RangeError:awaited:awaited 90000");
+}

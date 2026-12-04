@@ -120,14 +120,23 @@ pub(crate) fn create(vm: &mut Vm, f: Obj) -> Result<Fresh<'_>> {
 }
 
 fn create_raw(vm: &mut Vm, f: Obj) -> Result<Value> {
-    let a_prototype = vm.a_prototype;
-    let p = vm.get_atom_b(object_value(f.ptr()), a_prototype)?;
     // (An async generator function's: kind 6, see `vm::Code::kind`.)
-    let is_async = f.code().live().kind == 6;
+    let kind = f.code().live().kind;
+    let is_async = kind == 6;
     let root =
         if is_async { crate::symbol::Root::AsyncGeneratorPrototype } else { crate::symbol::Root::GeneratorPrototype };
-    let proto =
-        if crate::props::is_object(p.peek()) { p.peek() } else { object_value((vm.symbol_roots[root as usize]).ptr()) };
+    // (An async function's coroutine, which no code sees: not its
+    // `prototype`, which it has none of.)
+    let own = if kind != 5 {
+        let a_prototype = vm.a_prototype;
+        // take: the prototype, stored into the generator below; only
+        // allocation between.
+        let p = vm.get_atom_b(object_value(f.ptr()), a_prototype)?.take();
+        crate::props::is_object(p).then_some(p)
+    } else {
+        None
+    };
+    let proto = own.unwrap_or_else(|| object_value((vm.symbol_roots[root as usize]).ptr()));
     let code = f.code();
     let n = cells_for(code.live().kind) + code.live().nregs as usize;
     // take: stored into the generator below; only allocation between.
@@ -135,16 +144,19 @@ fn create_raw(vm: &mut Vm, f: Obj) -> Result<Value> {
     // raw: only calls that don't collect follow (allocation, stores, the VM's fields).
     let g = vm.mu().new_object_with(Class::Generator, proto, 0).raw_obj();
     let st = vm.heap.alloc_values(n);
-    let mut cells = vec![
+    let cells = [
         Value::from_i32(SUSPENDED_START),
         Value::UNDEFINED,
         Value::from_i32(0),
         object_value(f.ptr()),
         Value::from_i32(NEXT),
+        queue,
+        Value::FALSE,
+        Value::FALSE,
+        Value::TRUE,
     ];
-    if is_async {
-        cells.extend([queue, Value::FALSE, Value::FALSE, Value::TRUE]);
-    }
+    // (An async generator's cells past a generator's.)
+    let cells = if is_async { &cells[..] } else { &cells[..5] };
     unsafe {
         for (k, &v) in cells.iter().enumerate() {
             *st.add(k) = v;

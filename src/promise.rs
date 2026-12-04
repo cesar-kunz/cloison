@@ -113,7 +113,7 @@ pub(crate) fn install(vm: &mut Vm) {
     let ac = vm.define_native(g, "AggregateError", aggregate_error_ctor, 2, any, true);
     link_constructor(vm, ac, aep.v());
     // (Its prototype is `Error`, as the other kinds', §20.5.7.2.)
-    let a_constructor = vm.intern_name("constructor");
+    let a_constructor = vm.a_constructor;
     if let Some(error) =
         vm.own_property(vm.error_prototypes[0], crate::vm::Key::Name(a_constructor)).and_then(|d| d.value)
     {
@@ -214,6 +214,12 @@ pub(crate) fn await_then(vm: &mut Vm, v: Value, on_fulfilled: Value, on_rejected
 /// tells a coroutine from a handler (no handler is a generator object: it
 /// isn't callable).
 pub(crate) fn await_coroutine(vm: &mut Vm, v: Value, g: Value) -> Result<()> {
+    // A value not an object: PromiseResolve's new promise, fulfilled with
+    // it at once (no `then` to look up on a primitive) and seen by no
+    // code, would queue the reaction job now; queued without it.
+    if !is_object(v) {
+        return enqueue(vm, [Value::from_i32(FULFILLED), Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED, g, v]);
+    }
     let c = object_value(root(vm, Root::Constructor).ptr());
     let s = Scope::new(vm);
     let g = s.root(g);
@@ -884,7 +890,7 @@ fn species_constructor(vm: &mut Vm, o: Value) -> Result<Fresh<'_>> {
 }
 
 fn species_constructor_raw(vm: &mut Vm, o: Value) -> Result<Value> {
-    let a_constructor = vm.intern_name("constructor");
+    let a_constructor = vm.a_constructor;
     // (`c`, maybe a getter's result only, the receiver after a proxy's
     // handler ran: rooted.)
     let sc = Scope::new(vm);
@@ -1037,7 +1043,7 @@ fn promise_resolve_with_raw(vm: &mut Vm, c: Value, x: Value) -> Result<Value> {
     let s = Scope::new(vm);
     let [c, x] = s.roots([c, x]);
     if is_class(x.v(), Class::Promise) {
-        let a_constructor = vm.intern_name("constructor");
+        let a_constructor = vm.a_constructor;
         if vm.get_atom_b(x.v(), a_constructor)?.take() == c.v() {
             return Ok(x.v());
         }
@@ -1093,7 +1099,7 @@ fn promise_try(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
         Ok(v) => {
             let v = v.root(&s);
             if is_class(v.v(), Class::Promise) {
-                let a_constructor = vm.intern_name("constructor");
+                let a_constructor = vm.a_constructor;
                 if vm.get_atom_b(v.v(), a_constructor)?.take() == c {
                     return Ok(v.v());
                 }

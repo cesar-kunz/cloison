@@ -13149,14 +13149,18 @@ fn lower_frames(state: &mut VmState, epoch: u32) -> Lowered {
         accessor_call: false,
     };
     cx.out.fbs.push(cx.feedback(root));
-    if cx.accessor_sites(root) {
+    // (Not past the registers instructions can name: its accessors are
+    // then inlined or left to the interpreter, see `Lowering::accessor`.)
+    if cx.accessor_sites(root) && cx.out.nregs + ACCESSOR_EXTRA <= 256 {
         cx.out.frames[0].extra = ACCESSOR_EXTRA as u8;
         cx.out.nregs += ACCESSOR_EXTRA;
     }
     let rets = cx.emit_frame(0, 0);
     debug_assert!(rets.is_empty());
     if !cx.mov_scratch.is_empty() {
-        let t = cx.out.nregs as u8;
+        // (`inlinable` left room for it past inlined frames; a move takes
+        // it only with registers to spare.)
+        let t = u8::try_from(cx.out.nregs).expect("the scratch register is past the 256 registers");
         cx.out.nregs += 1;
         for k in std::mem::take(&mut cx.mov_scratch) {
             cx.out.insns[k].reg = t;
@@ -15558,7 +15562,7 @@ impl Lowering<'_> {
                                 && self.out.frames.len() < 255
                                 && (depth < MAX_INLINE_DEPTH || self.small_leaf(fo))
                                 && !self.nullable_this(&c, fo)
-                                && self.inlinable(frame, fo)
+                                && self.inlinable(frame, fo, n as usize)
                             {
                                 self.inline(frame, &c, fo, depth);
                             } else {
@@ -16293,7 +16297,7 @@ impl Lowering<'_> {
         if self.nullable_this(i, ic.holder) {
             return None;
         }
-        self.inlinable(frame, ic.holder).then_some(ic.holder)
+        self.inlinable(frame, ic.holder, i.imm as usize).then_some(ic.holder)
     }
 
     /// Whether call `i` passes its receiver to `fo` as `this`, which `fo`
@@ -16652,7 +16656,7 @@ impl Lowering<'_> {
             // function, a native or an object the call threw on, has no
             // code to compare. Another closure of `first`'s code is
             // inlinable as `first` is.)
-            if !self.inlinable(frame, fo) {
+            if !self.inlinable(frame, fo, i.imm as usize) {
                 return Vec::new();
             }
             // (Another closure of the code inlined for any of them.)
@@ -16685,8 +16689,9 @@ impl Lowering<'_> {
     }
 
     /// Whether `fo` is a bytecode function call sites in frame `frame` may
-    /// inline: not recursively more than one level deep, and small enough.
-    fn inlinable(&mut self, frame: usize, fo: *mut Object) -> bool {
+    /// inline, called with `argc` arguments: not recursively more than one
+    /// level deep, and small enough.
+    fn inlinable(&mut self, frame: usize, fo: *mut Object, argc: usize) -> bool {
         use crate::object::Class;
         let f = self.out.frames[frame];
         if fo.is_null() || unsafe { Obj::from_ptr(fo) }.class() != Class::Function {
@@ -16741,9 +16746,28 @@ impl Lowering<'_> {
             }
             g = self.out.frames[g].parent;
         }
-        let base = frame_end(&f);
-        let nregs = callee.live().nregs as usize;
-        base + nregs <= 256 && self.decoded(callee).0.len() <= MAX_INLINE_INSNS
+        if self.decoded(callee).0.len() > MAX_INLINE_INSNS {
+            return false;
+        }
+        // Its registers and those past them (`frame_extra`) within the 256
+        // instructions can name, leaving one for the scratch register a
+        // move keeping `acc` may take, numbered past them all once the
+        // function is lowered: the cases of a polymorphic call are all
+        // checked before the first, which may take it, is emitted.
+        let end = frame_end(&f) + callee.live().nregs as usize + self.frame_extra(callee, argc);
+        end < 256
+    }
+
+    /// Registers an inlined frame of `callee`, called with `argc`
+    /// arguments, gets past its own ([`InlineFrame::extra`]): the window of
+    /// its forward call, made an ordinary one, and the accessors' calls'
+    /// ([`ACCESSOR_EXTRA`]).
+    fn frame_extra(&mut self, callee: *const crate::vm::Code, argc: usize) -> usize {
+        let mut extra = if self.forwards(callee) { argc + 1 } else { 0 };
+        if self.accessor_sites(callee) {
+            extra = extra.max(ACCESSOR_EXTRA);
+        }
+        extra
     }
 
     /// Direct call `i` (with `p`) of frame `frame` to `callee`: store `this`
@@ -17337,7 +17361,7 @@ impl Lowering<'_> {
             self.call_in_loop = self.in_loop(f.code, i.pc);
             let inline = !(depth >= MAX_INLINE_DEPTH && !self.small_leaf(fo)
                 || self.forwards(Obj::from_ptr(fo).code())
-                || !self.inlinable(frame, fo));
+                || !self.inlinable(frame, fo, 0));
             if !inline && (f.extra as usize) < ACCESSOR_EXTRA {
                 return None;
             }
@@ -17659,10 +17683,8 @@ impl Lowering<'_> {
         if !self.small_leaf(fo) {
             self.inlined += self.decoded(callee).0.len();
         }
-        let mut extra = if self.forwards(callee) { (i.imm as u8).saturating_add(1) } else { 0 };
-        if self.accessor_sites(callee) {
-            extra = extra.max(ACCESSOR_EXTRA as u8);
-        }
+        // (Below 256: `inlinable` checked the frame fits.)
+        let extra = self.frame_extra(callee, i.imm as usize) as u8;
         // (Not an accessor's, whose guard isn't kept: the receiver's shape
         // proves its function, which its frame takes upvalues of. A getter
         // shared by many objects' accessors, inlined for any closure of

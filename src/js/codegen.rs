@@ -2488,6 +2488,10 @@ fn forwards_arguments(p: &Program, f: usize) -> bool {
     let count = |forwarded| names(func, forwarded).iter().filter(|&&n| n == "arguments").count();
     func.uses_arguments
         && func.parent.is_some()
+        // (Nor a generator's or an async function's: the frame that
+        // resumes them is the runtime's, with no caller's arguments.)
+        && !func.generator
+        && !func.is_async
         && !explicit_declarations(p, f).contains(&"arguments")
         // (None of its own: an arrow in it reads them.)
         && count(false) > 0

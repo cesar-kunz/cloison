@@ -173,7 +173,8 @@ code. Another realm's builtin is another object.
 - **Self tail calls** (`tail_call`, `emit_tail_call`): `check_tail_callee`
   (the callee and not a `new` frame), `guard_this`, no more arguments than
   parameters, no overlap of window and parameters, no upvalues, captures
-  or frame arguments.
+  or frame arguments, no handler covering the call (a `try` around it
+  needs the frame).
 - **Dropped setup** (`drop_setup`, `drop_callee_load`): only registers
   dead after the call; exits restore them (`Restore`, `exit_const`).
 - **`g.apply(x, arguments)`** in an inlined frame: `apply` and `g` loaded
@@ -217,6 +218,12 @@ Each with its test in `tests/scripts/`:
   fast stores, which skipped the setter (every mode, the interpreter
   too). "Keep an attributed element's array off fast stores";
   `a_far_array_made_dense_keeps_its_accessor_element.js`.
+- Found on 2026-12-04: a self call returned from inside a `try` was
+  compiled as a self tail call, reusing the frame its handler needed. A
+  recursion catching the stack overflow ran on in constant space without
+  end, and an exception thrown at the bottom skipped every handler of the
+  compiled frames. "Keep calls in a try out of self tail calls";
+  `a_call_in_a_try_is_not_a_tail_call_in_compiled_code.js`.
 
 - Fragile, not wrong: for `X.push.call(a, v)`, `drop_callee_load` (and
   `drop_setup`, `inline_poly`'s fused load) checked that the `call`

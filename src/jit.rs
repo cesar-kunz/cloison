@@ -16181,12 +16181,16 @@ impl Lowering<'_> {
     /// `next`, is a self tail call to compile as a jump to its start: its
     /// result is returned at once, its cache names this function, it passes
     /// no more arguments than there are parameters, and (for `Call`) the
-    /// receiver isn't one of the registers the arguments go to. Not after
+    /// receiver isn't one of the registers the arguments go to. Not in a
+    /// `try`: an exception in the callee goes to the handler, in this
+    /// frame, which reusing it would lose (an overflow caught there, the
+    /// recursion ran on in constant space without end). Not after
     /// [`MAX_PROPERTY_EXITS`] exits at its guard. Returns the function.
     fn tail_call(&self, i: &Insn, next: Option<&Insn>) -> Option<*mut Object> {
         use crate::object::Class;
         let root = self.state.root;
         if next.is_none_or(|n| n.op != Op::Return || n.bail)
+            || handler_at(&root.live().handlers, i.pc).is_some()
             || i.imm as u32 > root.live().nparams
             || (i.op == Op::Call && i.reg2 as i32 <= i.imm)
             || (i.op == Op::Call && i.nullable_this)

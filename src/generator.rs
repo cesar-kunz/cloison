@@ -187,6 +187,26 @@ fn resume<'v>(vm: &'v mut Vm, g: Value, v: Value, mode: i32, what: &str) -> Resu
     crate::symbol::iter_result(vm, out, done)
 }
 
+/// `next()` of generator `g` as IteratorStep sees it, with no iterator
+/// result made: `Ok(Some(v))` for a value it yields, `Ok(None)` once it
+/// is done, `Err(r)` for an inner iterator's result `r` that a `yield*`
+/// yields as it is (whose `done` and `value` the caller reads, as of any
+/// result). `Generator.prototype.next`'s steps but its result object's,
+/// which a caller reading it back at once never lets code see.
+pub(crate) fn step(vm: &mut Vm, g: Value) -> Result<std::result::Result<Option<Value>, Value>> {
+    let (out, done) = resume_done(vm, g, Value::UNDEFINED, NEXT, "Generator.prototype.next")?;
+    if done {
+        return Ok(Ok(None));
+    }
+    if let Some(st) = state_of(g)
+        && get(vm, st, AS_IS) == Value::TRUE
+    {
+        set(vm, st, AS_IS, Value::UNDEFINED);
+        return Ok(Err(out));
+    }
+    Ok(Ok(Some(out)))
+}
+
 /// A sync generator's cell (an async function's promise's) set while it
 /// yields an iterator result as it is (see [`yield_as_is`]).
 const AS_IS: i32 = 5;
@@ -507,7 +527,7 @@ pub(crate) fn mode(vm: &mut Vm, g: Value) -> Value {
     }
 }
 
-fn generator_next(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn generator_next(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     resume(vm, this, a.first().copied().unwrap_or(Value::UNDEFINED), NEXT, "Generator.prototype.next").map(Fresh::take)
 }
 

@@ -5,9 +5,10 @@
 //! and where to go on in it, and returns the object. `next(v)` (and
 //! `throw`, `return`) builds a frame of those registers again at the VM
 //! stack's free top and runs it from there, `v` in `acc`; `Yield` keeps
-//! them again and returns the value yielded. A generator keeps its
-//! variables in its scope object (see `codegen::generate_from`), so no
-//! closure points into a frame that moves.
+//! them again and returns the value yielded. A generator keeps the
+//! variables its closures name in its scope object, the others in its
+//! registers (see `codegen::generate_from`), so no closure points into a
+//! frame that moves.
 //!
 //! The object (class `Generator`) keeps a hidden array in `code`:
 //! `[state, registers, pc, function, mode]`.

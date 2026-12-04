@@ -418,7 +418,8 @@ fn generate_with<'p>(
     };
 
     let mut decls: Vec<Vec<&str>> = (0..p.functions.len()).map(|i| declarations(p, i)).collect();
-    let mut boxed = boxed_lexicals(p, &decls);
+    let used = nested_references(p);
+    let mut boxed = boxed_lexicals(p, &decls, &used);
     // A loop's block-scoped variables in a scope object of the loop's, a
     // new one at each iteration, where there are too many for registers.
     let mut loop_boxes: Vec<LoopBoxes> = (0..p.functions.len()).map(|_| LoopBoxes::default()).collect();
@@ -463,9 +464,28 @@ fn generate_with<'p>(
             // not a parameter, `var` or `arguments` that shadows it.)
             let own = own_name(p, i);
             let generator = (f.generator || f.is_async) && !f.has_eval;
+            // (A generator's variables no nested function names stay in
+            // registers, which its state keeps across each `yield` with
+            // the others: a closure can't point into its frame unless it
+            // names them. All of them in its scope object if it has its
+            // `arguments`, which may alias its parameters, or a nested
+            // direct `eval`, which may name any; a module's, which other
+            // modules import from; and if they wouldn't fit in the
+            // registers. Hidden names (`%this`…) stay there too.)
+            let nested = &used[i];
+            let named = |n: &str| n.starts_with('%') || nested.names.contains(n);
+            let in_scope =
+                |n: &str| n != GEN && n != EVAL_SCOPE && n != MODULE_ENV && Some(n) != own && !boxed[i].contains(&n);
+            let all = !generator
+                || f.module
+                || f.uses_arguments
+                || nested.eval
+                || spilled.contains_key(&i)
+                || decls[i].contains(&"arguments")
+                || params + 2 + rest.iter().filter(|&&n| !in_scope(n) || !named(n)).count() > LOCAL_REGS;
             let in_env = |n: &str| {
                 if generator {
-                    return n != GEN && n != EVAL_SCOPE && n != MODULE_ENV && Some(n) != own && !boxed[i].contains(&n);
+                    return in_scope(n) && (all || named(n));
                 }
                 !n.starts_with('%') && p.lexicals.get(n).is_none_or(|l| l.module_top) && Some(n) != own
             };
@@ -949,18 +969,8 @@ fn depth(p: &Program, i: usize) -> usize {
 /// object whose property of its name is the variable: a new one for each
 /// binding (see [`Gen::fresh_binding`]), which closures capture as they
 /// would the variable (see [`Gen::resolve`]).
-fn boxed_lexicals<'a>(p: &'a Program, decls: &[Vec<&'a str>]) -> Vec<Vec<&'a str>> {
-    let n = p.functions.len();
-    let mut used: Vec<HashSet<&str>> = vec![HashSet::default(); n];
-    for c in 1..n {
-        let refs = references(&p.functions[c]);
-        let mut j = p.functions[c].parent;
-        while let Some(k) = j {
-            used[k].extend(refs.iter().copied());
-            j = p.functions[k].parent;
-        }
-    }
-    (0..n)
+fn boxed_lexicals<'a>(p: &'a Program, decls: &[Vec<&'a str>], used: &[Nested<'a>]) -> Vec<Vec<&'a str>> {
+    (0..p.functions.len())
         .map(|i| {
             let f = &p.functions[i];
             if i == 0 || !(f.generator || f.is_async) {
@@ -971,10 +981,35 @@ fn boxed_lexicals<'a>(p: &'a Program, decls: &[Vec<&'a str>]) -> Vec<Vec<&'a str
             decls[i]
                 .iter()
                 .copied()
-                .filter(|n| p.lexicals.get(*n).is_some_and(|l| !l.module_top) && used[i].contains(n))
+                .filter(|n| p.lexicals.get(*n).is_some_and(|l| !l.module_top) && used[i].names.contains(n))
                 .collect()
         })
         .collect()
+}
+
+/// What the functions nested in one (at any depth) may reach of its
+/// variables: the names they refer to, and whether one has a direct
+/// `eval` (which may name any).
+#[derive(Default)]
+struct Nested<'a> {
+    names: HashSet<&'a str>,
+    eval: bool,
+}
+
+/// [`Nested`], per function.
+fn nested_references<'a>(p: &'a Program) -> Vec<Nested<'a>> {
+    let n = p.functions.len();
+    let mut used: Vec<Nested<'a>> = (0..n).map(|_| Nested::default()).collect();
+    for c in 1..n {
+        let refs = references(&p.functions[c]);
+        let mut j = p.functions[c].parent;
+        while let Some(k) = j {
+            used[k].names.extend(refs.iter().copied());
+            used[k].eval |= p.functions[c].has_eval;
+            j = p.functions[k].parent;
+        }
+    }
+    used
 }
 
 /// Whether function `i` is made in the parameter list of a function holding

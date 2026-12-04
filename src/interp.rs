@@ -6445,7 +6445,7 @@ unsafe fn run_new_frame_js(vm: &mut Vm, callee: *const Code, new: *mut Value, fl
             regrant(callee.live());
         }
         if left < 0 || !callee.live().calls_interpret.get() && callee.live().jit.borrow().is_some() {
-            match crate::jit::vm_run(vm, callee.live(), new, 0, Value::UNDEFINED) {
+            match crate::jit::vm_start(vm, callee.live(), new) {
                 VmRun::NotCompiled => not_compiled(callee.live()),
                 VmRun::Interpret => {}
                 VmRun::Returned(v) => {

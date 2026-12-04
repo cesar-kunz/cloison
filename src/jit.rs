@@ -11800,6 +11800,27 @@ impl Default for Tiering {
     }
 }
 
+/// Whether value `v` fits a version's entry type `t` (see [`Fit`]).
+#[inline(always)]
+fn fits_value(t: Ty, v: Value) -> bool {
+    match t {
+        Ty::Bot => false,
+        Ty::Any => true,
+        Ty::I32 => v.is_int32(),
+        Ty::F64 => v.is_double(),
+        Ty::Obj(s) => v.is_cell() && unsafe { *(v.to_bits() as *const u64) } == s,
+        // A shape extending it fits too, as in `version` (an object of
+        // a subclass, say); missing it sent each call of EarleyBoyer's
+        // `one_way_unify1_nboyer` through `version`.
+        Ty::Ext(s) => {
+            v.is_cell() && {
+                let shape = unsafe { *(v.to_bits() as *const u64) };
+                shape == s || unsafe { extends(shape as *const Shape, s as *const Shape) }
+            }
+        }
+    }
+}
+
 /// A version and what live values entering it must fit (see
 /// `JitFunction::fitting_version`): the accumulator's type if checked, and
 /// the checked registers' types but `Any`.
@@ -11946,8 +11967,10 @@ pub struct JitFunction {
     /// The most recently used version: (entry instruction, index).
     last: Option<(usize, usize)>,
     /// Per entry's bytecode offset, its versions' checks for
-    /// `fitting_version` (built there; emptied when versions change).
-    fits: std::cell::RefCell<HashMap<usize, Rc<[Fit]>>>,
+    /// `fitting_version` (built there; emptied when versions change). A
+    /// list: a few entries, searched at every entry into compiled code,
+    /// which a hash costs more for.
+    fits: std::cell::RefCell<Vec<(usize, Rc<[Fit]>)>>,
     /// Its compilations counted after its first retirement by a
     /// collection ([`JitFunction::retire`]): each later one goes back to
     /// it.
@@ -18775,14 +18798,14 @@ impl JitFunction {
     /// live values in `acc` and `regs` fit exactly (no int32 → double
     /// conversion), without building their `TypeState`.
     unsafe fn fitting_version(&self, pc: usize, acc: Value, regs: *mut Value) -> Option<(Rc<JitCode>, Value, usize)> {
-        let cached = self.fits.borrow().get(&pc).cloned();
+        let cached = self.fits.borrow().iter().find(|(p, _)| *p == pc).map(|(_, vs)| vs.clone());
         // (None there: an empty list, as the entry scan finds nothing again
         // till versions change.)
         let vs = match cached {
             Some(vs) => vs,
             None => {
                 let vs = self.fits_at(pc).unwrap_or_else(|| Rc::from([]));
-                self.fits.borrow_mut().insert(pc, vs.clone());
+                self.fits.borrow_mut().push((pc, vs.clone()));
                 vs
             }
         };
@@ -18795,27 +18818,25 @@ impl JitFunction {
     /// `regs` must be a live frame of this function.
     #[inline(always)]
     unsafe fn fitting_of(&self, vs: &[Fit], acc: Value, regs: *mut Value) -> Option<(Rc<JitCode>, Value, usize)> {
-        let fits = |t: Ty, v: Value| match t {
-            Ty::Bot => false,
-            Ty::Any => true,
-            Ty::I32 => v.is_int32(),
-            Ty::F64 => v.is_double(),
-            Ty::Obj(s) => v.is_cell() && unsafe { *(v.to_bits() as *const u64) } == s,
-            // A shape extending it fits too, as in `version` (an object of
-            // a subclass, say); missing it sent each call of EarleyBoyer's
-            // `one_way_unify1_nboyer` through `version`.
-            Ty::Ext(s) => {
-                v.is_cell() && {
-                    let shape = unsafe { *(v.to_bits() as *const u64) };
-                    shape == s || unsafe { extends(shape as *const Shape, s as *const Shape) }
+        // (A plain loop: `find_map`, out of line with its closures'
+        // captures laid out on the stack, took some 75 instructions an
+        // entry, a third of an interpreted call of a small callback.)
+        for f in vs {
+            if f.acc.is_some_and(|t| !fits_value(t, acc)) {
+                continue;
+            }
+            let mut ok = true;
+            for &(r, t) in &f.regs {
+                if !fits_value(t, unsafe { *regs.add(r as usize) }) {
+                    ok = false;
+                    break;
                 }
             }
-        };
-        vs.iter().find_map(|f| {
-            let ok = f.acc.is_none_or(|t| fits(t, acc))
-                && f.regs.iter().all(|&(r, t)| fits(t, unsafe { *regs.add(r as usize) }));
-            ok.then(|| (f.code.clone(), acc, self.nregs))
-        })
+            if ok {
+                return Some((f.code.clone(), acc, self.nregs));
+            }
+        }
+        None
     }
 
     /// [`vm_prepare`](Self::vm_prepare)'s common case alone, small enough
@@ -18840,8 +18861,12 @@ impl JitFunction {
         if vm.dirty || vm.epoch != epoch || vm.field_epoch != field_epoch || vm.spent && pc == 0 {
             return None;
         }
-        let vs = self.fits.borrow().get(&pc).cloned()?;
-        let found = fits_stack(unsafe { self.fitting_of(&vs, acc, regs) }?, regs, stack_end)?;
+        let found = {
+            let fits = self.fits.borrow();
+            let vs = &fits.iter().find(|(p, _)| *p == pc)?.1;
+            unsafe { self.fitting_of(vs, acc, regs) }?
+        };
+        let found = fits_stack(found, regs, stack_end)?;
         self.used.set(true);
         if let Some(vm) = self.vm.as_mut() {
             vm.entries = vm.entries.wrapping_add(1);
@@ -19744,10 +19769,92 @@ unsafe fn vm_run_(vm: &mut crate::vm::Vm, code: &crate::vm::Code, regs: *mut Val
     if pc == 0 && interp::native_stack_low(vm) || !vm.realms.is_empty() {
         return VmRun::Interpret;
     }
-    let (mut pc, mut acc) = (pc, acc);
-    // After a tier-up exit: where the interpreter resumes if hot code can't
-    // be entered there.
-    let mut left: Option<(Rc<JitCode>, usize)> = None;
+    unsafe { vm_run_from(vm, code, regs, pc, acc, None) }
+}
+
+/// [`vm_run`] at a function's start, for a call from the runtime
+/// (`interp::run_new_frame`): its common case, a version fitting the
+/// frame entered and returning, on its own, without the loop around it;
+/// all else as `vm_run`.
+///
+/// # Safety
+/// As [`vm_run`]'s, at `pc` 0.
+#[inline(never)]
+pub(crate) unsafe fn vm_start(vm: &mut crate::vm::Vm, code: &crate::vm::Code, regs: *mut Value) -> VmRun {
+    let acc = Value::UNDEFINED;
+    if *EXITS_ON.get_or_init(|| std::env::var_os("CLOISON_EXITS").is_some()) {
+        return unsafe { vm_run(vm, code, regs, 0, acc) };
+    }
+    #[cfg(feature = "gc-check")]
+    crate::brand::may_collect(vm);
+    if interp::native_stack_low(vm) || !vm.realms.is_empty() {
+        return VmRun::Interpret;
+    }
+    let fast = code.jit.borrow_mut().as_mut().and_then(|f| unsafe {
+        f.vm_prepare_fast(
+            0,
+            acc,
+            regs,
+            vm.stack_end,
+            vm.jit_proto_epoch(),
+            vm.field_epoch.wrapping_add(code.field_deps.get()),
+        )
+    });
+    let Some((jit_code, entry_acc, nregs)) = fast else {
+        return unsafe { vm_start_slow(vm, code, regs) };
+    };
+    #[expect(clippy::disallowed_methods, reason = "the frame's registers, in the VM stack: only this thread reads it")]
+    let regs_slice = unsafe { std::slice::from_raw_parts_mut(regs, nregs) };
+    let outcome = unsafe { jit_code.enter(entry_acc, regs_slice) };
+    resume_panic();
+    match outcome {
+        Outcome::Return(v) => VmRun::Returned(v),
+        Outcome::Exit { pc: record, acc } => unsafe { vm_start_left(vm, code, regs, jit_code, record, acc) },
+    }
+}
+
+/// [`vm_start`] without a version to enter at once: as [`vm_run_`]. Out
+/// of line, as [`vm_start_left`]: `vm_run_from`'s locals stay out of
+/// `vm_start`'s frame, under every compiled run it enters, nested
+/// through the runtime (a deeper native stack runs interpreted sooner).
+#[cold]
+#[inline(never)]
+unsafe fn vm_start_slow(vm: &mut crate::vm::Vm, code: &crate::vm::Code, regs: *mut Value) -> VmRun {
+    unsafe { vm_run_from(vm, code, regs, 0, Value::UNDEFINED, None) }
+}
+
+/// [`vm_start`] after its entry exited: on as [`vm_run_`] goes on.
+#[cold]
+#[inline(never)]
+unsafe fn vm_start_left(
+    vm: &mut crate::vm::Vm,
+    code: &crate::vm::Code,
+    regs: *mut Value,
+    jit_code: Rc<JitCode>,
+    record: usize,
+    exit_acc: Value,
+) -> VmRun {
+    // (Taken apart before going on: the `Result` held till after the call
+    // would hold the accumulator across it.)
+    let (p, a, l) = match unsafe { vm_left(vm, code, regs, 0, jit_code, record, exit_acc) } {
+        Ok(left) => left,
+        Err(r) => return r,
+    };
+    unsafe { vm_run_from(vm, code, regs, p, a, Some(l)) }
+}
+
+/// [`vm_run_`]'s loop, from `pc` with `acc`; `left` after a tier-up exit
+/// (where the interpreter resumes if hot code can't be entered there).
+#[inline(always)]
+unsafe fn vm_run_from(
+    vm: &mut crate::vm::Vm,
+    code: &crate::vm::Code,
+    regs: *mut Value,
+    pc: usize,
+    acc: Value,
+    left: Option<(Rc<JitCode>, usize)>,
+) -> VmRun {
+    let (mut pc, mut acc, mut left) = (pc, acc, left);
     loop {
         let fast = code.jit.borrow_mut().as_mut().and_then(|f| unsafe {
             f.vm_prepare_fast(
@@ -20734,7 +20841,7 @@ pub fn census(vm: &crate::vm::Vm) -> (Vec<(&'static str, usize)>, Vec<(&'static 
             }
         }
         entry += map(&f.live_at);
-        for fit in f.fits.borrow().values() {
+        for (_, fit) in f.fits.borrow().iter() {
             fits += vec(fit);
             for x in fit.iter() {
                 jit_code(&x.code, &mut once);
@@ -21062,7 +21169,7 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
             state(st, w.out);
         }
         let Ok(fits) = f.fits.try_borrow() else { return false };
-        for fit in fits.values().flat_map(|f| f.iter()) {
+        for fit in fits.iter().flat_map(|(_, f)| f.iter()) {
             if let Some(t) = fit.acc {
                 ty(t, w.out);
             }

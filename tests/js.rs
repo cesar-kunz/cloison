@@ -13206,3 +13206,52 @@ fn a_constructor_past_the_branch_reach_runs_compiled() {
     assert_eq!(display(vm.run(&m).unwrap(), &vm), "30000,0,29999");
     assert!(vm.jit_stencils("anonymous").is_some(), "the constructor did not compile");
 }
+
+/// A loop-free function of more than 100 instructions whose registers its
+/// closures capture, called from code the interpreter runs (a generator),
+/// enters compiled code at those calls once it is very hot (500 times the
+/// usual countdown). Before, such calls never did, and as no compiled
+/// caller compiled it, it ran interpreted for good, however hot.
+#[test]
+fn a_big_capturing_function_compiles_once_very_hot() {
+    let src = "function check(node, depth, mode) {
+  var count = 0, total = 0, seen = '';
+  var add = function (v) { count++; total += v; return total; };
+  var bump = function () { depth = depth + 1; return depth; };
+  var label = function (s) { seen = seen + s; return seen.length; };
+  var a = node.a, b = node.b;
+  if (a > 0) add(a); else add(-a);
+  if (b > 0) add(b * 2); else add(b);
+  if (mode === 1) { bump(); if (depth > 3) add(depth); label('x'); }
+  else if (mode === 2) { label('yy'); add(seen.length); bump(); bump(); }
+  var x = 0, y = 1, z = 2;
+  x = a + b; y = x * 2 + depth; z = y - count;
+  if (z > 100) { z = z % 97; } else { z = z + 3; }
+  x = x + z; y = y + x; z = z + y;
+  if (x & 1) { y = y + 1; } else { y = y - 1; }
+  x = x + y + z + total + depth;
+  y = x * 3 - z; z = y % 1009 + x % 13; x = x - y + z * 2;
+  if (y & 2) { x = x + 7; } else { x = x - 5; }
+  if (z > 50) { y = y - z; } else { y = y + z; }
+  x = x + y * 2 - z; y = y - x % 31; z = z + x - y;
+  if (count > 2) { x = x - count; } else { x = x + count; }
+  if (seen.length > 1) { x = x + seen.length; }
+  y = add(1) + bump() + label('z');
+  return x + y + z + total + depth + count;
+}
+function* drive(n) {
+  var t = 0;
+  for (var i = 0; i < n; i++) t += check({ a: i % 7 - 3, b: i % 5 }, i % 4, i % 3);
+  yield t;
+}
+drive(1000).next().value;";
+    let m = cloison::js::compile(src).unwrap();
+    let mut plain = Vm::new();
+    plain.set_tier_back_edges(i64::MAX);
+    let want = display(plain.run(&m).unwrap(), &plain);
+    let mut vm = Vm::new();
+    vm.set_tier_back_edges(1);
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), want);
+    let st = vm.jit_stats("check").expect("check has no JIT state");
+    assert!(st.compilations > 0, "{st:?}");
+}

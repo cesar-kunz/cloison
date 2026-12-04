@@ -8573,7 +8573,9 @@ impl Vm {
                     _ if !self.realms.is_empty() => 0,
                     _ if only_interpreted || huge => i32::MAX,
                     _ if scan.intrinsic && (scan.has_loop || scan.ops < INTRINSIC_ENTRY_SIZE) => i32::MAX,
-                    _ if f.captures && scan.ops > CAPTURING_ENTRY_SIZE => i32::MAX,
+                    _ if f.captures && scan.ops > CAPTURING_ENTRY_SIZE => {
+                        self.tier_calls.saturating_mul(CAPTURING_ENTRY_CALLS)
+                    }
                     (true, _) => self.tier_calls,
                     (false, true) => self.tier_calls.saturating_mul(LOOP_FREE_CALLS),
                     // (One whose registers closures capture isn't inlined:
@@ -9611,14 +9613,24 @@ const INTRINSIC_ENTRY_SIZE: usize = 500;
 const ENTRY_COMPILE_SIZE: usize = 64;
 
 /// A function whose registers its closures capture and of more
-/// instructions than this: calls never enter compiled code (its loops
-/// may). Its compiled code costs more (captured registers in memory,
-/// nothing hoisted), and such a function is mostly a driver making
-/// closures: TypeScript's checkers (100 to 4,000 instructions), each
-/// called a few thousand times, compiled ~10 times each and ran compiled
-/// hardly at all; EarleyBoyer's hot ones (`loop2`, `deriv_trees`) have
-/// fewer than 100.
+/// instructions than this counts down [`CAPTURING_ENTRY_CALLS`] times the
+/// usual calls before its calls from the interpreter enter compiled code
+/// (its loops tier up as any function's, and a compiled caller binds it
+/// only once the countdown ran out, see `Lowering::direct_target`). Such a
+/// function is mostly a driver making closures, called a few thousand
+/// times in all, and its compiled code costs more (captured registers in
+/// memory, nothing hoisted): compiling it after the usual countdown cost
+/// more than it saved (TiddlyWiki +0.8% instructions). EarleyBoyer's hot
+/// ones (`loop2`, `deriv_trees`) have fewer than 100.
 const CAPTURING_ENTRY_SIZE: usize = 100;
+
+/// See [`CAPTURING_ENTRY_SIZE`]: 5,000 calls at the usual `tier_calls`
+/// (10). Measured (instructions, against calls from the interpreter never
+/// entering, as before 2026-12-05): Octane's TypeScript -2.4% after the
+/// usual countdown (10 calls, 50 without a loop), -2.6% after 2,000 calls,
+/// -3.1% after 5,000, -0.6% after 20,000; the web apps within their noise
+/// (±0.5%) from 2,000 calls on.
+const CAPTURING_ENTRY_CALLS: i32 = 500;
 
 /// Instructions past which a function never tiers up, neither at its
 /// calls nor at its loops: the JIT lowers the whole function to compile

@@ -6234,15 +6234,19 @@ fn lazy_writes(vm: *mut crate::vm::Vm, code: *const crate::vm::Code) -> Option<R
 /// jump target) and nothing else names it but instructions reading it: a
 /// `var c1 = 52845` that is never assigned again (PdfJS's `decrypt`, whose
 /// constants took a register slot and a load in its loop). Not `this`, a
-/// parameter or a register closures capture, nor in a generator or an
-/// async function (whose frames are restored as they were).
+/// parameter or a register closures capture, nor one the function may
+/// read before writing it (`Caches::entry_live`: `undefined` there, in a
+/// `var x; if (…) return x; x = 1;`, and what a self tail call compiled
+/// as a jump stores), nor in a generator or an async function (whose
+/// frames are restored as they were).
 fn smi_registers(
     vm: *mut crate::vm::Vm,
     code: *const crate::vm::Code,
     insns: &[Insn],
     is_target: &[bool],
 ) -> Rc<Vec<Option<i32>>> {
-    if let Some(v) = unsafe { (*vm).jit_caches.smis.get(&code) } {
+    let caches = unsafe { &mut (*vm).jit_caches };
+    if let Some(v) = caches.smis.get(&code) {
         return v.clone();
     }
     let c = code.live();
@@ -6254,6 +6258,12 @@ fn smi_registers(
     }
     for (r, cap) in captured_regs(code).into_iter().enumerate() {
         if cap && r < n {
+            val[r] = None;
+        }
+    }
+    let live = caches.entry_live(code);
+    for (r, &l) in live.iter().enumerate().take(n) {
+        if l {
             val[r] = None;
         }
     }
@@ -6289,7 +6299,7 @@ fn smi_registers(
     }
     let out: Vec<Option<i32>> = if ok { val.into_iter().map(Option::flatten).collect() } else { vec![None; n] };
     let out = Rc::new(out);
-    unsafe { (*vm).jit_caches.smis.insert(code, out.clone()) };
+    caches.smis.insert(code, out.clone());
     out
 }
 

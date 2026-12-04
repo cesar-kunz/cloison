@@ -3910,7 +3910,7 @@ fn exact_transition(s: u64, name: Atom) -> Option<Prop> {
     use crate::object::{ACCESSOR, Class, READ_ONLY};
     let vm = unsafe { &*crate::interp::current_vm() };
     let shape = unsafe { &*(s as *const Shape) };
-    if shape.class != Class::Plain || shape.unique || vm.proxies_exist || shape.lookup(name).is_some() {
+    if shape.class != Class::Plain || shape.unique || vm.proxy_protos || shape.lookup(name).is_some() {
         return None;
     }
     let new = vm.find_transition(shape, name, 0)?;

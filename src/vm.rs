@@ -1260,6 +1260,12 @@ pub struct Vm {
     /// A proxy has been made: property operations look for them on
     /// prototype chains (see `proxy`).
     pub(crate) proxies_exist: bool,
+    /// A proxy has been made a prototype (`make_prototype`): until then
+    /// no prototype chain has one past its first object, and an object
+    /// that isn't a proxy has none on its chain (`proxy::chain_has_proxy`,
+    /// the megamorphic tables). The bundlers' `require` proxy, made by
+    /// every web app as it starts, is never one.
+    pub(crate) proxy_protos: bool,
     /// Where `function_shape` keeps `prototype`.
     pub(crate) function_prototype_loc: i32,
     /// The codes of callable proxies (a non-constructor's, a
@@ -2004,6 +2010,7 @@ impl Vm {
             checked_length_views: false,
             typed_protos_crossed: false,
             proxies_exist: false,
+            proxy_protos: false,
             function_prototype_loc: 0,
             proxy_codes: [std::ptr::null(); 3],
             weak_tables: Vec::new(),
@@ -3301,6 +3308,13 @@ impl Vm {
             self.protect_indices();
             self.to_primitive_defined = true;
             self.has_instance_defined = true;
+            // (What was cached of chains with no proxy may not hold of
+            // those that now reach one: the interpreter's caches look again,
+            // and compiled code goes.)
+            if !self.proxy_protos {
+                self.proxy_protos = true;
+                self.prototypes_changed();
+            }
         } else {
             self.protect_prototype_indices(o);
         }
@@ -4137,7 +4151,7 @@ impl Vm {
     /// object (not a prototype, nor the global object), in place or by a
     /// transition `old` made the new shape by.
     pub(crate) fn mega_store_note(&mut self, o: Value, old: *const Shape, name: Atom) {
-        if !o.is_cell() || self.proxies_exist || !self.realms.is_empty() {
+        if !o.is_cell() || self.proxy_protos || !self.realms.is_empty() {
             return;
         }
         let o = Obj::of(o);
@@ -4198,7 +4212,7 @@ impl Vm {
     /// is what `Vm::get` reads (not a proxy's, a typed array's, a
     /// `length`, an accessor, another realm's).
     pub(crate) fn mega_note(&mut self, o: Value, name: Atom) {
-        if !o.is_cell() || name == self.a_length || self.proxies_exist || !self.realms.is_empty() {
+        if !o.is_cell() || name == self.a_length || self.proxy_protos || !self.realms.is_empty() {
             return;
         }
         let o = Obj::of(o);

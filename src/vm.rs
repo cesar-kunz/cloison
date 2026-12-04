@@ -9492,7 +9492,7 @@ struct Scan {
     /// the exit). Such a function runs interpreted.
     mapped_arguments: bool,
     /// Whether its prologue has an instruction compiled code exits at:
-    /// `CreateRest` or `LdaNewTarget`, emitted there only, so
+    /// `CreateRest`, emitted there only, so
     /// run at every call. Such a function runs interpreted, as before
     /// #241: its calls would leave compiled code at once, and with its
     /// calls interpreted, its loops entered compiled at each call cost
@@ -9549,7 +9549,7 @@ impl Scan {
             }
             s.has_loop |= op.is_loop();
             s.mapped_arguments |= op == crate::bytecode::Op::CreateMappedArguments;
-            s.prologue_exits |= matches!(op, crate::bytecode::Op::CreateRest | crate::bytecode::Op::LdaNewTarget);
+            s.prologue_exits |= op == crate::bytecode::Op::CreateRest;
             s.intrinsic |= op == crate::bytecode::Op::Intrinsic;
             // These bytecodes all currently make compiled code exit.  A
             // normal interpreter entry and an OSR entry have a complete
@@ -9560,7 +9560,6 @@ impl Scan {
                 op,
                 crate::bytecode::Op::CreateRest
                     | crate::bytecode::Op::CloseUpvalue
-                    | crate::bytecode::Op::LdaNewTarget
                     | crate::bytecode::Op::InitialYield
                     | crate::bytecode::Op::CreateMappedArguments
                     | crate::bytecode::Op::AsyncStart

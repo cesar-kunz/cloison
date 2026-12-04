@@ -6363,11 +6363,17 @@ pub(crate) unsafe fn call_from_jit(
         // `place_direct_frames`): the arguments may be in the registers
         // written below. Past the parameters (a callee declaring fewer
         // than the call passes: its rest, its `arguments`), or shifted
-        // (`f.call(that, …)`), they are copied aside first. (Copied after
-        // the allocations above.)
+        // (`f.call(that, …)`), they are copied aside first. So are those of
+        // a callee passing its arguments on (`g.apply(this, arguments)`),
+        // which reads them when it calls, after its body may have
+        // assigned its parameters' registers (unmapped `arguments` keeps
+        // the values passed). (Copied after the allocations above.)
         let past: Vec<Value>;
         let (lo, hi) = (args.cast_const(), args.add(argc).cast_const());
-        if (argc > k || args != new.add(1)) && lo < new.add(n).cast_const() && hi > new.cast_const() {
+        if (argc > k || args != new.add(1) || callee.live().forwards_args)
+            && lo < new.add(n).cast_const()
+            && hi > new.cast_const()
+        {
             past = std::slice::from_raw_parts(args, argc).to_vec();
             args = past.as_ptr().cast_mut();
         }

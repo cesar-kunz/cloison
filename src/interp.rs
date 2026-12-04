@@ -6093,8 +6093,11 @@ fn enter_compiled(regs: *mut Value) -> Entered {
             let mut spread = Vec::new();
             let args = frame_args(vm, regs, &mut spread);
             let outer = std::mem::replace(&mut vm.pending_args, args);
+            let held = vm.held_args.len();
+            hold_args(vm, args.0, args.1, outer.0);
             set_header(regs, RET_PC, std::ptr::null::<u8>());
             let v = run_in_realm(vm, code, regs, Resume { regs, pc: code.bytecode.as_ptr(), acc: Value::UNDEFINED });
+            vm.held_args.truncate(held);
             vm.pending_args = outer;
             return if v == Value::EMPTY { done(ENTER_ERROR, v) } else { done(ENTER_RETURNED, v) };
         }
@@ -6355,8 +6358,20 @@ pub(crate) unsafe fn call_from_jit(
         // see `active_frame_of`.)
         write_frame_header(vm, new, callee, std::ptr::null(), std::ptr::null_mut(), flags);
         set_header(new, FUNC, fo);
-        *new = this;
         let k = argc.min(callee.live().nparams as usize);
+        // A direct call site's window is its callee's frame (see
+        // `place_direct_frames`): the arguments may be in the registers
+        // written below. Past the parameters (a callee declaring fewer
+        // than the call passes: its rest, its `arguments`), or shifted
+        // (`f.call(that, …)`), they are copied aside first. (Copied after
+        // the allocations above.)
+        let past: Vec<Value>;
+        let (lo, hi) = (args.cast_const(), args.add(argc).cast_const());
+        if (argc > k || args != new.add(1)) && lo < new.add(n).cast_const() && hi > new.cast_const() {
+            past = std::slice::from_raw_parts(args, argc).to_vec();
+            args = past.as_ptr().cast_mut();
+        }
+        *new = this;
         for i in 0..k {
             *new.add(1 + i) = *args.add(i);
         }
@@ -6365,9 +6380,30 @@ pub(crate) unsafe fn call_from_jit(
         }
         // For a `CreateArguments` (the frame has no call instruction).
         let outer = std::mem::replace(&mut vm.pending_args, (args, argc));
+        // Arguments out of the VM stack (the copy above, `apply`'s list)
+        // are roots till the callee returns, before anything collects:
+        // `pending_args` is one only until a call the callee makes
+        // replaces it, and the callee may read them after (passing its
+        // arguments on). (Not the outer call's own, rooted already.)
+        // (Taken out again as the call returns, or by the run's
+        // `RunState` as it unwinds.)
+        let held = vm.held_args.len();
+        hold_args(vm, args, argc, outer.0);
         let v = run_new_frame(vm, callee, new, flags);
+        vm.held_args.truncate(held);
         vm.pending_args = outer;
         v
+    }
+}
+
+/// For [`call_from_jit`]: `argc` arguments at `args` held in
+/// `Vm::held_args`, unless they lie in the VM stack, which the collector
+/// scans, or are `outer`, the outer call's.
+fn hold_args(vm: &mut Vm, args: *const Value, argc: usize, outer: *const Value) {
+    let a = args as usize;
+    let on_stack = (vm.stack.as_ptr() as usize..vm.stack_end as usize).contains(&a);
+    if argc != 0 && !on_stack && args != outer {
+        vm.held_args.push((args, argc));
     }
 }
 

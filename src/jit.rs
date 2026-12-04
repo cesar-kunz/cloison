@@ -4963,8 +4963,9 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         let any = TypeState::any(st.regs.len());
         let no = Spec { widened: Some(&HashSet::default()), ..*spec };
         let mut sel = select_types(insn, i, &any, &no);
-        // Generic code knows no shapes.
-        if matches!(sel.case, "nc" | "na") {
+        // Generic code knows no shapes, and keeps `acc` boxed: no typed
+        // array's element (a key checked to be an int32 gives it unboxed).
+        if matches!(sel.case, "nc" | "na") || sel.base == "tget" {
             return Sel::new("bail", "", any);
         }
         let (base, case) = (sel.base, sel.case);
@@ -5926,9 +5927,17 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             return Sel { ops: Some((0, table, 0)), ..Sel::new("str_get", if st.acc == I32 { "i" } else { "" }, out) };
         }
         Op::GetKeyed => {
-            let ix = st.acc == I32;
-            let pick = |plain: &'static str, i: &'static str| if ix { i } else { plain };
             let prop = spec.props.get(i).copied().unwrap_or(Prop::None);
+            // A typed array's element at a key not known to be a number:
+            // the key checked to be an int32 (the check exits before the
+            // instruction; past `MAX_PROPERTY_EXITS` exits there the site
+            // goes through the runtime), then as at an int32 key. (BeepBox's
+            // limiter read its `Float32Array`s at a loop-carried index the
+            // runtime gave, `Math.min`'s: through `get_keyed_rt`, every
+            // element through the runtime.)
+            let key_check = matches!(prop, Prop::Typed { .. }) && st.acc == Any && !widened.contains(&i);
+            let ix = st.acc == I32 || key_check;
+            let pick = |plain: &'static str, i: &'static str| if ix { i } else { plain };
             // A typed array's or buffer's elements are bytes: the generic
             // stencil, through the runtime.
             let bytes = reg.shape().is_some_and(|s| unsafe {
@@ -6011,7 +6020,8 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                     (true, false, true) => CHECKED_FKD[k],
                 };
                 out.acc = ty;
-                return Sel { ops: Some((typed_class_kind(kind), 0, 0)), ..Sel::new("tget", case, out) };
+                let check = key_check.then_some(("check_acc_int", 0, 0));
+                return Sel { ops: Some((typed_class_kind(kind), 0, 0)), check, ..Sel::new("tget", case, out) };
             }
             // (A site that gave up on the stencils, but with an int32 key
             // into a receiver of known shape whose elements are values (not

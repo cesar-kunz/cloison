@@ -1416,6 +1416,12 @@ pub struct Vm {
     /// find them by).
     // gc: root mark_roots, each_root_slot
     pub(crate) pending_args: (*const Value, usize),
+    /// Arguments the runtime copied out of the VM stack for a call it
+    /// makes (`interp::call_from_jit`), held until the call returns:
+    /// `pending_args` points at them only until a call the callee makes
+    /// replaces it, and `f.apply(x, arguments)` reads them after.
+    // gc: root mark_roots, each_root_slot
+    pub(crate) held_args: Vec<(*const Value, usize)>,
     /// The VM stack's free top while runtime code that may call a
     /// function runs (null elsewhere): see `interp::call_function`.
     // gc: rust (the VM stack's free top)
@@ -2040,6 +2046,7 @@ impl Vm {
             function_call_fn: std::ptr::null_mut(),
             function_apply: std::ptr::null(),
             pending_args: (std::ptr::null(), 0),
+            held_args: Vec::new(),
             native_top: std::ptr::null_mut(),
             constructing: false,
             callee: std::ptr::null_mut(),
@@ -11170,6 +11177,7 @@ struct RunState {
     native_limit: usize,
     unmovable: u32,
     handles: usize,
+    held_args: usize,
     eval_depth: usize,
     realm: u32,
     held: (usize, bool, u64),
@@ -11200,6 +11208,7 @@ impl RunState {
             native_limit: saved.1,
             unmovable: saved.2,
             handles: saved.3,
+            held_args: vm.held_args.len(),
             eval_depth: saved.4,
             realm: saved.5,
             held,
@@ -11246,6 +11255,7 @@ impl Drop for RunState {
         vm.native_top = self.native_top;
         vm.unmovable = self.unmovable;
         vm.handles.truncate(self.handles);
+        vm.held_args.truncate(self.held_args);
         vm.kept_alive.clear();
         vm.native_limit = self.native_limit;
         if self.outer {

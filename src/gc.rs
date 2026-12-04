@@ -3750,6 +3750,11 @@ impl Vm {
                     m.exact((*args.add(i)).to_bits() as usize);
                 }
             }
+            for &(args, n) in &self.held_args {
+                for i in 0..n {
+                    m.exact((*args.add(i)).to_bits() as usize);
+                }
+            }
             // The VM's own references.
             for v in self.named_roots() {
                 m.value(v);
@@ -5074,6 +5079,11 @@ impl Vm {
             }
             let (args, n) = self.pending_args;
             if !args.is_null() {
+                for i in 0..n {
+                    f(Root::Value(args.add(i).cast_mut()));
+                }
+            }
+            for &(args, n) in &self.held_args {
                 for i in 0..n {
                     f(Root::Value(args.add(i).cast_mut()));
                 }

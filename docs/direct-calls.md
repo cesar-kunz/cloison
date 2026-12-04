@@ -171,10 +171,11 @@ that claimed the site gets a copy of its own (`CallSite::fork`, kept in
 `Lowering::emit_call` asks `direct_target`. A call is direct when its
 cached callee is a bytecode function and:
 
-- it isn't kept interpreted (`Code::interpreted`): exception handlers,
-  generators, async functions, a mapped `arguments`, a prologue that
-  exits, and the bytecodes that need a full interpreter frame
-  (`Scan::needs_frame`) keep a function out;
+- it isn't kept interpreted (`Code::interpreted`), except when that is
+  only for its exception handlers (`Code::catches_only`, see
+  [Exceptions](#exceptions)). Generators, async functions, a mapped
+  `arguments`, a prologue that exits, and the bytecodes that need a full
+  interpreter frame (`Scan::needs_frame`) keep a function out;
 - it doesn't read its arguments through its frame (`arguments`, a
   forwarding `apply`: `frame_args`);
 - `this` isn't a possibly `null` or `undefined` value that a sloppy
@@ -342,9 +343,12 @@ closes its upvalues and returns `EMPTY`, the caller exits after the
 call, and so on up to the nearest frame the interpreter runs, which
 unwinds.
 
-A function with handlers (a `try`, a `for … of` or an array pattern
-that may close its iterator) is kept interpreted, so it is called
-through the runtime, and a call inside a `try` is never a self tail
+A callee with handlers (a `try`, a `for … of` or array pattern that may
+close its iterator: `Code::catches_only`) is called directly too. Its
+error exit writes the frame as any exit does, and `direct_exit` unwinds
+from where its code left, in the interpreter, its handlers included
+(`interp::drive_from`). That exit doesn't count against the site. Such
+a callee is never inlined, and a call inside a `try` is never a self tail
 call.
 
 ### The collector
@@ -439,7 +443,7 @@ Measured effects, by commit:
 - `src/interp.rs`: the frame header (`HEADER`, `FLAGS`, `FUNC`,
   `set_frame_func`, `write_frame_header`), `call_from_jit` (the runtime
   path), `NATIVE_STACK`, `native_stack_low`, `drive`, `drive_from`.
-- `src/vm.rs`: `Code::interpreted`,
+- `src/vm.rs`: `Code::interpreted`, `Code::catches_only`,
   `Code::uses_callee`, `Code::closures_made`, set when a module loads;
   `Vm::native_limit`, `Vm::redo_call`, `Vm::rely_through`.
 - `stencils/stencils.rs`: the stencils below.

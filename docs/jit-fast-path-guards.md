@@ -141,6 +141,21 @@ code. Another realm's builtin is another object.
 | `Math.sqrt` (6), `max`/`min` of two (8, 9) | `math_sqrt*`, `math_max*`, `math_min*` | numbers; a non-number exits (its conversion may run code) | NaN and ±0 handled. |
 | `Math.pow` (7) | `math_pow*` | | Always `math::pow`, the builtin's and `**`'s. |
 
+## Iteration
+
+`IteratorOpen`, `IteratorNext`, and the iterator closes are runtime calls
+from compiled code (`Insn::rt_intrinsic`), as are the intrinsics that read
+only their arguments (`intrinsics::runs_compiled`). The lowering treats
+each as a call: arguments spilled, shapes widened, the epoch checked
+after it, an exit on an error. The iterator's state (`[iterated, index]`)
+stays in memory, typed `Any`. Each stencil first tries the step itself:
+
+| Stencil | Checks | Why the rest is safe |
+|---|---|---|
+| `iter_open` | the VM's `IterGuard.fast`; the object's shape family is `IterGuard.family`, the current realm's plain arrays' (`Array.prototype` the prototype, no own property): index 0 | `IterGuard` is set by `symbol::protector` only while arrays iterate by the builtins and no iterator prototype has `return` (`ITER_ARRAY`, `ITER_NO_RETURN`; a proxy on a chain clears both), and cleared when the prototype epoch moves or the realm changes. An own `Symbol.iterator` changes the shape out of the family. |
+| `iter_next` | an array (class with `FAR` clear); an int32 index below `elems_len`; no hole: the element, the index stepped | The builtin `next` was taken at the open, as the interpreter steps it. An index past the elements (the end), a hole (an inherited element) or anything else goes through the runtime. |
+| `iter_close` | a done state (`undefined`), or an array while `IterGuard.fast`: nothing to do | No iterator prototype has `return` then. Anything else through the runtime. |
+
 ## Calls and `this`
 
 - **`this` of a sloppy callee that reads it** (`Lowering::boxes_this`):
@@ -162,14 +177,17 @@ code. Another realm's builtin is another object.
 - **`f.call(that, …)`**: a guard on `Function.prototype.call` (unless
   proven), the window shifted.
 - **Direct calls** (`direct_target`): bytecode functions not kept
-  interpreted (`Code::interpreted`: exception handlers among the
-  reasons). Not a function reading its arguments from its frame's header
+  interpreted (`Code::interpreted`), or kept so only for their exception
+  handlers (`Code::catches_only`): an exception there exits the callee's
+  code, its frame written as by any exit, and unwinds in the interpreter
+  from where it left, its handlers included (`direct_exit`, `drive_from`).
+  Not a function reading its arguments from its frame's header
   (`frame_args`), nor `new` of a non-constructor (the runtime throws). A
   callee whose frame doesn't fit past the caller's registers (256) is
   called through the runtime.
 - **Inlining** (`inline_target`, `inlinable`): bytecode functions not
   interpreted (no handlers, rest, `new.target`, `CloseUpvalue`, tail
-  calls, an intrinsic or iterator operation not on an error's path, mapped
+  calls, an intrinsic that exits not on an error's path, mapped
   `arguments`, generators, async, lazy), no captures, not passing their
   arguments on (but to a method of `this`), not a closure with upvalues
   made by a frame being inlined; guarded on the function or, by code, any

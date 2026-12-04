@@ -125,6 +125,7 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("decorated_init", crate::decorators::decorated_init),
     ("decorated_extra", crate::decorators::decorated_extra),
     ("decorated_get", crate::decorators::decorated_get),
+    ("super_call_n", super_call_n),
 ];
 
 /// `using x = v` (`[state, v, async]`): `v` added to the statement list's
@@ -205,6 +206,7 @@ pub(crate) fn runs_compiled(id: u8) -> bool {
                 | "define_method"
                 | "class_call_check"
                 | "super_call"
+                | "super_call_n"
                 | "derived_return"
                 | "get_iterator"
                 | "iterator_step"
@@ -921,6 +923,24 @@ fn super_call(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     // take: given at once to the construction, which roots its arguments.
     let args = elements(vm, a[2])?.take();
     let r = construct_with(vm, parent, &args, nt)?;
+    if this != Value::HOLE {
+        return Err(Error::reference_error("Super constructor may only be called once"));
+    }
+    Ok(r)
+}
+
+/// `super(a, b, …)` with its arguments in registers (none spread):
+/// `[parent, new.target, this, a, b, …]`, as [`super_call`]'s.
+fn super_call_n(vm: &mut Vm, a: &[Value]) -> Result<Value> {
+    let (parent, nt, this) = (a[0], a[1], a[2]);
+    if !is_constructor(parent) {
+        return Err(Error::type_error(format!(
+            "Super constructor {} of anonymous class is not a constructor",
+            crate::vm::shown(parent)
+        )));
+    }
+    // (The arguments in the caller's registers, on the VM stack.)
+    let r = construct_with(vm, parent, &a[3..], nt)?;
     if this != Value::HOLE {
         return Err(Error::reference_error("Super constructor may only be called once"));
     }

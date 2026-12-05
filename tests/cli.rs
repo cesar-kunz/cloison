@@ -1137,15 +1137,16 @@ fn async_function_variables_live_across_awaits() {
     prints_in_both_modes("async-registers", src, &[], "10/10/01234 RangeError:awaited:awaited 90000");
 }
 
-/// A native compiled inline (`Math.abs`) leaves on a cell argument, whose
-/// conversion may run code. With its callee proven (no guard before it),
-/// such exits were counted to the argument's load before the call, as a
-/// check: the site was never given up, and left again at each lowering,
-/// then at each entry once the function was out of compilations (every
-/// call here). Counted to the native, a few exits give it up.
+/// A native compiled inline (`Math.abs`) or called directly (`Math.floor`)
+/// leaves on a cell argument, whose conversion may run code. With its
+/// callee proven (no guard before it), such exits were counted to the
+/// argument's load before the call, as a check: the site was never given
+/// up, and left again at each lowering, then at each entry once the
+/// function was out of compilations (every call here). Counted to the
+/// native, a few exits give it up.
 #[test]
 fn an_inlined_native_leaving_on_a_cell_is_given_up() {
-    for native in ["abs"] {
+    for native in ["floor", "abs"] {
         let src = format!(
             "var src = [];\n\
              for (var i = 0; i < 1000; i++) src.push(i % 100 == 0 ? '3.5' : i * 0.5);\n\

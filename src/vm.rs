@@ -8610,7 +8610,13 @@ impl Vm {
                 } else {
                     i32::MAX
                 };
-                let loop_budget = if !only_interpreted && !huge { self.frame_budget } else { i64::MAX };
+                // (A generator's or an async function's loops tier up as
+                // any function's: the frame a resume builds is an
+                // interpreter frame on the VM stack, and compiled code
+                // leaves at a `yield` or an `await`, for the interpreter to
+                // suspend it. Not its calls, nor with a mapped `arguments`.)
+                let osr = !only_interpreted || matches!(f.kind, 4..=6) && !scan.mapped_arguments && f.lazy.is_none();
+                let loop_budget = if osr && !huge { self.frame_budget } else { i64::MAX };
                 if let Some(into) = into.filter(|_| i == 0) {
                     // The stub's runtime state stays (its constructor's
                     // slack tracking, its liveness): it has never run.

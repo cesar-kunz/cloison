@@ -19087,6 +19087,20 @@ impl JitFunction {
             }
             return (frame, exit_pc);
         }
+        // A generator's or an async function's suspension (`yield`,
+        // `await`, its start): the way out of its loops' code, for the
+        // interpreter to suspend the frame, not a deopt. Nothing to lower
+        // again, and no bail toward giving the entry up: after three
+        // calls of a generator looping then yielding, its loop was
+        // entered compiled no more.
+        if !after_call
+            && !hoisted
+            && snap
+                .exit_at(frame, exit_pc)
+                .is_some_and(|k| matches!(snap.insns[k].op, Op::Yield | Op::InitialYield | Op::AsyncStart))
+        {
+            return (frame, exit_pc);
+        }
         let vm = self.vm.as_mut().unwrap();
         // The call is the last one before the instruction an after-call
         // exit resumes at whose exits resume there (a polymorphic call's
@@ -19766,7 +19780,10 @@ fn count_entry(code: &crate::vm::Code, pc: usize, r: &VmRun) {
 /// reached the compiled calls' native stack limit sooner, interpreted
 /// past it.
 unsafe fn vm_run_(vm: &mut crate::vm::Vm, code: &crate::vm::Code, regs: *mut Value, pc: usize, acc: Value) -> VmRun {
-    if pc == 0 && interp::native_stack_low(vm) || !vm.realms.is_empty() {
+    // (A generator's or an async function's start isn't entered: its code
+    // would leave at once, at `InitialYield` or `AsyncStart`. Only its
+    // loops are.)
+    if pc == 0 && (matches!(code.kind, 4..=6) || interp::native_stack_low(vm)) || !vm.realms.is_empty() {
         return VmRun::Interpret;
     }
     unsafe { vm_run_from(vm, code, regs, pc, acc, None) }

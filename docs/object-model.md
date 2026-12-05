@@ -162,6 +162,15 @@ any other prototype, such as a class being set up, bumps `proto_epoch`
 alone (`Vm::prototype_reshaped`). A prototype moving to a new shape
 carries its `proto_relied` mark along (`set_shape`).
 
+A proxy is an object whose shape has no properties and a null
+prototype; its traps answer instead. Until one is made a prototype
+(`Vm::proxy_protos`, set by `make_prototype`), only a receiver itself can
+be a proxy: no chain has one past its first object, so a walk of the
+chain (`proxy::chain_has_proxy`, the megamorphic tables below) needs no
+proxy check, however many proxies exist. Setting the flag bumps both
+prototype epochs and drops compiled code, so every chain cached before is
+looked up again.
+
 A prototype with an indexed accessor or a read-only element, or a proxy
 as a prototype, sets `Vm::indices_protected` (`protect_indices`): from
 then on a store adding an element looks up the chain, and compiled code
@@ -357,6 +366,65 @@ lookup. Global loads use way 0 only, with the global object's shape.
   the tables compiled code probes inline at sites given up on as
   megamorphic (`Vm::megamorphic`; the `get_named_rt` and `set_named_rt`
   stencils), filled by `mega_note` and `mega_store_note`.
+
+`Vm::megas` and `Vm::mega_stores` are each 1 + 2048 entries long
+(`layout::MEGAS`): entry 0 holds the address of `Vm::proto_epoch`, which
+the stencils load next to the entry they probe, and the others are
+indexed by the top bits of (shape ^ name << 32) times a Fibonacci
+constant (`mega_index`), so that every bit of the shape's address
+reaches the index. `Vm::megas` is direct-mapped. `Vm::mega_stores` is
+two-way: a store entry also goes in its neighbour (`mega_pair`, the
+index's low bit flipped) when a new entry takes its place, and the
+stencils probe both.
+
+A load entry (`MegaEntry`) holds the receiver's shape and the name's
+atom, then one of three answers:
+
+- an own data property: `addr` 0, and `off` the slot's byte offset in the
+  object, or `!off` bytes into its out-of-line slots; the shape alone
+  guards it;
+- a prototype's data property: `addr` the holder's slot, valid while
+  `proto_epoch` is the entry's `epoch` (a prototype that moves, or whose
+  shape changes, moves the epoch or clears the table: `forget_lookups`);
+- a property the receiver lacks: `addr` a static `undefined` (`ABSENT`),
+  read as a prototype's slot is, under the same epoch. A property added
+  to the receiver changes its shape; one added to a prototype moves the
+  epoch. `name` (a function's has no slot), names that may be numeric (by
+  their first character, `maybe_numeric`: a typed array on the chain
+  answers for those) and a proxy receiver (its trap) are never cached as
+  absent.
+
+A hit is a probe, a shape and name compare, the epoch's compare for a
+prototype's or an absent entry, and one load. `mega_note` fills an entry
+after the runtime did a load, from the lookup's answer: plain objects,
+and typed arrays for their named properties (they keep those in slots;
+`Vm::typed_named` leaves out `length`, a getter, and canonical numeric
+names, their elements). It leaves out accessors, dictionary shapes,
+`length`, other realms, and everything once a proxy has been made a
+prototype.
+
+The runtime's keyed loads (`rt_get_keyed`, behind a `GetKeyed` given up
+on) read a string key that keeps its atom (no index: `property_key`)
+through the same table, `Vm::mega_get` as the stencils' probe, before
+`Vm::get_keyed`. Keys there can outnumber the table: thousands of names,
+mostly absent, tested on a few shapes. So a keyed miss notes its entry
+only if that entry is empty or the same (shape, name) missed it last
+(`Vm::mega_misses`, a key per entry, `mega_note_keyed`): a key that
+recurs is cached on its second miss, while a stream of keys that would
+only evict each other, and named loads' entries, writes nothing and
+costs no second lookup.
+
+A store entry (`MegaStore`) holds the shape and the name, the slot's
+location, the field's type (`FieldType::encode`, or a shape) the value
+must fit, and for a transition the new shape and the epoch it was taken
+under (a prototype may have gained a setter or a read-only property of
+that name since), the out-of-line room checked when the store runs. An
+int32 stored into a field that holds doubles is converted and stored, out
+of the hot path, as the runtime would. Each entry has two ways: a new
+entry moves the one in its place to its neighbour (`mega_pair`).
+`mega_store_note` takes plain objects and typed arrays' named properties
+only, no prototypes, global object, constant fields or dictionaries, and
+nothing once a proxy has been made a prototype.
 
 The caches are the JIT's **type feedback**: the types of values at a
 function's entry say nothing of the shapes its loops will see, but the

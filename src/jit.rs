@@ -21730,6 +21730,30 @@ mod tests {
         assert_eq!(d >> 32, 1000);
     }
 
+    /// The stencils given an iterator descriptor read all its 64 bits (its
+    /// first register and `top` are above bit 47): on arm64, each part
+    /// `imm64`'s hole has in them is followed by its fourth (`imm64_full`),
+    /// else patching them fails, the first time a loop over an array is
+    /// compiled.
+    #[test]
+    fn iterator_descriptors_are_read_in_full() {
+        let guard = crate::layout::IterGuard { fast: 1, family: 0 };
+        let d = iter_desc(&guard, 0, 7, interp::HEADER + 14).expect("a top that fits");
+        assert_ne!(d >> 48, 0, "a descriptor past 48 bits");
+        let names = ["iter_open", "iter_close"];
+        let mut seen = 0;
+        for s in STENCILS.iter().filter(|s| names.iter().any(|n| s.name.starts_with(n))) {
+            seen += 1;
+            if cfg!(target_arch = "aarch64") {
+                for r in s.relocs.iter().filter(|r| r.1 == 268 && r.2 == Sym::HoleImm64) {
+                    let g3 = s.relocs.iter().any(|q| q.0 == r.0 + 4 && q.1 == 269 && q.2 == r.2);
+                    assert!(g3, "{}: the descriptor cut to 48 bits at {:#x}", s.name, r.0);
+                }
+            }
+        }
+        assert!(seen >= names.len(), "the iterator stencils");
+    }
+
     fn fnv1a(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
     }

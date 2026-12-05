@@ -721,8 +721,9 @@ fn imm64() -> u64 {
 }
 
 /// The 64-bit immediates when they hold any 64 bits: a `Value` (a folded
-/// constant, the word `guard_word` expects, a constant stored at an exit)
-/// or `mod_smi_i`'s multiplier. On arm64 a fourth `movk`.
+/// constant, the word `guard_word` expects, a constant stored at an exit),
+/// `mod_smi_i`'s multiplier or an iterator descriptor (`iter_desc_imm`).
+/// On arm64 a fourth `movk`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn imm64_full() -> u64 {
@@ -7662,10 +7663,19 @@ stencil_slow!("iter_next"; |s| {
 });
 
 /// The VM's `IterGuard` an `iter_open` or `iter_close` descriptor
-/// (`imm64`, `jit::iter_desc`) names in its bits 3 to 47.
+/// (`imm64`, `jit::iter_desc`) names in its bits 3 to 47. The descriptor
+/// has more above (the state's first register, `top`): read in full, on
+/// arm64 too, as the runtime gets it (`iter_desc_imm`).
 #[inline(always)]
 fn iter_guard() -> *const IterGuard {
-    (imm64() & 0x0000_FFFF_FFFF_FFF8) as *const IterGuard
+    (iter_desc_imm() & 0x0000_FFFF_FFFF_FFF8) as *const IterGuard
+}
+
+/// An `iter_open` or `iter_close` descriptor (`jit::iter_desc`): all 64
+/// bits, not an address (`imm64_full`).
+#[inline(always)]
+fn iter_desc_imm() -> u64 {
+    imm64_full()
 }
 
 // `IteratorOpen` of a plain array (one of the family the VM's `IterGuard`
@@ -7674,7 +7684,7 @@ fn iter_guard() -> *const IterGuard {
 // `symbol::fast_open`). Anything else through the runtime
 // (`cloison_rt_iter`), leaving after it as `rt_intrinsic` does.
 // target x86_64 iter_open: 14 now 15 the guard's address masked out of the descriptor (`movabs; and`, 1 more); ideal `mov rax, [r13+s]; test rax, (tag|2); jne; movabs rcx, guard; cmp qword [rcx], 0; je; mov rax, [rax]; mov rax, [rax+family]; cmp rax, [rcx+8]; jne; mov qword [r13+s+8], r14` then `mov r12, undefined` (judged 2026-12-03)
-// target aarch64 iter_open: 15 now 18 as x86-64, the guard's address in 3 (`movz; movk; movk`) and masked (`and`), the second register's address in an `add` (judged 2026-12-03)
+// target aarch64 iter_open: 15 now 19 as x86-64, the guard's address in 4 (`movz; movk; movk; movk`: the descriptor has more above bit 47) and masked (`and`), the second register's address in an `add` (judged 2026-12-05)
 stencil_slow!("iter_open"; |s| {
     let a = load_m(s.regs);
     let g = iter_guard();
@@ -7688,7 +7698,7 @@ stencil_slow!("iter_open"; |s| {
 }; |s| {
     // (Each stencil keeps its own helper: LLVM would merge these.)
     core::arch::asm!("/* iter_open */", options(nomem, nostack, preserves_flags));
-    let r = Value::from_bits(rt_call_at!(s, cloison_rt_iter, Value::from_bits(imm64()), Value::UNDEFINED));
+    let r = Value::from_bits(rt_call_at!(s, cloison_rt_iter, Value::from_bits(iter_desc_imm()), Value::UNDEFINED));
     s.acc = r;
     leave_after_call!(s, r);
     next!(s)
@@ -7699,7 +7709,7 @@ stencil_slow!("iter_open"; |s| {
 // iterator prototype has `return` (the VM's `IterGuard`). Anything else
 // through the runtime (`cloison_rt_iter`), as `iter_open`.
 // target x86_64 iter_close: 12 now 14 the guard's address masked out of the descriptor (`movabs; movabs; and`, 2 more); ideal `mov rax, [r13+s]; cmp rax, undefined; je done; test rax, (tag|2); jne; cmp byte [rax+class], ARRAY; jne; movabs rcx, guard; cmp qword [rcx], 0; je` then `mov r12, undefined` (judged 2026-12-03)
-// target aarch64 iter_close: 13 now 16 as x86-64, the guard's address in 3 and masked (judged 2026-12-03)
+// target aarch64 iter_close: 13 now 17 as x86-64, the guard's address in 4 (the descriptor's 64 bits) and masked (judged 2026-12-05)
 stencil_slow!("iter_close"; |s| {
     let a = load_m(s.regs);
     if a != Value::UNDEFINED && !(is_cell_g(s.tag, a) && (*cell(a)).class == class::ARRAY && (*iter_guard()).fast != 0) {
@@ -7709,7 +7719,7 @@ stencil_slow!("iter_close"; |s| {
     next!(s)
 }; |s| {
     core::arch::asm!("/* iter_close */", options(nomem, nostack, preserves_flags));
-    let r = Value::from_bits(rt_call_at!(s, cloison_rt_iter, Value::from_bits(imm64()), Value::UNDEFINED));
+    let r = Value::from_bits(rt_call_at!(s, cloison_rt_iter, Value::from_bits(iter_desc_imm()), Value::UNDEFINED));
     s.acc = r;
     leave_after_call!(s, r);
     next!(s)

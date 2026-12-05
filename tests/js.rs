@@ -13278,3 +13278,26 @@ drive(1000).next().value;";
     let st = vm.jit_stats("check").expect("check has no JIT state");
     assert!(st.compilations > 0, "{st:?}");
 }
+
+/// A compiled `super()` seeing a new `new.target` at each call (a class
+/// made anew each time, extending a compiled one) keeps none of them: each
+/// class's prototype (an array of 2,000 elements on it, 16 KB) dies with
+/// it. (Its site once pinned the root shape it made `this` with, keeping
+/// each prototype: over 450 MiB here.)
+#[test]
+fn compiled_super_keeps_no_new_target() {
+    let src = "class A { constructor(x) { this.x = x; } }
+class B extends A { constructor(x) { super(x); } }
+function mk(i) { return new B(i); }
+var n = 0;
+for (var i = 0; i < 20000; i++) n += mk(i).x;
+for (var i = 0; i < 30000; i++) {
+  var C = class extends B { constructor() { super(1); } };
+  C.prototype.big = new Array(2000).fill(i);
+  n += new C().x + mk(1).x;
+}
+n;";
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&cloison::js::compile(src).unwrap()).unwrap(), &vm), (199990000 + 60000).to_string());
+    assert!(vm.heap_allocated() < 128 << 20, "heap {} MiB", vm.heap_allocated() >> 20);
+}

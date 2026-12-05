@@ -259,6 +259,8 @@ pub(crate) const PATTERN_SKIP: u8 = const_id("pattern_skip");
 pub(crate) const ITERATOR_CLOSE: u8 = const_id("iterator_close");
 /// `iterator_close_quiet`'s id.
 pub(crate) const ITERATOR_CLOSE_QUIET: u8 = const_id("iterator_close_quiet");
+/// `super_call_n`'s id.
+pub(crate) const SUPER_CALL_N: u8 = const_id("super_call_n");
 /// `derived_this`'s id.
 pub(crate) const DERIVED_THIS_ID: u8 = const_id("derived_this");
 
@@ -372,6 +374,21 @@ pub(crate) fn construct_with(vm: &mut Vm, f: Value, args: &[Value], nt: Value) -
     }
 }
 
+/// The `this` a bytecode constructor `o` starts with for `new.target`
+/// `nt`: the hole for a derived class's (`super()` makes it), else an
+/// object of `nt`'s `prototype`.
+pub(crate) fn this_for(vm: &mut Vm, o: Obj, nt: Value) -> Result<Value> {
+    Ok(if o.code().live().kind == 3 {
+        Value::HOLE
+    } else if nt == object_value(o.ptr()) {
+        vm.construct_this(o)
+    } else {
+        let sc_proto = Scope::new(vm);
+        let proto = prototype_of_target(vm, nt)?.root(&sc_proto);
+        vm.mu().new_plain(proto.peek()).v()
+    })
+}
+
 /// [`construct_with`], `args` on the VM stack (or no cell moving).
 fn construct_with_on(vm: &mut Vm, f: Value, args: &[Value], nt: Value) -> Result<Value> {
     if f.is_cell() && Obj::of(f).class() == Class::Function {
@@ -380,16 +397,9 @@ fn construct_with_on(vm: &mut Vm, f: Value, args: &[Value], nt: Value) -> Result
         if !code.constructor() {
             return Err(Error::type_error(format!("{} is not a constructor", crate::vm::shown(f))));
         }
-        let this = if code.kind == 3 {
-            Value::HOLE
-        } else if nt == f {
-            vm.construct_this(o)
-        } else {
-            let sc_proto = Scope::new(vm);
-            let proto = prototype_of_target(vm, nt)?.root(&sc_proto);
-            vm.mu().new_plain(proto.peek()).v()
-        };
-        if code.uses_new_target {
+        let uses_new_target = code.uses_new_target;
+        let this = this_for(vm, o, nt)?;
+        if uses_new_target {
             vm.new_target = nt;
         }
         // take: only new_target is reset before its use.
@@ -471,14 +481,21 @@ fn prototype_of_target(vm: &mut Vm, nt: Value) -> Result<Fresh<'_>> {
     prototype_of_target_raw(vm, nt).map(Fresh::new)
 }
 
-fn prototype_of_target_raw(vm: &mut Vm, nt: Value) -> Result<Value> {
-    // A bytecode function's `prototype` (slot 0: a data property it can't
-    // lose, see `Vm::ctor_root`), read as is when an object.
-    if nt.is_cell() && Obj::of(nt).class() == Class::Function {
-        let p = Obj::of(nt).slot_value(crate::layout::slots_offset(Class::Function) as i32);
+/// A bytecode function's `prototype` if an object: its slot 0, a data
+/// property it can't lose (see `Vm::ctor_root`).
+pub(crate) fn function_prototype(f: Value) -> Option<Value> {
+    if f.is_cell() && Obj::of(f).class() == Class::Function {
+        let p = Obj::of(f).slot_value(crate::layout::slots_offset(Class::Function) as i32);
         if crate::props::is_object(p) {
-            return Ok(p);
+            return Some(p);
         }
+    }
+    None
+}
+
+fn prototype_of_target_raw(vm: &mut Vm, nt: Value) -> Result<Value> {
+    if let Some(p) = function_prototype(nt) {
+        return Ok(p);
     }
     let a = vm.a_prototype;
     let p = vm.get_atom_b(nt, a)?;
@@ -944,15 +961,20 @@ fn super_call(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 /// `super(a, b, …)` with its arguments in registers (none spread):
 /// `[parent, new.target, this, a, b, …]`, as [`super_call`]'s.
 fn super_call_n(vm: &mut Vm, a: &[Value]) -> Result<Value> {
-    let (parent, nt, this) = (a[0], a[1], a[2]);
+    super_construct(vm, a[0], a[1], a[2], &a[3..])
+}
+
+/// `super(…args)` of `parent` with `new.target` `nt`, `this` (the
+/// binding before the call) the hole unless bound already: the
+/// construction's result. `args` on the VM stack.
+pub(crate) fn super_construct(vm: &mut Vm, parent: Value, nt: Value, this: Value, args: &[Value]) -> Result<Value> {
     if !is_constructor(parent) {
         return Err(Error::type_error(format!(
             "Super constructor {} of anonymous class is not a constructor",
             crate::vm::shown(parent)
         )));
     }
-    // (The arguments in the caller's registers, on the VM stack.)
-    let r = construct_with(vm, parent, &a[3..], nt)?;
+    let r = construct_with(vm, parent, args, nt)?;
     if this != Value::HOLE {
         return Err(Error::reference_error("Super constructor may only be called once"));
     }

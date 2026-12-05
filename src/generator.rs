@@ -196,7 +196,7 @@ pub(crate) unsafe fn suspend(vm: &mut Vm, g: Value, regs: *mut Value, code: *con
 /// result (the one it yields, from a `yield*`: see [`yield_as_is`]).
 #[inline(always)]
 fn resume<'v>(vm: &'v mut Vm, g: Value, v: Value, mode: i32, what: &str) -> Result<Fresh<'v>> {
-    let (out, done) = resume_done(vm, g, v, mode, what)?;
+    let (out, done) = sync_resume_done(vm, g, v, mode, what)?;
     if !done
         && let Some(st) = state_of(g)
         && get(vm, st, AS_IS) == Value::TRUE
@@ -214,7 +214,7 @@ fn resume<'v>(vm: &'v mut Vm, g: Value, v: Value, mode: i32, what: &str) -> Resu
 /// result). `Generator.prototype.next`'s steps but its result object's,
 /// which a caller reading it back at once never lets code see.
 pub(crate) fn step(vm: &mut Vm, g: Value) -> Result<std::result::Result<Option<Value>, Value>> {
-    let (out, done) = resume_done(vm, g, Value::UNDEFINED, NEXT, "Generator.prototype.next")?;
+    let (out, done) = sync_resume_done(vm, g, Value::UNDEFINED, NEXT, "Generator.prototype.next")?;
     if done {
         return Ok(Ok(None));
     }
@@ -239,6 +239,16 @@ pub(crate) fn yield_as_is(vm: &mut Vm, g: Value, result: Value) -> Value {
         set(vm, st, AS_IS, Value::TRUE);
     }
     result
+}
+
+/// [`resume_done`] of a sync generator's `next`, `return` or `throw`
+/// (GeneratorValidate): an async generator, whose class is the same, is
+/// an incompatible receiver, not one to drive synchronously.
+fn sync_resume_done(vm: &mut Vm, g: Value, v: Value, mode: i32, what: &str) -> Result<(Value, bool)> {
+    if state_of(g).is_some_and(is_async_generator) {
+        return Err(Error::type_error(format!("{what} called on an incompatible receiver")));
+    }
+    resume_done(vm, g, v, mode, what)
 }
 
 /// [`resume`]'s value and whether the generator is done.

@@ -6896,7 +6896,100 @@ macro_rules! typed_location {
         });
         typed_store!($loc, "f32_f", 4, |s, e| *(e as *mut f32) = s.facc as f32);
         typed_store!($loc, "f64_f", 8, |s, e| *(e as *mut f64) = s.facc);
+        // target x86_64 tset_c8_f_g{}: 8 `cmp [rdi+12], r11d; jbe exit; mov rax, [rdi+24]; cvtsd2si r10, xmm0; cmp r10, 256; jae out; mov r11d, r11d; mov [rax+r11], r10b`, out of range (`d > 0 ? 255 : 0`) out of line (2026-12-05)
+        // target x86_64 tset_c8_f_m: 9 (2026-12-05)
+        // target aarch64 tset_c8_f_g{}: 9 `ldr; cmp; b.ls exit; frintn d8, d0; ldr; fcvtzs x9, d8; cmp x9, #256; b.hs out; strb w9, [x8, w15, uxtw]` (2026-12-05)
+        // target aarch64 tset_c8_f_m: 10 now 12 as `_g{}` after the receiver's `ldr`; LLVM lays out the out-of-range path inline (2026-12-05)
+        typed_store!($loc, "c8_f", 1, |s, e| *e = u8_clamp(s.facc));
+        // A boxed `acc` the JIT knows nothing of (`_a`): an int32 or a
+        // double stored as `_i` and `_f` store them; anything else exits
+        // (converting it may run code). (BeepBox's limiter stored products
+        // of untyped doubles into `Float32Array`s, pdf.js its pixels into a
+        // `Uint8ClampedArray`, through the runtime.)
+        // target x86_64 tset_b8_a_g{},tset_b16_a_g{},tset_b32_a_g{}: 16 now 17 the double: bounds (3), `cmp r12, r14; jae int; test r14, r12; je exit; lea r10, [r14+r12]; movq xmm8, r10; cvttsd2si r10, xmm8; mov rbx, r10; neg rbx; jo exit; mov [rax+r11], r10b` (LLVM tests the exponent, 4 for `neg; jo`'s 2); the int32 (9), NaN and the infinities (0) out of line (2026-12-05)
+        // target x86_64 tset_b8_a_m,tset_b16_a_m,tset_b32_a_m: 17 now 18 (2026-12-05)
+        // target x86_64 tset_c8_a_g{}: 14 the double: bounds (3), `cmp r12, r14; jae int; test r14, r12; je exit; lea; movq; cvtsd2si; cmp r10, 256; jae out; mov r11d, r11d; mov [rax+r11], r10b`; the int32 (`cmov`s) out of line (2026-12-05)
+        // target x86_64 tset_c8_a_m: 15 (2026-12-05)
+        // target x86_64 tset_f32_a_g{}: 12 the double: bounds (3), `cmp r12, r14; jae int; test r14, r12; je exit; lea; movq; cvtsd2ss; mov r10d, r11d; movss [rax+r10*4], xmm8` (2026-12-05)
+        // target x86_64 tset_f32_a_m: 13 (2026-12-05)
+        // target x86_64 tset_f64_a_g{}: 11 as `tset_f32_a_g{}` without the `cvtsd2ss` (2026-12-05)
+        // target x86_64 tset_f64_a_m: 12 (2026-12-05)
+        // target aarch64 tset_b8_a_g{},tset_b16_a_g{},tset_b32_a_g{}: 15 the double: bounds (3), `cmp x20, x22; b.hs int; tst x22, x20; b.eq exit; add; ubfx; cmp; b.hs big; fmov; fcvtzs; ldr; strb`, NaN and the infinities (0) with `big` out of line (2026-12-05)
+        // target aarch64 tset_b8_a_m,tset_b16_a_m,tset_b32_a_m: 16 (2026-12-05)
+        // target aarch64 tset_c8_a_g{}: 15 the double: bounds (3), number checks (4), `add; fmov; frintn; fcvtzs; cmp #256; b.hs out; strb` (2026-12-05)
+        // target aarch64 tset_c8_a_m: 16 (2026-12-05)
+        // target aarch64 tset_f32_a_g{}: 12 the double: bounds (3), number checks (4), `add; fmov; fcvt s8, d8; ldr; str s8` (2026-12-05)
+        // target aarch64 tset_f32_a_m: 13 (2026-12-05)
+        // target aarch64 tset_f64_a_g{}: 11 as `tset_f32_a_g{}` without the `fcvt` (2026-12-05)
+        // target aarch64 tset_f64_a_m: 12 (2026-12-05)
+        typed_store!($loc, "b8_a", 1, |s, e| *e = acc_int32!(s) as u8);
+        typed_store!($loc, "b16_a", 2, |s, e| *(e as *mut u16) = acc_int32!(s) as u16);
+        typed_store!($loc, "b32_a", 4, |s, e| *(e as *mut i32) = acc_int32!(s));
+        typed_store!($loc, "c8_a", 1, |s, e| {
+            *e = if s.tag.is_int32(s.acc) {
+                int(s.acc).clamp(0, 255) as u8
+            } else if is_number(s.tag, s.acc) {
+                u8_clamp(s.tag.decode_f64(s.acc))
+            } else {
+                exit!(s)
+            }
+        });
+        typed_store!($loc, "f32_a", 4, |s, e| *(e as *mut f32) = acc_f64!(s) as f32);
+        typed_store!($loc, "f64_a", 8, |s, e| *(e as *mut f64) = acc_f64!(s));
     };
+}
+
+/// A boxed `acc`'s ToInt32, or exit if it isn't a number, or is a finite
+/// double [`f64_to_int32`] can't truncate (NaN and the infinities are 0).
+macro_rules! acc_int32 {
+    ($s:ident) => {
+        if $s.tag.is_int32($s.acc) {
+            int($s.acc)
+        } else if is_number($s.tag, $s.acc) {
+            let d = $s.tag.decode_f64($s.acc);
+            match f64_to_int32(d) {
+                Some(v) => v,
+                None if !d.is_finite() => 0,
+                None => exit!($s),
+            }
+        } else {
+            exit!($s)
+        }
+    };
+}
+/// A boxed `acc`'s number, or exit if it isn't one.
+macro_rules! acc_f64 {
+    ($s:ident) => {
+        if $s.tag.is_int32($s.acc) {
+            i2f(int($s.acc))
+        } else if is_number($s.tag, $s.acc) {
+            $s.tag.decode_f64($s.acc)
+        } else {
+            exit!($s)
+        }
+    };
+}
+
+/// ToUint8Clamp(d): NaN 0, clamped to 0..=255, rounded to the nearest,
+/// ties to even. Rounded so as an integer (x86-64's `cvtsd2si` in the
+/// default rounding mode, `i64::MIN` for NaN or out of range; arm64's
+/// `frintn`, then `fcvtzs`, saturating, NaN 0): one in 0..=255 is the
+/// byte; otherwise (rare) `d` was out of range, 255 if positive, else 0
+/// (NaN too).
+#[inline(always)]
+fn u8_clamp(d: f64) -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    let i = unsafe {
+        use core::arch::x86_64::{_mm_cvtsd_si64, _mm_set_sd};
+        _mm_cvtsd_si64(_mm_set_sd(d))
+    };
+    #[cfg(target_arch = "aarch64")]
+    let i = d.round_ties_even() as i64;
+    if i as u64 <= 255 {
+        return i as u8;
+    }
+    core::hint::cold_path();
+    if d > 0.0 { 255 } else { 0 }
 }
 macro_rules! typed_gpr {
     ($k:tt) => {

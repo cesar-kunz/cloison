@@ -107,10 +107,11 @@ instruction.
   scalar-replaced object are materialized at the exit); tier-up is by
   on-stack replacement at loop back edges.
 - **Features land in the interpreter first.** Compiled code exits to
-  the interpreter at an instruction the JIT doesn't know (generators and
-  async functions run interpreted), so new language features (classes,
-  destructuring, generators, async functions) cost the JIT nothing and
-  can't slow hot ES5 code.
+  the interpreter at an instruction the JIT doesn't know (generators'
+  and async functions' loops tier up, and leave at each `yield` and
+  `await`), so new language features (classes, destructuring,
+  generators, async functions) cost the JIT nothing and can't slow hot
+  ES5 code.
 - **A mostly non-moving collector.** Conservative native roots let
   runtime Rust hold raw pointers without handles everywhere; a nursery,
   card marking and concurrent old-generation marking are built on top,

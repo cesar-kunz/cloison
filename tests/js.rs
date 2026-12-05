@@ -5080,6 +5080,29 @@ t;";
     assert!(vm.jit_stats("me").is_some_and(|s| s.compiles > 0), "{:?}", vm.jit_stats("me"));
 }
 
+/// A generator's or an async function's loop, called thousands of times,
+/// is entered compiled at each call: its code leaving at the `yield` or
+/// `await` after it is its way out, not a bail that gives the entry up
+/// (it did after three calls). Its start isn't entered: its code would
+/// leave at once.
+#[test]
+fn generator_and_async_loops_stay_compiled_across_calls() {
+    let src = "function* g(n) { let s = 0; for (let i = 0; i < n; i++) s += i & 7; yield s; }
+var u = 0;
+async function a(n) { let s = 0; for (let i = 0; i < n; i++) s += i & 7; u += s; await 0; return s; }
+var t = 0;
+for (let r = 0; r < 3000; r++) { t += g(100).next().value; a(100); }
+t + u;";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    vm.set_tier_back_edges(10);
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), (2 * 3000 * 342).to_string());
+    for function in ["g", "a"] {
+        let st = vm.jit_stats(function).expect("its loop compiled");
+        assert!(st.osr_entries > 2900 && st.refused == 0 && st.compiles <= 3, "{function}: {st:?}");
+    }
+}
+
 /// A named function expression calling itself in tail position by its
 /// own name, compiled for its only closure: the call is a jump to its
 /// start, and recursion a million deep returns. A second closure of its

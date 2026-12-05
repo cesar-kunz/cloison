@@ -6949,9 +6949,12 @@ macro_rules! typed_store {
         // target x86_64 tset_f32_f_m: 6 now 7 (judged 2026-10-26)
         // target aarch64 tset_f32_f_g{}: 6 `ldr; cmp w8, w15; b.ls; fcvt s8, d0; ldr; str s8, [x8, w15, uxtw #2]` (judged 2026-10-26)
         // target aarch64 tset_f32_f_m: 7 (judged 2026-10-26)
+        // (Past the end: to the branch target, the next instruction where
+        // the store does nothing, else a stub that exits: see `jit`'s
+        // `PAST_END`.)
         stencil!("tset_", $w, "_", loc!($loc); |$s| {
             let key = key_x();
-            let Some($e) = typed_elem_x(get!($loc, $s), key, $size) else { exit!($s) };
+            let Some($e) = typed_elem_x(get!($loc, $s), key, $size) else { jump!($s) };
             $store;
             next!($s)
         });
@@ -6965,7 +6968,7 @@ macro_rules! typed_store {
             if !is_typed($s.tag, o, imm() as u32) {
                 exit!($s)
             }
-            let Some($e) = typed_elem_x(o, key, $size) else { exit!($s) };
+            let Some($e) = typed_elem_x(o, key, $size) else { jump!($s) };
             $store;
             next!($s)
         });

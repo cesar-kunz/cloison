@@ -162,6 +162,10 @@ const _: () = assert!(size_of::<Ic>() == 32);
 /// is a shift.
 pub const IC_WAYS: usize = 4;
 
+/// What a [`MegaEntry`] of a property its receivers lack points at:
+/// `undefined`, read as a prototype's slot is (while the epoch holds).
+static ABSENT: u64 = Value::UNDEFINED.to_bits();
+
 /// An entry of [`Vm::interp_megas`]: receivers of `shape` have own data
 /// property `name` at `loc`.
 #[derive(Clone, Copy)]
@@ -4220,11 +4224,31 @@ impl Vm {
         if o.class() == Class::TypedArray && !self.typed_named(o, name) || o.shape().live().dictionary {
             return;
         }
-        let Some((h, slot)) = self.lookup(o, name) else { return };
+        let shape = o.shape() as u64;
+        let Some((h, slot)) = self.lookup(o, name) else {
+            // Absent (Snap!'s, ECharts' and SiYuan's options and flags
+            // tested for, 17-30 M times a run): `undefined`, while the
+            // prototype epoch holds, unless a slotless property answers
+            // (a `name`), a typed array (a numeric name) or a proxy's
+            // trap (the receiver: none is on its chain, see above).
+            if name == self.a_name || self.maybe_numeric(name) || self.proxies_exist && crate::proxy::is_proxy(self, o)
+            {
+                return;
+            }
+            self.megas[0].addr = &raw const self.proto_epoch as u64;
+            self.megas[mega_index(shape, name.0)] = MegaEntry {
+                shape,
+                name: name.0,
+                epoch: self.proto_epoch,
+                off: 0,
+                _pad: 0,
+                addr: &raw const ABSENT as u64,
+            };
+            return;
+        };
         if self.is_accessor(h, slot) || name == self.a_name && self.virtual_before(o, h, name).is_some() {
             return;
         }
-        let shape = o.shape() as u64;
         let loc = h.shape().live().location(slot);
         let (off, addr) = if h == o {
             (if loc >= 0 { loc } else { !(!loc * 8) }, 0)

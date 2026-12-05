@@ -8492,6 +8492,33 @@ macro_rules! math_max {
 math_max!("math_max_m", true);
 math_max!("math_min_m", false);
 
+// Of two doubles (`_ff`): `x` boxed in memory (a double, or an int32 a
+// join left there), `y` in `facc`, the result in `facc`. NaN if either
+// is (their sum, a NaN as they are); of equal ones, `max(-0, +0)` +0 (the
+// bits and-ed), `min`'s -0 (or-ed).
+// target x86_64 math_max_ff_m,math_min_ff_m: 12 fallthrough 5 the double: `mov rax, [r13+k]; cmp rax, r14; jae int; add rax, r14; movq xmm8, rax; ucomisd xmm0, xmm8; jp nan; jne ne; and r10, rax; movq xmm0, r10` (`or` for min), the unequal (`cmova`) and NaN out of line; LLVM joins the int32's conversion with a `jmp` (5 to it) (2026-12-05)
+// target aarch64 math_max_ff_m,math_min_ff_m: 16 the double, the compare and the `csel`s branch-free (2026-12-05)
+macro_rules! math_max_ff {
+    ($name:literal, $max:literal) => {
+        stencil!($name; |s| {
+            let a = num(s.tag, load_m(s.regs));
+            let b = s.facc;
+            s.facc = if a.is_nan() || b.is_nan() {
+                a + b
+            } else if a == b {
+                if $max { f64::from_bits(a.to_bits() & b.to_bits()) } else { f64::from_bits(a.to_bits() | b.to_bits()) }
+            } else if (a > b) == $max {
+                a
+            } else {
+                b
+            };
+            next!(s)
+        });
+    };
+}
+math_max_ff!("math_max_ff_m", true);
+math_max_ff!("math_min_ff_m", false);
+
 // Before an inlined call: the callee must be the function inlined
 // (`imm64`), or leave before the call.
 macro_rules! check_callee {

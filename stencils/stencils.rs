@@ -188,6 +188,7 @@ unsafe extern "C" {
     fn cloison_rt_set_keyed();
     fn cloison_rt_intrinsic();
     fn cloison_rt_iter();
+    fn cloison_rt_leaf();
 }
 
 /// Call runtime function `$f` with two boxed arguments; returns the raw
@@ -7490,6 +7491,24 @@ stencil!("call"; |s| {
     s.acc = r;
     // The exit is after the call: `acc` holds the result.
     leave_after_call!(s, r);
+    next!(s)
+});
+
+// A leaf native of one argument (`jit`'s `Insn::native` 13: `Math.floor`,
+// `Math.sin`, …), after a guard on the callee: the function, at
+// `imm64`, called with `acc` (boxed) by `cloison_rt_leaf`, not through
+// `cloison_rt_call`'s generic call (its safepoint, call-site bookkeeping
+// and frame). It runs no JS and changes nothing compiled code assumes:
+// no epoch check after. Leave before the call where `acc` is a cell, whose
+// conversion may run code.
+// target x86_64 call_leaf: 10 `push rax; movabs r11, f; mov rax, r12; lea rsp; call; lea rsp; test rax, rax; je exit; mov r12, rax; pop rax` (`push`/`pop` align the call) (2026-12-05)
+// target aarch64 call_leaf: 10 `stp x29, x30; mov x8, x20; movz/movk x9, f (4); bl; ldp x29, x30; cbz x8, exit; mov x20, x8` (2026-12-05)
+stencil!("call_leaf"; |s| {
+    let r = rt_call!(s, cloison_rt_leaf, s.acc, Value::from_bits(imm64()));
+    if r == 0 {
+        exit!(s)
+    }
+    s.acc = Value::from_bits(r);
     next!(s)
 });
 

@@ -1740,6 +1740,7 @@ fn takes_frame(name: &str) -> bool {
 
 fn runtime_function(name: &str) -> usize {
     match name {
+        "cloison_rt_leaf" => cloison_rt_leaf as *const () as usize,
         "cloison_rt_mod" => cloison_rt_mod as *const () as usize,
         "cloison_rt_instance_of" => cloison_rt_instance_of as *const () as usize,
         "cloison_rt_get_keyed" => cloison_rt_get_keyed as *const () as usize,
@@ -2961,7 +2962,9 @@ struct Insn {
     /// `Math.max` (8) or `Math.min` (9) of two, after a guard on the callee.
     /// (3: see `scalar_replace`.) A `CreateArguments` of an inlined frame
     /// (10) makes the frame's `arguments` from the array of its call's
-    /// arguments in `acc` (see `Prop::ArgumentsOf`). `Math.abs` (12).
+    /// arguments in `acc` (see `Prop::ArgumentsOf`). `Math.abs` (12). A
+    /// leaf native (`Code::leaf`: `Math.floor`, `Math.sin`, …) of one
+    /// argument (13), called directly (see `Prop::Leaf`).
     native: u8,
     /// For a `push` (`native` 1): onto an array this code made, not a
     /// call in the program. An array literal's element (`PushLiteral`,
@@ -3048,10 +3051,11 @@ impl Insn {
 
     /// An inlined native taking its argument in `acc` (`push`,
     /// `charCodeAt`, `fromCharCode`, `Math.sqrt`, `Math.abs`, `Math.pow`'s
-    /// exponent; see [`Insn::native`]), or an inlined frame's `arguments`
+    /// exponent, a leaf native's; see [`Insn::native`]), or an inlined
+    /// frame's `arguments`
     /// made from an array.
     fn takes_acc(&self) -> bool {
-        matches!(self.native, 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12) || self.store_check
+        matches!(self.native, 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 13) || self.store_check
     }
 
     fn reads_reg(&self) -> bool {
@@ -3754,6 +3758,10 @@ pub(crate) enum Prop {
     /// straight into the callee's compiled code if `direct`, else through
     /// the runtime. The VM's code epoch, at `epoch_addr`, must still be
     /// `epoch` after it (and before, to call directly).
+    /// A leaf native's call (`Insn::native` 13): its function object,
+    /// `func` (as a `Value`), whose Rust function is called with the
+    /// argument in `acc`.
+    Leaf { func: u64 },
     Call {
         site: u32,
         direct: bool,
@@ -5299,6 +5307,13 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 _ => Any,
             };
             return Sel::new("math_abs", case, out);
+        }
+        // A leaf native of one argument, boxed in `acc`: its function
+        // called directly (`call_leaf`), not through `cloison_rt_call`.
+        _ if insn.native == 13 => {
+            out.acc = Any;
+            let Some(&Prop::Leaf { func }) = spec.props.get(i) else { unreachable!("a leaf call without its native") };
+            return Sel { ops: Some((0, func, 0)), ..Sel::new("call_leaf", "", out) };
         }
         // `Math.max` and `Math.min`: the first in its window register (in
         // memory), the second boxed in `acc`; one of them, as it is (an
@@ -16013,6 +16028,7 @@ impl Lowering<'_> {
                 let ic = self.out.fbs[frame].ic(i.ic as usize);
                 let (fo, other) = unsafe { ((*ic).holder, (*ic.add(1)).holder) };
                 let vm = unsafe { &*self.state.vm };
+                let realm = f.code.live().realm;
                 let native = match (fo, i.imm) {
                     (f, 1) if f == vm.array_push_fn && !vm.indices_protected => 1,
                     (f, 0) if f == vm.array_pop_fn => 2,
@@ -16023,6 +16039,10 @@ impl Lowering<'_> {
                     (f, 2) if f == vm.math_max_fn => 8,
                     (f, 2) if f == vm.math_min_fn => 9,
                     (f, 1) if f == vm.math_abs_fn => 12,
+                    // Any other leaf native of one argument (`Math.floor`,
+                    // `Math.sin`, …: BeepBox's synths, Excalidraw's
+                    // geometry), called directly.
+                    (f, 1) if leaf_native(f, realm) => 13,
                     _ => 0,
                 };
                 let exits = self.state.callee_exits.get(&origin).copied().unwrap_or(0);
@@ -16048,7 +16068,11 @@ impl Lowering<'_> {
                         self.push(synth(Op::Ldar, last_arg, frame, i.pc), Prop::None);
                     }
                     i.native = native;
-                    self.push(i, Prop::None);
+                    let prop = match native {
+                        13 => Prop::Leaf { func: crate::object::object_value(fo).to_bits() },
+                        _ => Prop::None,
+                    };
+                    self.push(i, prop);
                     continue;
                 }
             }
@@ -20848,6 +20872,45 @@ fn rt_char_code_at(s: Value, k: Value) -> u64 {
     }
 }
 
+/// Whether function object `f` is a leaf native (`Code::leaf`) of realm
+/// `realm` (the calling code's), which compiled code may call directly
+/// (`call_leaf`). (The interpreter's `leaf_call` checks the realm as it
+/// calls; compiled code's realm is its code's, so the lowering does.)
+fn leaf_native(f: *mut crate::object::Object, realm: u32) -> bool {
+    if f.is_null() {
+        return false;
+    }
+    let o = Obj::of(crate::object::object_value(f));
+    if o.class() != crate::object::Class::Native {
+        return false;
+    }
+    let code = o.code().live();
+    code.leaf && code.native.is_some() && code.realm == realm
+}
+
+/// Leaf native `f` (a function object `leaf_native` took) called with `x`
+/// for `call_leaf` stencils: its result, boxed, called as the
+/// interpreter's `leaf_call` calls one (no frame, safepoint or callee
+/// record: it runs no JS, allocates nothing and throws nothing on a
+/// non-cell argument; `vm.callee` is `f`). 0, to leave before the call,
+/// if `x` is a cell, whose conversion may run code.
+extern "C" fn cloison_rt_leaf(x: Value, f: Value) -> u64 {
+    unwinding(0, || {
+        if x.is_cell() {
+            return 0;
+        }
+        let o = Obj::of(f);
+        let native = o.code().live().native.unwrap();
+        let vm = unsafe { &mut *crate::interp::current_vm() };
+        vm.constructing = false;
+        vm.callee = o.ptr();
+        let args = [x];
+        // SAFETY: `x` is no cell.
+        let args = unsafe { crate::brand::Args::rooted(&args) };
+        native(vm, Value::UNDEFINED, args).map_or(0, |v| v.to_bits())
+    })
+}
+
 /// `Math.pow(x, y)` for `math_pow` stencils: the double, boxed, or 0 to
 /// leave where `x` or `y` isn't a number (converting it may run code).
 extern "C" fn cloison_rt_pow(x: Value, y: Value) -> u64 {
@@ -21349,6 +21412,9 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
             | Prop::InstanceOf { .. }
             | Prop::Poly { .. }
             | Prop::Call { .. } => {}
+            // (A native's function object, as a guard's callee: it must
+            // not move while a version compiled later may embed it.)
+            Prop::Leaf { func } => out(func),
             Prop::Own { shape, ft: f, .. } | Prop::Oop { shape, ft: f, .. } => {
                 out(shape);
                 ft(f, out);
@@ -21408,8 +21474,9 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
             | Prop::Append
             | Prop::Poly { .. }
             | Prop::Call { .. } => {}
-            // (A code's, a cache's: not in the heap.)
+            // (A code's, a cache's, a Rust function: not in the heap.)
             Prop::ClosureLocal { .. } | Prop::InstanceOf { .. } => {}
+            Prop::Leaf { func } => out(func),
             Prop::Upvalue { cell, .. } => out(cell),
             Prop::Delete { addr, .. } | Prop::Intrinsic { addr, .. } => out(addr),
             Prop::NewTarget { at } => out(at),

@@ -142,6 +142,7 @@ code. Another realm's builtin is another object.
 | `Math.sqrt` (6), `max`/`min` of two (8, 9) | `math_sqrt*`, `math_max*`, `math_min*` | numbers; a non-number exits (its conversion may run code) | NaN and ±0 handled. |
 | `Math.pow` (7) | `math_pow*` | | Always `math::pow`, the builtin's and `**`'s. |
 | `Math.abs` (12) | `math_abs*` | numbers; a non-number exits; `_i` exits at -2**31 (`acc` unchanged) | The sign bit cleared: -0 is +0, NaN stays NaN; the boxed form boxes `abs(-2**31)` as a double. |
+| a leaf native of one argument (13: `Math.floor`, `Math.sin`, …; `Code::leaf`) | `call_leaf` | the callee guarded; a cell argument exits (its conversion may run code) | Only a native of the calling code's realm (`leaf_native`, at lowering: the interpreter's `leaf_call` checks it as it calls). `cloison_rt_leaf` calls its Rust function with `vm.callee` the function (`Prop::Leaf`), without a frame, safepoint or callee record: it runs no JS, allocates nothing, throws nothing on a non-cell; no epoch check after. |
 
 ## Iteration
 

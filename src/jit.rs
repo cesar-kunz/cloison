@@ -12239,6 +12239,9 @@ struct VmState {
     /// Exits at instructions compiled code doesn't run, other than calls
     /// (see `vm_finish`).
     bails: u32,
+    /// Exits after a call that threw or moved the code's epoch (see
+    /// `vm_finish`).
+    call_exits: u32,
     no_entry: HashSet<usize>,
     /// Calls whose result their prediction missed (see `vm_finish`).
     bad_results: u32,
@@ -18431,6 +18434,7 @@ impl JitFunction {
             via_calls: HashSet::default(),
             late: (0, 0),
             bails: 0,
+            call_exits: 0,
             regrants: 0,
             extra: 0,
             refused: 0,
@@ -19036,7 +19040,8 @@ impl JitFunction {
     /// towards giving the access or the inlining up; at a bail, towards
     /// giving the entry up; at the check of a call's result, the call loses
     /// its prediction. Any exit makes the next entry lower the function
-    /// again. Returns the exit's frame and bytecode offset.
+    /// again, but a call's with a good result only now and then. Returns
+    /// the exit's frame and bytecode offset.
     fn vm_finish(&mut self, code: &JitCode, pc: usize, record: usize) -> (usize, usize) {
         self.stats.exits += 1;
         let after_call = record & AFTER_CALL as usize != 0;
@@ -19082,6 +19087,23 @@ impl JitFunction {
             let call = &snap.insns[call_before()];
             return (call.frame as usize, call.pc);
         }
+        // A call that threw, or after which the code's epoch moved: lowered
+        // again only at the 1st, 2nd, 4th… such exit. A moved epoch is the
+        // next entry's to notice (`vm_prepare` compares the epochs, the
+        // function's own in its field epoch), and an exception teaches the
+        // lowering nothing; but the interpreter, finishing the frame,
+        // fills caches a lowering again may use (calls bound, cases
+        // added). Lowered again at each, to the same mostly (~18 µs), a
+        // function a callee threw through at a third of its 20,000 calls
+        // was lowered 6,656 times, 2.29 billion instructions for 56
+        // million now; at none, Sass ran 0.9% more.
+        if after_call && !bad_result {
+            vm.call_exits = vm.call_exits.saturating_add(1);
+            if vm.call_exits.is_power_of_two() {
+                vm.dirty = true;
+            }
+            return (frame, exit_pc);
+        }
         let was_dirty = std::mem::replace(&mut vm.dirty, true);
         let mut out_of_compiles = self.stats.compiles >= vm.max_compiles();
         // Out of compilations, the versions stay and exit: often enough,
@@ -19112,7 +19134,7 @@ impl JitFunction {
         // entry recompiled it): then only resume. So, while it cools, for
         // code still running from before the exit that started it: what
         // it saw counts once.
-        if !Rc::ptr_eq(snap, &vm.snap) || (after_call && !bad_result) || (was_dirty && vm.cool > 0) {
+        if !Rc::ptr_eq(snap, &vm.snap) || (was_dirty && vm.cool > 0) {
             return (frame, exit_pc);
         }
         // Out of compilations: see `late_miss`.

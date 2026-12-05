@@ -4606,6 +4606,42 @@ t;";
     assert!(st.lowers <= 16 && st.exits > 100, "{st:?}");
 }
 
+/// An exception thrown by a callee leaves the compiled caller after the
+/// call, which teaches its lowering nothing: the next entry lowers it
+/// again only at the 1st, 2nd, 4th… such exit. (Each throw made it lower
+/// again, to the same: one lowering per throw, ~18 µs each, for good.)
+#[test]
+fn a_callee_throwing_through_compiled_code_doesnt_lower_it_again() {
+    let src = "var cnt, A;
+function f() { cnt++; if (cnt > 1 && A % 4 === 0) throw cnt; return cnt; }
+function T(a, b) {
+  cnt = 0; A = a;
+  var x = 0, y = 1, z = 2;
+  x = a + b; y = x * 2 + 1; z = y - 3;
+  if (z > 100) { z = z % 97; } else { z = z + 3; }
+  x = x + z; y = y + x; z = z + y;
+  if (x & 1) { y = y + 1; } else { y = y - 1; }
+  y = x * 3 - z; z = y % 1009 + x % 13; x = x - y + z * 2;
+  if (y & 2) { x = x + 7; } else { x = x - 5; }
+  if (z > 50) { y = y - z; } else { y = y + z; }
+  x = x + y * 2 - z; y = y - x % 31; z = z + x - y;
+  try { f(); f(); } finally { cnt += 10; }
+  return cnt + ((x + y + z) & 3) + f();
+}
+var e = 0, s = 0;
+for (var i = 0; i < 4000; i++) { try { s += T(i % 9, 2); } catch (x) { e += x; } }
+s + ',' + e;";
+    let m = cloison::js::compile(src).unwrap();
+    let mut plain = Vm::new();
+    plain.set_tier_back_edges(i64::MAX);
+    let want = display(plain.run(&m).unwrap(), &plain);
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), want);
+    let st = vm.jit_stats("T").expect("T has no JIT state");
+    // (15 here; 1,315 for 1,316 exits before.)
+    assert!(st.exits > 400 && st.lowers <= 24, "{st:?}");
+}
+
 #[test]
 fn a_load_site_meeting_a_getter_rarely_loads_through_the_runtime() {
     // `k`'s load is given up on (40 shapes), and a class's getter there,

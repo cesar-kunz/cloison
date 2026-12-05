@@ -1102,9 +1102,13 @@ pub fn mega_pair(k: usize) -> usize {
     ((k - 1) ^ 1) + 1
 }
 
-/// An entry of an `instanceof` site's cache (two entries; `jit`'s
-/// `Prop::InstanceOf`): a receiver of shape `shape` against prototype
-/// `proto` gives `result`. A shape fixes its prototype chain.
+/// An entry of an `instanceof` site's cache (two entries, then two of
+/// functions'; `jit`'s `Prop::InstanceOf`): a receiver of shape `shape`
+/// against prototype `proto` gives `result`. A shape fixes its prototype
+/// chain. The third and fourth: a function of shape `shape` has its
+/// `prototype` at byte `proto` of it, and `instanceof` is the prototype on
+/// the receiver's chain (`jit::plain_has_instance`); the fourth for the
+/// plain function shape, the third for any other.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct InstanceOfEntry {

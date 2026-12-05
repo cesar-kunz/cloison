@@ -272,7 +272,7 @@ path.
 | `get_named_rt_j` (the same, at a site given up on, calling getters) | 23 | 25, as `get_named_rt` |
 | `set_named_rt` | 42 for an any-value field | `path` (25); `_m` 54 |
 | `set_named_rt_i` | 27 (no barrier for an int) | 28 |
-| `test_instanceof_m` | 25 | 28: the cache walked by a pointer, not by displacement |
+| `test_instanceof_m` | 21 | 27 for a plain function (30 for a function of the cache's third entry): the function's entry picked by its offset; spills for the walk on a miss |
 
 A polymorphic access is a chain of shape compares on one receiver, each
 `movabs rax, S; cmp [rsi], rax; je B` after one cell test; the bodies are

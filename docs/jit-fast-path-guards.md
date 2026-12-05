@@ -280,10 +280,21 @@ stays in memory, typed `Any`. Each stencil first tries the step itself:
   an array (`own_push`), made an arguments object by `arguments_of`, or
   kept an array where only `length` and elements are read (exits make the
   object).
-- **`instanceof`** (`test_instanceof_m`): a two-entry cache of (receiver
-  shape, `F.prototype`), only for plain functions; proxies, bound
-  functions and `Symbol.hasInstance` take the runtime; chain changes bump
-  `proto_epoch`.
+- **`instanceof`** (`test_instanceof_m`): for a function of the shape
+  of the site's fourth entry (the plain function shape) or third (any
+  other: a bytecode function whose prototype is `Function.prototype`, no
+  `Symbol.hasInstance` of its own, `prototype` a data property in the
+  object: `jit::plain_has_instance`, as a shape fixes all of it), so that
+  a site seeing plain functions and one other shape hits with both, a
+  two-entry cache of (receiver shape, `F.prototype`), filled by the
+  runtime; once both are full, on a miss, if `F.prototype` is an object
+  (else the runtime, which throws), the receiver's chain walked from
+  shape to shape, ending at a plain object (false) or at the prototype
+  (true). A primitive receiver gets false in `__slow`, without the
+  runtime, when `F.prototype` is an object. A walk ending elsewhere (a
+  proxy, whose shape has a null prototype), proxies, bound functions,
+  `Symbol.hasInstance` and a function of a third shape take the runtime;
+  chain changes bump `proto_epoch`.
 - **`in`, `delete`** (`test_in_m`, `delete_m`, `delete_global_m`): object
   keys exit; after a delete, the epoch is checked again.
 - **`for (… in …)`** (`for_in_keys`): a proxy on the chain exits.

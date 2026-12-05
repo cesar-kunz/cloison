@@ -2494,28 +2494,80 @@ stencil!("lda_false"; |s| {
     s.acc = Value::FALSE;
     next!(s)
 });
+// Where function `f`'s `prototype` is (its byte offset), if its shape is
+// one an `instanceof` site with cache `c` takes (see `test_instanceof_m`):
+// that of the cache's fourth entry (the plain function shape) or third.
+#[inline(always)]
+unsafe fn instanceof_proto_at(f: *const u8, c: *const InstanceOfEntry) -> Option<usize> {
+    unsafe {
+        let shape = (*header(f)).shape;
+        if shape == (*c.add(3)).shape {
+            Some((*c.add(3)).proto as usize)
+        } else if shape == (*c.add(2)).shape {
+            Some((*c.add(2)).proto as usize)
+        } else {
+            None
+        }
+    }
+}
+
 // `acc = r instanceof acc`, `r` in memory. With a cache at `imm64` (two
 // entries: the receiver's shape, the prototype, the result; Earley-Boyer's
-// sites see two shapes) and a function of the plain
-// function shape (`imm64b`, its `prototype` at byte `imm`): a shape fixes
-// its prototype chain, so a receiver of the cached shape against the
-// cached prototype gets the cached result. Else, and on a miss, through
-// the runtime, which fills the cache; out to the interpreter (before)
-// where it would throw (0).
-// target x86_64 test_instanceof_m: 25 now 28 `... cmp r11, [rax]; jne e1; cmp rbx, [rax+8]; je hit0; cmp r11, [rax+0x18]; ...`: entries by displacement, the offset by `imm_zext` (judged 2026-10-26)
-// target aarch64 test_instanceof_m: 30 now 34 `... ldp x12, x13, [x8]; cmp; b.ne e1; cmp; b.eq hit0; ldp x12, x13, [x8, #24]; ...` (judged 2026-10-26)
-// target x86_64 test_instanceof_m__slow: 12 now 15 the three arguments pushed, no `mov r11d, 0xA` (judged 2026-10-26)
-// target aarch64 test_instanceof_m__slow: 15 now 16 no `mov w9, #10` (judged 2026-10-26)
+// sites see two shapes) and a function of the shape of its fourth entry
+// (the plain function shape) or third (another; Snap!'s constructors
+// with an `uber`): a shape whose `instanceof` is OrdinaryHasInstance, its
+// `prototype` at the byte the entry says. A site seeing plain functions
+// and one other shape hits with both. A receiver's shape fixes its
+// prototype chain, so a receiver of the cached shape against the cached
+// prototype gets the cached result. On a miss of both (full) entries,
+// the receiver's chain walked from shape to shape (Snap!'s sites see
+// dozens of shapes): true on reaching the prototype, false on reaching
+// the end at a plain object (a proxy, whose shape's prototype is null and
+// class not plain, ends a walk with no answer), as for a primitive
+// receiver (in `__slow`). Else through the runtime, which fills the
+// cache; out to the interpreter (before) where it would throw (0): a
+// `prototype` that is no object.
+// target x86_64 test_instanceof_m: 21 now 27 fallthrough 35 a plain function hitting the first entry: `mov r9, [r13+d]; movabs rbx, c; test rbx, rbx; jz slow`, the two cell tests (6), `mov r11, [r12]; cmp r11, [rbx+0x48]; jne third; mov r11, [rbx+0x50]; mov r11, [r12+r11]; mov r10, [r9]; cmp r10, [rbx]; jne e1; cmp r11, [rbx+8]; jne e1; mov r12, [rbx+0x10]`; LLVM's 27 saves `r9` and `rbp` for the walk (4) and picks the function's entry by its offset (`mov r10d, 0x50`, then `0x38`) and a copy of the cache's address; it lays out the second entry's hit as the fall-through (35); a function of the third entry's shape 3 more; the walk on a miss `w: mov rcx, [rdx+0x20]; cmp rcx, rbx; je true; test rcx, mask; jnz end; mov rdx, [rcx]; jmp w`, 6 a level, as it is (judged 2026-12-05)
+// target aarch64 test_instanceof_m: 21 now 25 fallthrough 21 a plain function hitting the first entry: `ldr x11, [x21]`, `x12` the cache (4), `cbz`, the two cell tests (4), `ldr x9, [x20]; ldp x10, x13, [x12, #72]; cmp x9, x10; b.ne third; ldr x10, [x20, x13]; ldr x9, [x11]; ldp x13, x14, [x12]; cmp x9, x13; b.ne e1; cmp x10, x14; b.ne e1; ldr x20, [x12, #16]`; LLVM's 25 picks the entry by its offset (`mov w9, #0x50; ldr x10, [x12, x9]`), loads the entries' words one by one and copies the cache's address; it lays out a branch to the second entry (21); the walk 6 a level `ldr x10, [x11, #0x20]; cmp x10, x9; b.eq true; tst x10, mask; b.ne end; ldr x11, [x10]` (judged 2026-12-05)
+// target x86_64 test_instanceof_m__slow: 24 now 30 fallthrough 43 a primitive receiver of a plain function, false: the cell tests and the cache's (10), `mov rbx, [r12]; cmp rbx, [rax+0x48]; jne third; mov rbx, [rax+0x50]; mov rbx, [r12+rbx]; test rbx, r11; jnz rt`, the prototype's class (6), `mov r12d, 6`; LLVM's 30 sets up the call's frame first (`push rbp; sub rsp`, undone on the way out) and picks the entry by its offset; the runtime's path is the fall-through (43): the three arguments pushed, no `mov r11d, 0xA` (judged 2026-12-05)
+// target aarch64 test_instanceof_m__slow: 24 now 26 fallthrough 20 a primitive receiver of a plain function, false, as on x86-64; LLVM's 26 picks the entry by its offset and branches to the class test (20); the runtime's path no `mov w9, #10` (judged 2026-12-05)
 stencil_slow!("test_instanceof_m"; |s| {
     let v = load_m(s.regs);
     let c = imm64() as *const InstanceOfEntry;
     if !c.is_null() && is_cell(s.tag, v) && is_cell(s.tag, s.acc) {
         let f = s.acc.to_bits() as *const u8;
-        if (*header(f)).shape == imm64b() {
-            let (shape, p) = ((*cell(v)).shape, *(f.add(imm() as usize) as *const u64));
+        if let Some(at) = instanceof_proto_at(f, c) {
+            let (shape, p) = ((*cell(v)).shape, *(f.add(at) as *const u64));
             for e in [c, c.add(1)] {
                 if shape == (*e).shape && p == (*e).proto {
                     s.acc = Value::from_bits((*e).result);
+                    next!(s)
+                }
+            }
+            // (A prototype that is no object, `null` too, which a chain's
+            // end would match: the interpreter throws. While the second
+            // entry is empty, the runtime fills it: a site seeing one or
+            // two shapes hits them, without walking.)
+            if (*c.add(1)).result != 0
+                && !matches!((*cell(v)).class, class::STRING | class::SYMBOL | class::BIGINT)
+                && is_cell(s.tag, Value::from_bits(p))
+                && !matches!((*cell(Value::from_bits(p))).class, class::STRING | class::SYMBOL | class::BIGINT)
+            {
+                let mut sh = shape as *const ShapeHead;
+                loop {
+                    let proto = (*sh).proto;
+                    if proto == p {
+                        s.acc = Value::TRUE;
+                        next!(s)
+                    }
+                    if !is_cell(s.tag, Value::from_bits(proto)) {
+                        break;
+                    }
+                    sh = shape_of(proto as *const u8);
+                }
+                // (A proxy's shape ends the walk with no answer.)
+                if (*sh).class == Class::Plain {
+                    s.acc = Value::FALSE;
                     next!(s)
                 }
             }
@@ -2523,7 +2575,25 @@ stencil_slow!("test_instanceof_m"; |s| {
     }
     slow!(s)
 }; |s| {
-    let args = [load_m(s.regs), s.acc, Value::from_bits(imm64())];
+    // (A primitive receiver of such a function: false, as the prototype
+    // is an object. Snap!'s `x instanceof Morph` of numbers, 19 M a run.)
+    let v = load_m(s.regs);
+    let c = imm64() as *const InstanceOfEntry;
+    if !is_cell(s.tag, v)
+        && !c.is_null()
+        && is_cell(s.tag, s.acc)
+        && let f = s.acc.to_bits() as *const u8
+        && let Some(at) = instanceof_proto_at(f, c)
+    {
+        let p = Value::from_bits(*(f.add(at) as *const u64));
+        if is_cell(s.tag, p)
+            && !matches!((*cell(p)).class, class::STRING | class::SYMBOL | class::BIGINT)
+        {
+            s.acc = Value::FALSE;
+            next!(s)
+        }
+    }
+    let args = [v, s.acc, Value::from_bits(imm64())];
     let r = rt_call!(s, cloison_rt_instance_of, Value::from_bits(args.as_ptr() as u64), Value::UNDEFINED);
     if r == 0 {
         exit!(s)

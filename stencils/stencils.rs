@@ -162,6 +162,7 @@ unsafe extern "C" {
     fn cloison_rt_call();
     fn cloison_rt_enter();
     fn cloison_rt_construct();
+    fn cloison_rt_super();
     fn cloison_rt_construct_done();
     fn cloison_rt_array_push();
     fn cloison_rt_char_code_at();
@@ -7519,6 +7520,20 @@ stencil!("construct_direct"; |s| {
         core::hint::cold_path();
         Value::from_bits(rt_call!(s, cloison_rt_call, regs, Value::from_bits(site as u64)))
     };
+    s.acc = r;
+    leave_after_call!(s, r);
+    next!(s)
+});
+
+// `super(…)` of the parent constructor the site (at `imm64`) was bound to:
+// `cloison_rt_super` makes `this` and enters the parent's code (or makes
+// the call as the runtime does). Leave after it as `call` does.
+// target x86_64 super_direct: 13 now 14 as `call`
+// target aarch64 super_direct: 17 now 18 as `call`
+stencil!("super_direct"; |s| {
+    let regs = Value::from_bits(s.regs as u64);
+    let site = imm64() as *const DirectSite;
+    let r = Value::from_bits(rt_call!(s, cloison_rt_super, regs, Value::from_bits(site as u64)));
     s.acc = r;
     leave_after_call!(s, r);
     next!(s)

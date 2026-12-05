@@ -1760,6 +1760,7 @@ fn runtime_function(name: &str) -> usize {
         "cloison_rt_call" => cloison_rt_call as *const () as usize,
         "cloison_rt_enter" => cloison_rt_enter as *const () as usize,
         "cloison_rt_construct" => cloison_rt_construct as *const () as usize,
+        "cloison_rt_super" => cloison_rt_super as *const () as usize,
         "cloison_rt_construct_done" => cloison_rt_construct_done as *const () as usize,
         "cloison_rt_array_push" => cloison_rt_array_push as *const () as usize,
         "cloison_rt_char_code_at" => cloison_rt_char_code_at as *const () as usize,
@@ -3023,6 +3024,11 @@ struct Insn {
     /// goes through the runtime and on, instead of exiting (see
     /// [`SOFT_EXITS`]).
     soft: bool,
+    /// A `Construct` the lowering made of `super(…)` (`super_call_n`):
+    /// its callee the parent constructor, `new.target` and `this` in the
+    /// two registers after it, its window the arguments (see
+    /// [`Lowering::super_call`]).
+    superc: bool,
 }
 
 impl Insn {
@@ -3122,7 +3128,9 @@ impl Insn {
     fn call_reads(&self) -> impl Iterator<Item = usize> {
         let n = if self.own_push { 0 } else { self.imm as usize + usize::from(self.op == Op::Call) };
         let (f, w) = (self.reg as usize, self.reg2 as usize);
-        std::iter::once(f).chain(w..w + n)
+        // (`super(…)`'s `new.target` and `this` too, after its callee.)
+        let extra = if self.superc { f + 1..f + 3 } else { 0..0 };
+        std::iter::once(f).chain(extra).chain(w..w + n)
     }
 
     /// What an exit before it records: its frame and bytecode offset
@@ -3405,6 +3413,7 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 for_in,
                 close: false,
                 soft: false,
+                superc: false,
             }
         })
         .collect();
@@ -3748,6 +3757,9 @@ pub(crate) enum Prop {
         /// hole (`super()` makes it), not allocated (`call_direct`, not
         /// `construct_direct`).
         derived: bool,
+        /// `super(…)` (see [`Insn::superc`]): direct, through
+        /// `cloison_rt_super` (`super_direct`), which makes `this`.
+        superc: bool,
         epoch: u32,
         epoch_addr: u64,
     },
@@ -5389,6 +5401,7 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 t => t,
             });
             let base = match spec.props.get(i) {
+                Some(Prop::Call { direct: true, superc: true, .. }) => "super_direct",
                 Some(Prop::Call { direct: true, derived: false, .. }) if insn.op == Op::Construct => "construct_direct",
                 Some(Prop::Call { direct: true, .. }) => "call_direct",
                 _ => "call",
@@ -8542,7 +8555,7 @@ fn stencil_for(
             }
             sel.base.into()
         }
-        ("call" | "call_direct" | "construct_direct", _) => {
+        ("call" | "call_direct" | "construct_direct" | "super_direct", _) => {
             for r in insn.call_reads() {
                 pre.extend(spill_piece(homes[r], r as u8));
             }
@@ -10405,7 +10418,11 @@ impl JitCode {
                                 return own;
                             }
                             // `new` gives `this`, mostly: what the
-                            // constructor's objects have been.
+                            // constructor's objects have been. (Not
+                            // `super()`'s, of `new.target`'s prototype.)
+                            if insns[i].superc {
+                                return Ty::Any;
+                            }
                             if insns[i].op == Op::Construct {
                                 return unsafe { runtime_result((*site).cached, Op::Construct) };
                             }
@@ -10418,7 +10435,9 @@ impl JitCode {
                                 Version::None => Ty::Any,
                             }
                         }
-                        (Some(_), Some(Prop::Call { site, direct: false, .. }), Some(w)) if !w.contains(&i) => {
+                        (Some(_), Some(Prop::Call { site, direct: false, .. }), Some(w))
+                            if !w.contains(&i) && !insns[i].superc =>
+                        {
                             let site = vm_sites[*site as usize].get();
                             unsafe { runtime_result((*site).cached, insns[i].op) }
                         }
@@ -11102,8 +11121,10 @@ impl JitCode {
             // A direct call to a function reading its frame's (`reads_func`):
             // its frame's header gets the function (`set_frame_func`), which
             // the runtime's calls write themselves.
-            if matches!(name.as_str(), "call_direct" | "call_direct_nc" | "call_direct_code" | "construct_direct")
-                && let Some(Prop::Call { site, .. }) = props.get(i)
+            if matches!(
+                name.as_str(),
+                "call_direct" | "call_direct_nc" | "call_direct_code" | "construct_direct" | "super_direct"
+            ) && let Some(Prop::Call { site, .. }) = props.get(i)
             {
                 let site = unsafe { &*vm_sites[*site as usize].get() };
                 if site.by_code {
@@ -11120,7 +11141,11 @@ impl JitCode {
                 // `new` of one reading `new.target`: the function, left in
                 // the VM for its `lda_new_target` (the frame isn't marked
                 // as a `new` one; a call through the runtime clears it).
-                if insn.op == Op::Construct && !site.callee.is_null() && site.callee.live().uses_new_target {
+                if insn.op == Op::Construct
+                    && !insn.superc
+                    && !site.callee.is_null()
+                    && site.callee.live().uses_new_target
+                {
                     hot.push(Piece {
                         imm64: unsafe { &raw mut (*site.vm).new_target } as u64,
                         imm64b: site.closure,
@@ -11174,6 +11199,7 @@ impl JitCode {
                     | "call_direct_nc"
                     | "call_direct_code"
                     | "construct_direct"
+                    | "super_direct"
                     | "rt_intrinsic"
                     | "iter_next"
                     | "iter_open"
@@ -12603,6 +12629,10 @@ pub(crate) struct CallSite {
     /// that would box it is entered only then (see
     /// [`CallSite::dispatched`]).
     this_object: bool,
+    /// `super(…)` (see [`Insn::superc`]): `new.target` and `this` in the
+    /// registers after the callee's (`f`), made through `rt_super`, also
+    /// through the runtime.
+    superc: bool,
 }
 
 /// A direct call site whose callee varies (gbemu's `OPCODE[op](this)`,
@@ -13313,6 +13343,7 @@ fn synth(op: Op, reg: u8, frame: usize, pc: usize) -> Insn {
         for_in: false,
         close: false,
         soft: false,
+        superc: false,
     }
 }
 
@@ -15876,6 +15907,21 @@ impl Lowering<'_> {
                 self.push(synth(Op::CheckHole, 0, frame, i.pc), Prop::None);
                 continue;
             }
+            // `super(…)` of a parent known now: a `new` of it, called
+            // directly (see `Insn::superc`), with the registers in a row.
+            if i.rt_intrinsic()
+                && !i.bail
+                && i.ic == crate::intrinsics::SUPER_CALL_N as u32
+                && (orig.reg2 as usize..orig.reg2 as usize + i.imm as usize)
+                    .all(|r| u8::try_from(r).is_ok_and(|q| renamed(q) as usize == r + base))
+                && let Some(parent) = self.super_parent(frame)
+            {
+                let mut j = i;
+                (j.op, j.native, j.superc) = (Op::Construct, 0, true);
+                (j.reg2, j.imm) = (i.reg + 3, i.imm - 3);
+                self.emit_call(frame, j, parent, false);
+                continue;
+            }
             // Through the runtime, over its window, then the compiled
             // function's epoch checked, as after a call. (Not if a register
             // of the window is a parameter renamed to its argument's: the
@@ -16541,6 +16587,7 @@ impl Lowering<'_> {
             wait_hot: false,
             sets: [0; 4],
             this_object: false,
+            superc: false,
         }
     }
 
@@ -16602,12 +16649,14 @@ impl Lowering<'_> {
             }
         }
         let proven = direct && (guarded || self.proven_callee(frame, i.reg, fo));
-        let derived = direct && i.op == Op::Construct && site.callee.live().kind == 3;
+        let derived = direct && i.op == Op::Construct && site.callee.live().kind == 3 && !i.superc;
+        site.superc = i.superc;
         let p = Prop::Call {
             site: self.out.sites.len() as u32,
             direct,
             proven,
             derived,
+            superc: i.superc,
             // (The compiled function's own epoch: see `Code::field_deps`.)
             epoch: self.state.root.live().field_deps.get(),
             epoch_addr: self.state.root.live().field_deps.as_ptr() as u64,
@@ -16695,8 +16744,9 @@ impl Lowering<'_> {
         }
         // A constructor's `this` is allocated by the call
         // (`cloison_rt_construct`), with the shape its root has now. (Not a
-        // derived class's: `super()` makes it.)
-        if i.op == Op::Construct && callee.live().kind != 3 {
+        // derived class's: `super()` makes it; nor `super()`'s, which the
+        // runtime makes from `new.target`.)
+        if i.op == Op::Construct && callee.live().kind != 3 && !i.superc {
             let (ctor, shape) = self.ctor_site(fo);
             site.this_shape = shape as u64;
             site.ctor = Some(ctor);
@@ -17531,6 +17581,35 @@ impl Lowering<'_> {
     }
 
     /// Returns the index of the callee's guard.
+    /// The parent constructor a `super(…)` in frame `frame` calls now, if
+    /// known: the frame runs a derived class's constructor (not an arrow
+    /// function in it) whose function is known (an inlined frame's, or the
+    /// compiled function's only closure), and its prototype is a bytecode
+    /// constructor. (`rt_super` checks the call's is that one.)
+    fn super_parent(&mut self, frame: usize) -> Option<*mut Object> {
+        let f = self.out.frames[frame];
+        if f.code.live().kind != 3 {
+            return None;
+        }
+        let func = if !f.func.is_null() {
+            f.func
+        } else if frame == 0 && f.code.live().closures_made.get() == 1 {
+            self.state.root_func
+        } else {
+            return None;
+        };
+        if func.is_null() {
+            return None;
+        }
+        let o = unsafe { Obj::from_ptr(func) };
+        if o.class() != Class::Function || o.code() != f.code {
+            return None;
+        }
+        let p = o.shape().live().proto;
+        let parent = p.is_cell().then(|| Obj::of(p)).filter(|p| p.class() == Class::Function)?;
+        parent.code().live().constructor().then(|| parent.ptr())
+    }
+
     /// Upvalue `k` of frame `frame`'s function, if it is a constant: the
     /// frame's function object is known (an inlined frame's, or the
     /// compiled function's if its code made one closure), the upvalue's
@@ -20577,6 +20656,70 @@ fn rt_construct(regs: Value, site: Value) -> Value {
     }
 }
 
+/// `super_direct` stencils: `super(…)` at `site` (a `CallSite` whose
+/// callee is the parent constructor, `new.target` and `this` in the two
+/// registers after its, see `Insn::superc`), whose frame the compiled
+/// frame `regs` has set up but for `this`. If the parent is the closure
+/// the site was bound for, `this` (before the call) still the hole, the
+/// VM stack has room and (for a base class's) `new.target` is a bytecode
+/// function, whose `prototype` no code reads: `this` made for the parent
+/// (the hole for a derived class's, else an object of that `prototype`),
+/// `new.target` left for its prologue, and its code entered. The result
+/// is the parent's if an object (always, for a derived class's), else
+/// `this`. Otherwise through `rt_call` (which binds the site again, as
+/// for any call, and constructs as `super_call_n` does). `EMPTY` on an
+/// error.
+///
+/// As for `cloison_rt_construct`, the frame isn't marked as a `new` one.
+extern "C" fn cloison_rt_super(a: Value, b: Value) -> Value {
+    unwinding(Value::EMPTY, || rt_super(a, b))
+}
+
+fn rt_super(regs: Value, site: Value) -> Value {
+    unsafe {
+        let s = site.to_bits() as *mut CallSite;
+        let vm = &mut *(*s).vm;
+        let r = regs.to_bits() as *mut Value;
+        vm.safepoint(r);
+        let f = (*s).f;
+        if (*r.add(f)).to_bits() != (*s).closure
+            || (*s).entry == 0
+            || *r.add(f + 2) != Value::HOLE
+            || r as u64 + (*s).end_off > (*s).stack_end
+        {
+            return rt_call(regs, site);
+        }
+        let (derived, uses_new_target) = ((*s).callee.live().kind == 3, (*s).callee.live().uses_new_target);
+        let parent = Obj::from_ptr((*s).closure as *mut Object);
+        // `this`: the hole for a derived class's constructor, else an
+        // object of `new.target`'s `prototype`, read from its slot when it
+        // is a bytecode function's (no code runs). Another `new.target`
+        // (a proxy, a bound function), whose `prototype` may run code,
+        // through the runtime. (May collect: `new.target` read again
+        // after.)
+        let nt = *r.add(f + 1);
+        if !derived && crate::intrinsics::function_prototype(nt).is_none() {
+            return rt_call(regs, site);
+        }
+        let this = match crate::intrinsics::this_for(vm, parent, nt) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.error = Some(e);
+                return Value::EMPTY;
+            }
+        };
+        *r.add((*s).frame) = this;
+        if uses_new_target {
+            vm.new_target = *r.add(f + 1);
+        }
+        // (`this`, read after the call: rooted.)
+        let held = crate::brand::Scope::new(vm);
+        let this = held.root(this);
+        let v = RunMark::run(|| cloison_rt_enter(regs, site));
+        if v.to_bits() == 0 || derived || crate::props::is_object(v) { v } else { this.peek() }
+    }
+}
+
 /// `materialize` stencils, in an exit: allocate the object `mat` (a
 /// [`Mat`]) describes, its fields from the frame `regs` (spilled), and
 /// put it in its registers.
@@ -20852,6 +20995,28 @@ fn rt_call(regs: Value, site: Value) -> Value {
         // the next calls.
         if site.pending {
             site.bind_pending();
+        }
+        // `super(…)` through the runtime, as `super_call_n` makes it, its
+        // arguments those of the site's window (frames it runs past them
+        // and the compiled code's registers, as an intrinsic's: see
+        // `rt_intrinsic`).
+        if site.superc {
+            let (vm, r) = (&mut *site.vm, regs.to_bits() as *mut Value);
+            let saved = vm.native_top;
+            vm.native_top = r.add(site.frame.max(site.w + site.argc + 1));
+            let replays = std::mem::replace(&mut vm.conv_replays, false);
+            let (f, w, argc) = (site.f, site.w, site.argc);
+            let res = vm.run_native(|vm| {
+                let args = std::slice::from_raw_parts(r.add(w), argc);
+                crate::intrinsics::super_construct(vm, *r.add(f), *r.add(f + 1), *r.add(f + 2), args)
+            });
+            let res = if vm.conv_thrown { Err(vm.take_conv_error()) } else { res };
+            vm.conv_replays = replays;
+            vm.native_top = saved;
+            return res.unwrap_or_else(|e| {
+                vm.error = Some(e);
+                Value::EMPTY
+            });
         }
         interp::call_from_jit(
             &mut *site.vm,

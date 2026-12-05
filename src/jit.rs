@@ -611,8 +611,8 @@ pub(crate) fn compiling() -> bool {
 }
 
 /// An `instanceof` site's cache (`Prop::InstanceOf`): two entries, the
-/// latest first.
-type InstanceOfCache = [std::cell::Cell<InstanceOfEntry>; 2];
+/// latest first, then two of functions' (see `layout::InstanceOfEntry`).
+type InstanceOfCache = [std::cell::Cell<InstanceOfEntry>; 4];
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 
@@ -1654,32 +1654,62 @@ fn rt_instance_of(args: Value, _: Value) -> u64 {
         return 0;
     }
     let r = Value::from_bits(r);
-    // The site's cache: the receiver's shape and the prototype, read as the
-    // stencil reads them (see `test_instanceof_m`). The receiver's shape
+    // The site's cache: the function's shape and where its `prototype`
+    // is, if it has the plain `instanceof` (see `plain_has_instance`), in
+    // the fourth entry for the plain function shape, else in the third (a
+    // site seeing plain functions and one other shape hits with both);
+    // then the receiver's shape and the prototype, read as the stencil reads
+    // them (see `test_instanceof_m`). The receiver's shape
     // fixes its prototype chain only while the prototypes on it keep
     // theirs: they are relied on, and a change to one drops the code with
     // its cache. Not for a proxy, nor through one: its `getPrototypeOf` is
-    // its target's, which no shape tells. (The function's own chain needn't
-    // be: of the plain function shape, it finds
-    // `Function.prototype[Symbol.hasInstance]`, which can't change.)
-    if !cache.is_null() && v.is_cell() && !(vm.proxies_exist && proxy_on_chain(vm, v)) {
-        let fo = Obj::of(f);
+    // its target's, which no shape tells.
+    if cache.is_null() || !f.is_cell() {
+        return r.to_bits();
+    }
+    let fo = Obj::of(f);
+    let cache = unsafe { &*cache };
+    let shape = fo.shape() as u64;
+    let off = if let Some(e) = cache[2..].iter().find(|e| e.get().shape == shape) {
+        e.get().proto as i32
+    } else {
+        let Some(off) = plain_has_instance(vm, fo) else { return r.to_bits() };
+        let k = if std::ptr::eq(fo.shape(), vm.function_shape) { 3 } else { 2 };
+        cache[k].set(InstanceOfEntry { shape, proto: off as u64, result: 0 });
+        off
+    };
+    if v.is_cell() && !(vm.proxies_exist && proxy_on_chain(vm, v)) {
         unsafe {
-            if std::ptr::eq(fo.shape(), vm.function_shape) {
-                rely_on_protos_in(vm, Obj::of(v).shape().live().proto);
-                let p = fo.slot_value(vm.function_shape.live().location(0));
-                // The new entry first, the first one moved to second.
-                let cache = &*cache;
-                cache[1].set(cache[0].get());
-                cache[0].set(InstanceOfEntry {
-                    shape: Obj::of(v).shape() as u64,
-                    proto: p.to_bits(),
-                    result: r.to_bits(),
-                });
-            }
+            rely_on_protos_in(vm, Obj::of(v).shape().live().proto);
+            let p = *fo.ptr().cast::<u8>().add(off as usize).cast::<Value>();
+            // The new entry first, the first one moved to second.
+            cache[1].set(cache[0].get());
+            cache[0].set(InstanceOfEntry { shape: Obj::of(v).shape() as u64, proto: p.to_bits(), result: r.to_bits() });
         }
     }
     r.to_bits()
+}
+
+/// Where function `f`'s `prototype` is (its byte offset in `f`), if `f`'s
+/// shape tells that `instanceof` with it is OrdinaryHasInstance reading
+/// that slot: a bytecode function (no bound one, no proxy: those are
+/// natives) whose prototype is `Function.prototype` (whose
+/// `Symbol.hasInstance` can't change), with no `Symbol.hasInstance` of
+/// its own and `prototype` a data property in the object. Snap!'s
+/// constructors have an `uber` too, and plain functions' shape no more.
+fn plain_has_instance(vm: &crate::vm::Vm, f: Obj) -> Option<i32> {
+    use crate::object::{ACCESSOR, Class};
+    let s = f.shape().live();
+    if f.class() != Class::Function
+        || s.dictionary
+        || s.proto != crate::object::object_value(vm.function_prototype)
+        || s.lookup(vm.a_sym_has_instance).is_some()
+    {
+        return None;
+    }
+    let k = s.lookup(vm.a_prototype)?;
+    let at = s.location(k);
+    (s.attrs()[k as usize] & ACCESSOR == 0 && at >= 0).then_some(at)
 }
 
 /// `a in b`, or 0 where it would throw or call a function, as an object
@@ -6027,21 +6057,11 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             out.acc = Any;
             ("test_eq_smi", num_case(st.acc))
         }
-        // Through the site's cache when the function has the plain
-        // function shape, its `prototype` in the slot at `imm`.
+        // Through the site's cache (`imm64`).
         Op::TestInstanceOf => {
             out.acc = Any;
-            if let Some(Prop::InstanceOf { cache }) = spec.props.get(i).copied()
-                && let Some(vm) = spec.feedback.map(|f| f[insn.frame as usize].vm)
-            {
-                let shape = unsafe { &*(*vm).function_shape };
-                let at = shape.location(0);
-                if (0..=MAX_SLOT_OFF).contains(&at) {
-                    return Sel {
-                        ops: Some((at, cache, shape as *const Shape as u64)),
-                        ..Sel::new("test_instanceof", "", out)
-                    };
-                }
+            if let Some(Prop::InstanceOf { cache }) = spec.props.get(i).copied() {
+                return Sel { ops: Some((0, cache, 0)), ..Sel::new("test_instanceof", "", out) };
             }
             ("test_instanceof", "")
         }

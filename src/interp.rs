@@ -6444,8 +6444,16 @@ unsafe fn run_new_frame_js(vm: &mut Vm, callee: *const Code, new: *mut Value, fl
         if left < 0 {
             regrant(callee.live());
         }
-        if left < 0 || !callee.live().calls_interpret.get() && callee.live().jit.borrow().is_some() {
+        if left < 0 || !callee.live().calls_interpret.get() && runtime_call_hot(vm, callee.live()) {
             match crate::jit::vm_start(vm, callee.live(), new) {
+                // Entered for its runtime countdown, not refused for good:
+                // the next call from the runtime tries again on its own
+                // (`runtime_call_hot`), and the interpreter's calls go on
+                // running it interpreted.
+                VmRun::NotCompiled
+                    if left >= 0
+                        && callee.live().runtime_calls_left.get() != i32::MAX
+                        && !callee.live().calls_interpret.get() => {}
                 VmRun::NotCompiled => not_compiled(callee.live()),
                 VmRun::Interpret => {}
                 VmRun::Returned(v) => {
@@ -6459,6 +6467,31 @@ unsafe fn run_new_frame_js(vm: &mut Vm, callee: *const Code, new: *mut Value, fl
         }
         drive(vm, start.pc, start.acc, start.regs)
     }
+}
+
+/// Whether a call from the runtime to `code` (not counted down by
+/// `calls_left`, or not run out) enters compiled code: if it has some, or
+/// if it is a small loop-free function called so from the runtime often
+/// enough (`Code::runtime_calls_left`). Not such a function past a
+/// quarter of the native stack compiled calls may use (`NATIVE_STACK`):
+/// a recursion through natives (a `map` callback mapping again) takes
+/// more of it at each level compiled than interpreted, and reached the
+/// `RangeError` at depth 1238 compiled all the way, 1490 interpreted
+/// (1371 compiled to half the stack, 1437 to a quarter).
+#[inline]
+fn runtime_call_hot(vm: &Vm, code: &Code) -> bool {
+    let n = code.runtime_calls_left.get();
+    if n == i32::MAX {
+        return code.jit.borrow().is_some();
+    }
+    let here = 0u8;
+    if (&raw const here as usize) < vm.native_limit + NATIVE_STACK / 4 * 3 {
+        return false;
+    }
+    if n > 0 {
+        code.runtime_calls_left.set(n - 1);
+    }
+    n == 0 || code.jit.borrow().is_some()
 }
 
 /// Run frame `regs` of `code` from `start` to its end (it returns to

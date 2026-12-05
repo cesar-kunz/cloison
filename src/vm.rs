@@ -566,6 +566,15 @@ pub struct Code {
     /// Calls left before calls enter compiled code (below zero: they do;
     /// `i32::MAX`: never).
     pub(crate) calls_left: Cell<i32>,
+    /// Calls from the runtime (a native's callback, a getter it runs, a
+    /// compiled call site not inlined) left before they compile the
+    /// function, for a loop-free one too small for `calls_left` to count
+    /// but not under `RUNTIME_ENTRY_SIZE` instructions (`i32::MAX` for
+    /// others): such calls go through a driver either way, entering
+    /// compiled code or the interpreter, while the interpreter's own calls
+    /// would leave it for compiled code and back. Zero once out: calls
+    /// from the runtime enter its compiled code while it has some.
+    pub(crate) runtime_calls_left: Cell<i32>,
     /// Calls never enter compiled code, although loops may: its start is
     /// refused for good (see `jit::vm_run`).
     pub(crate) calls_interpret: Cell<bool>,
@@ -7853,6 +7862,7 @@ impl Vm {
             ctor_shared: Cell::new(false),
             jit: RefCell::new(None),
             calls_left: Cell::new(i32::MAX),
+            runtime_calls_left: Cell::new(i32::MAX),
             calls_interpret: Cell::new(false),
             closures_made: Cell::new(0),
             upvalues_folded: Cell::new(false),
@@ -8586,6 +8596,20 @@ impl Vm {
                     (false, false) if f.captures => self.tier_calls.saturating_mul(LOOP_FREE_CALLS),
                     (false, false) => i32::MAX,
                 };
+                // A small loop-free one, whose calls never count, compiles
+                // after calls from the runtime instead (see
+                // `Code::runtime_calls_left`), if not too small.
+                let runtime_calls_left = if calls_left == i32::MAX
+                    && scan.ops >= RUNTIME_ENTRY_SIZE
+                    && !only_interpreted
+                    && !huge
+                    && !scan.intrinsic
+                    && !(f.captures && scan.ops > CAPTURING_ENTRY_SIZE)
+                {
+                    self.tier_calls.saturating_mul(LOOP_FREE_CALLS)
+                } else {
+                    i32::MAX
+                };
                 let loop_budget = if !only_interpreted && !huge { self.frame_budget } else { i64::MAX };
                 if let Some(into) = into.filter(|_| i == 0) {
                     // The stub's runtime state stays (its constructor's
@@ -8621,6 +8645,7 @@ impl Vm {
                         (*c).interpreted = interpreted;
                         (*c).catches_only = catches_only;
                         c.live().calls_left.set(calls_left);
+                        c.live().runtime_calls_left.set(runtime_calls_left);
                         c.live().loop_budget.set(loop_budget);
                         (*c).lazy = None;
                         crate::gc::code_bytes(c.live().footprint().saturating_sub(before));
@@ -8673,6 +8698,7 @@ impl Vm {
                     closures_made: Cell::new(0),
                     upvalues_folded: Cell::new(false),
                     calls_left: Cell::new(calls_left),
+                    runtime_calls_left: Cell::new(runtime_calls_left),
                     loop_budget: Cell::new(loop_budget),
                     mark: crate::gc::code_epoch().into(),
                     pinned: Cell::new(false),
@@ -9611,6 +9637,20 @@ const INTRINSIC_ENTRY_SIZE: usize = 500;
 /// Instructions past which a loop-free function is entered compiled as
 /// one with a loop is, after more calls (see [`Scan::has_loop`]).
 const ENTRY_COMPILE_SIZE: usize = 64;
+
+/// Instructions from which a smaller loop-free function compiles after
+/// [`LOOP_FREE_CALLS`] times [`TIER_CALLS`] calls from the runtime (a
+/// native's callback, a getter it runs, a compiled call site not inlined),
+/// which then enter its compiled code (see `Code::runtime_calls_left`).
+/// An entry from the runtime costs some 150 instructions more than
+/// interpreting a call does, which a smaller function doesn't win back:
+/// with all of them, MathJax's getters (`get`, 3 instructions, 6.6
+/// million entries) cost +1.9% instructions and TiddlyWiki's `each`
+/// arrow (calling its callback through the runtime once compiled) +0.6%,
+/// for PCjs -3.9% (its canvas getters) and Excalidraw -2.0%. From 16:
+/// -0.2% over seven apps; 24 and 32: -0.5% (PCjs -2.4%, Snap! -1.3%,
+/// TiddlyWiki even); 40: -0.3%.
+const RUNTIME_ENTRY_SIZE: usize = 32;
 
 /// A function whose registers its closures capture and of more
 /// instructions than this counts down [`CAPTURING_ENTRY_CALLS`] times the

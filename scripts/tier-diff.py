@@ -11,10 +11,11 @@ process of its own: by default tests/scripts (whose harness,
 tests/scripts.rs, compares tier budgets in one process, on the value
 only), tests/octane and bench/micro; or the files and directories
 given; and with `--test262=FILTER`, test262's tests whose path under
-test/ contains FILTER, or all with `--test262` (a script test with its harness, run once: sloppy,
-or strict if `onlyStrict`; module tests are left out). Random programs
-are cloison-fuzz's: its `hunt` compares the same configurations, and the
-reference engines.
+test/ contains FILTER, or all with `--test262` (a script test with its
+harness, run once: sloppy, or strict if `onlyStrict`, with the options
+test262's runs pass, `--tail-calls` among them; module tests are left
+out). Random programs are cloison-fuzz's: its `hunt` compares the same
+configurations, and the reference engines.
 
 A difference is run again, every configuration: one whose outcomes don't
 repeat is listed as flaky, with them, not failed (a benchmark printing
@@ -184,6 +185,14 @@ def t262_meta(src):
     return lst("flags"), lst("includes")
 
 
+# The options test262's runs pass (scripts/test262-editions.py): with
+# `--tail-calls` off, the interpreter overflows the VM stack in the tail
+# call tests (`$MAX_ITERATIONS` frames), where compiled code may run a
+# self call in tail position as a jump, so that they differ by tier
+# without either being wrong.
+T262_ARGV = ["--strict-global-check", "--is-html-dda", "--tail-calls"]
+
+
 def t262_jobs(test262, filt, tmp):
     """(name, file, argv) per test262 script test under FILTER, written
     with its harness into `tmp`."""
@@ -211,7 +220,7 @@ def t262_jobs(test262, filt, tmp):
             strict = '"use strict";\n' if "onlyStrict" in flags else ""
             f = pathlib.Path(tmp) / (rel.replace("/", "__"))
             f.write_text(strict + pre + src)
-            argv = ["--no-block"] if "CanBlockIsFalse" in flags else []
+            argv = T262_ARGV + (["--no-block"] if "CanBlockIsFalse" in flags else [])
             jobs.append((rel, f, argv))
     return jobs
 

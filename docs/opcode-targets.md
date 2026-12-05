@@ -189,6 +189,13 @@ is true on NaN). As a value:
 
 LLVM emits `or 6; mov` for the `lea` (`test_lt_ii` & co., one over).
 
+Against a double kept unboxed, `acc` typed nothing (`jlt_f{}`,
+`tlt_j?_f{}`, 7; `teq_j?_f{}`, 9 and 10 with `jne; jnp` for NaN): the
+number tests (`test r14, r12; je rt; cmp r12, r14; jae int`), the int32
+converted (`xorps; cvtsi2sd`) or the double unboxed (`lea; movq`), then
+`ucomisd; jcc L`; the runtime call in the `__slow` helper. `add_f{}`
+(9) the same, with `addsd` and the sum boxed (`movq; sub r12, r14`).
+
 **`TestStrictEqual r`**: int32 both, `cmp esi, r12d; je L` (`teq_j?_ii`).
 Non-doubles: one 64-bit compare of the boxed bits. Doubles: `ucomisd`
 (NaN ≠ NaN, +0 = -0).
@@ -330,6 +337,16 @@ accesses drop `_chk`.
 | `tget_<w>_chk_<loc>` | one over: the kind's immediate held in a register (`mov r10d, imm; cmp eax, r10d`), and the cell test is still the 3-instruction form |
 | `tset_<case>_<loc>` | one over: the key zero-extended again (`mov r10d, r11d`) |
 | `tset_<case>_chk_<loc>` | two over, as above |
+| `tset_<b>_a_<loc>` (a value typed nothing; b8, b16, b32) | the double laid out first: bounds (3), the number tests (`cmp r12, r14; jae int; test r14, r12; je exit`), the double unboxed, `cvttsd2si` with an overflow test, the store: one over (17 against 16; the int32's store out of line) |
+| `tset_c8_a_<loc>`, `tset_c8_f_<loc>` | ok (14, 8): `cvtsd2si` rounds half to even (`frintn` on arm64), `cmp r10, 256; jae out`, out of range 255 or 0 by the sign out of line |
+| `tset_f32_a_<loc>`, `tset_f64_a_<loc>` | ok (12, 11) |
+| `check_acc_key` (a key typed nothing) | ok (2): `cmp r12, r14; jb slow`, a double naming an index made an int32 in `__slow` |
+
+`get_keyed_rt` and `set_keyed_rt` read and write typed arrays of any
+compiled kind in their `__slow` helpers before the runtime call
+(`typed_load_any`, `typed_store_any`): class, int32 key, bounds and
+buffer (10), then the kind read from the header and branched on by
+ranges (a `match` would be a jump table).
 
 ### Group 3: bitwise on registers, `~x`, `-x`, ToNumber, upvalues
 
@@ -389,6 +406,8 @@ keys' array with the generic stencils. Not done.
 | `call` | 13: the call, the result's test, `cmp dword [epoch], imm32; jne exit` | 14: the epoch's immediate through a register |
 | `call_done` | 5 | 6, the same |
 | `call_direct_code` | 26: the direct call as the fall-through | 27, the same |
+| `call_leaf` (a leaf native, `Insn::native` 13) | `push rax; movabs r11, f; mov rax, r12; lea rsp; call; lea rsp; test rax, rax; je exit; mov r12, rax; pop rax` (`push`/`pop` align the call; 0 for a cell argument) | ok (10) |
+| `math_max_ff_m`, `math_min_ff_m` (two doubles) | the double: `mov rax, [r13+k]; cmp rax, r14; jae int; add rax, r14; movq xmm8, rax; ucomisd xmm0, xmm8; jp nan; jne ne; and r10, rax; movq xmm0, r10` (`or` for `min`: ±0 by the bits), the unequal (`cmova`) and NaN out of line | ok (12) |
 
 ### Arrays: `push` and `pop`
 

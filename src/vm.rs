@@ -1146,6 +1146,13 @@ pub struct Vm {
     /// See [`MegaEntry`].
     // gc: cleared forget_lookups; kept free_zombies
     megas: Box<[MegaEntry]>,
+    /// By `megas`' entry, the (shape, name) key (`mega_key`) the runtime's
+    /// keyed loads last missed there: noted on a second miss in a row (see
+    /// [`Vm::mega_note_keyed`]). Keys, not addresses: one left stale only
+    /// notes an entry early.
+    // gc: compared (keys of (shape, name), never followed: one a reused shape address matches only
+    //     notes an entry early, as `mega_note` does from scratch)
+    mega_misses: Box<[u64]>,
     /// See [`MegaStore`].
     // gc: pruned sweep_shapes; kept free_zombies
     mega_stores: Box<[MegaStore]>,
@@ -1986,6 +1993,7 @@ impl Vm {
             proto_epoch: 0,
             lookups: vec![std::cell::Cell::new(LookupEntry::EMPTY); LOOKUPS].into_boxed_slice(),
             megas: vec![MegaEntry::EMPTY; 1 + MEGAS].into_boxed_slice(),
+            mega_misses: vec![0; 1 + MEGAS].into_boxed_slice(),
             mega_stores: vec![MegaStore::EMPTY; 1 + MEGAS].into_boxed_slice(),
             megamorphic: Default::default(),
             interp_megas: vec![InterpMega::EMPTY; INTERP_MEGAS].into_boxed_slice(),
@@ -4258,6 +4266,43 @@ impl Vm {
         self.megas[0].addr = &raw const self.proto_epoch as u64;
         self.megas[mega_index(shape, name.0)] =
             MegaEntry { shape, name: name.0, epoch: self.proto_epoch, off, _pad: 0, addr };
+    }
+
+    /// [`Vm::mega_note`] for a runtime's keyed load of `o[name]` (`o` a
+    /// cell) that missed `Vm::megas`, if its entry is free or the same
+    /// key missed it last: keyed loads' keys outnumber the table at times
+    /// (thousands of names, mostly absent, tested on a few shapes), and
+    /// noting each miss would walk the chain again after `get_keyed` did,
+    /// to write an entry the next key's miss overwrites, evicting named
+    /// loads' entries.
+    pub(crate) fn mega_note_keyed(&mut self, o: Value, name: Atom) {
+        let shape = Obj::of(o).shape() as u64;
+        let (k, key) = (mega_index(shape, name.0), shape ^ (name.0 as u64) << 32);
+        if self.megas[k].shape != 0 && std::mem::replace(&mut self.mega_misses[k], key) != key {
+            return;
+        }
+        self.mega_note(o, name);
+    }
+
+    /// `o.name` as `Vm::megas` has it, if it does (as the `get_named_rt`
+    /// stencils read it: `mega_load`), for the runtime's keyed loads.
+    #[inline]
+    pub(crate) fn mega_get(&self, o: Obj, name: Atom) -> Option<Value> {
+        let shape = o.shape() as u64;
+        let e = &self.megas[mega_index(shape, name.0)];
+        if e.shape != shape || e.name != name.0 {
+            return None;
+        }
+        if e.addr == 0 {
+            // (`off` is the slot's location, or `!(byte offset)` into the
+            // out-of-line slots: see `mega_note`.)
+            let loc = if e.off >= 0 { e.off } else { !((!e.off) / 8) };
+            return Some(o.slot_value(loc));
+        }
+        // SAFETY: a prototype's slot (or `ABSENT`) while the prototype
+        // epoch holds: moving or reshaping the prototype moves the epoch
+        // or clears the table (`forget_lookups`).
+        (e.epoch == self.proto_epoch).then(|| unsafe { *(e.addr as *const Value) })
     }
 
     /// [`Vm::lookup`], without its cache.

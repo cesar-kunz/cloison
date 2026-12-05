@@ -40,6 +40,6 @@
 1 src/temporal/zoned.rs
 43 src/typed.rs
 1 src/value.rs
-184 src/vm.rs
+185 src/vm.rs
 206 stencils/stencils.rs
 236 (Obj::from_ptr bridges)

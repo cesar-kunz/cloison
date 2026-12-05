@@ -1399,6 +1399,12 @@ stencil_slow!("jlt_smi"; |s| {
     }
     next!(s)
 }; |s| {
+    if is_num(s.tag, s.acc) {
+        if num(s.tag, s.acc) < i2f(imm()) {
+            jump!(s)
+        }
+        next!(s)
+    }
     if rt_less_than!(s, s.acc, Value::from_i32(imm())) {
         jump!(s)
     }
@@ -1617,6 +1623,13 @@ macro_rules! boxed_location {
             next!(s)
         }; |s| {
             let rhs = get!($loc, s);
+            // Two numbers, one a double: compared here (NaN: false).
+            if is_num(s.tag, s.acc) && is_num(s.tag, rhs) {
+                if num(s.tag, s.acc) < num(s.tag, rhs) {
+                    jump!(s)
+                }
+                next!(s)
+            }
             if rt_less_than!(s, s.acc, rhs) {
                 jump!(s)
             }
@@ -1692,9 +1705,17 @@ macro_rules! fp_slot {
             next!(s)
         });
 
-        // target x86_64 add_f{}: 11 runtime call, `push rax` … `pop rax` for alignment (judged 2026-10-26)
-        // target aarch64 add_f{}: 9 now 10 runtime call: `str x30` / `ldr x30`, not the frame-pointer `stp; mov x29, sp; ldp` (judged 2026-10-26)
-        stencil!("add_f", $k; |s| {
+        // target x86_64 add_f{}: 9 a number, the double: `test r14, r12; je rt; cmp r12, r14; jae int; add r12, r14; movq xmm8, r12; addsd xmm8, xmm1; movq r12, xmm8; sub r12, r14`, the int32 converted out of line, the runtime call in the `__slow` helper (2026-12-05)
+        // target aarch64 add_f{}: 9 now 10 as on x86-64: `tst; b.eq rt; cmp; b.lo int; add; fmov; fadd; fmov; sub`; LLVM joins the int32's `scvtf` path with a branch (2026-12-05)
+        // A number: the double sum here (BeepBox's synths made 110 M
+        // runtime calls a run); anything else through the runtime.
+        stencil_slow!("add_f", $k; |s| {
+            if is_num(s.tag, s.acc) {
+                s.acc = s.tag.encode_f64(s.f[$k] + num(s.tag, s.acc));
+                next!(s)
+            }
+            slow!(s)
+        }; |s| {
             let rhs = s.tag.encode_f64(s.f[$k]);
             s.acc = rt_add!(s, s.acc, rhs);
             next!(s)
@@ -1712,7 +1733,15 @@ macro_rules! fp_slot {
             next!(s)
         });
 
-        stencil!("jlt_f", $k; |s| {
+        stencil_slow!("jlt_f", $k; |s| {
+            if is_num(s.tag, s.acc) {
+                if num(s.tag, s.acc) < s.f[$k] {
+                    jump!(s)
+                }
+                next!(s)
+            }
+            slow!(s)
+        }; |s| {
             let rhs = s.tag.encode_f64(s.f[$k]);
             if rt_less_than!(s, s.acc, rhs) {
                 jump!(s)
@@ -1987,6 +2016,11 @@ macro_rules! int_slot {
             }
             slow!(s)
         }; |s| {
+            // A number (a double, an int32 overflowing): the double sum.
+            if is_num(s.tag, s.acc) {
+                s.acc = s.tag.encode_f64(i2f(raw(s.g[$k])) + num(s.tag, s.acc));
+                next!(s)
+            }
             let rhs = s.tag.box_i32(raw(s.g[$k]));
             s.acc = rt_add!(s, s.acc, rhs);
             next!(s)
@@ -2026,6 +2060,12 @@ macro_rules! int_slot {
             }
             next!(s)
         }; |s| {
+            if is_num(s.tag, s.acc) {
+                if num(s.tag, s.acc) < i2f(raw(s.g[$k])) {
+                    jump!(s)
+                }
+                next!(s)
+            }
             let rhs = s.tag.box_i32(raw(s.g[$k]));
             if rt_less_than!(s, s.acc, rhs) {
                 jump!(s)
@@ -3065,6 +3105,9 @@ macro_rules! cmp_smi {
             }
             slow!(s)
         }; |s| {
+            if is_num(s.tag, s.acc) {
+                act!($act, s, num(s.tag, s.acc) == i2f(imm()))
+            }
             let c = rt_loose_eq!(s, s.acc, Value::from_i32(imm()));
             act!($act, s, c)
         });
@@ -3248,8 +3291,19 @@ unsafe fn string_unit_string(o: Value, i: u32) -> Option<Value> {
     }
 }
 
-/// What `==` gives in a slow path before the runtime (`lt`: nothing).
+/// What a relation gives in a slow path before the runtime: on two
+/// numbers (one a double), compared as doubles (NaN unordered, unequal);
+/// `==` on two strings told apart.
 macro_rules! slow_rel {
+    ($rel:ident, $tag:expr, $l:expr, $r:expr) => {
+        if is_num($tag, $l) && is_num($tag, $r) {
+            Some(rel!($rel, num($tag, $l), num($tag, $r)))
+        } else {
+            slow_rel_other!($rel, $tag, $l, $r)
+        }
+    };
+}
+macro_rules! slow_rel_other {
     (lt, $tag:expr, $l:expr, $r:expr) => {
         None::<bool>
     };
@@ -3325,13 +3379,18 @@ macro_rules! cmp_boxed {
 /// A comparison family on an FP slot (an unboxed double).
 macro_rules! cmp_fp {
     ($k:tt, $rel:ident, $act:ident, $name:literal) => {
-        // target x86_64 teq_jt_f{},jlt_f{}: 12 `push rax; movq; sub r, r14; mov; lea rsp; call; lea rsp; cmp rax, -1; je exit; test al, 1; jnz L; pop rax` (judged 2026-10-26)
-        // target x86_64 teq_jf_f{},tlt_jf_f{}: 12 now 13 as `teq_jt_f{}` with `jz L`, not `jne` over a `jmp L` (judged 2026-10-26)
-        // target aarch64 teq_jt_f{},jlt_f{}: 9 now 10 `stp x29, x30; fmov; mov; sub; bl; ldp x29, x30; cmn x8, #1; b.eq exit; tbnz w8, #0, L`: no `mov x29, sp` (judged 2026-10-26)
-        // target aarch64 teq_jf_f{},tlt_jf_f{}: 9 now 11 as `teq_jt_f{}` with `tbz` (judged 2026-10-26)
-        // target x86_64 test_eq_f{}: 12 now 13 runtime call: `and eax, 1; lea r12, [rax+6]` for `and; or; mov` (judged 2026-10-26)
-        // target aarch64 test_eq_f{}: 10 now 11 runtime call: `str x30` / `ldr x30`, not the frame-pointer `stp; mov x29, sp; ldp` (judged 2026-10-26)
-        stencil!($name, "_f", $k; |s| {
+        // target x86_64 jlt_f{},tlt_j?_f{}: 7 a number `acc` compared with the slot: `test r14, r12; je rt; cmp r12, r14; jae int` then `xorps; cvtsi2sd; ucomisd; jcc L` laid out first, the double's (`lea; movq; ucomisd; jcc`) after; the runtime call in the `__slow` helper (2026-12-05)
+        // target x86_64 teq_jt_f{}: 9 as `tlt_jt_f{}` with `jne; jnp` for the unordered case (2026-12-05)
+        // target x86_64 teq_jf_f{}: 10 as `teq_jt_f{}` (2026-12-05)
+        // target aarch64 jlt_f{},tlt_j?_f{},teq_j?_f{}: 9 `tst; b.eq rt; cmp; b.hs dbl; scvtf; fcmp; b.cc L`, the double's (`add; fmov; fcmp`) after (2026-12-05)
+        // target x86_64 test_eq_f{}: 7 the int32 path, the double's (`add r12, r14; movq xmm8, r12`) beside it: `cmpeqsd xmm8, xmm1; movq rax, xmm8; mov r12d, 6; sub r12, rax` (2026-12-05)
+        // target aarch64 test_eq_f{}: 9 now 10 `tst; b.eq rt; cmp; b.hs dbl; scvtf` (or `add; fmov`), `fcmp; mov w20, #6; cinc x20, x20, eq` (2026-12-05)
+        stencil_slow!($name, "_f", $k; |s| {
+            if is_num(s.tag, s.acc) {
+                act!($act, s, rel!($rel, s.f[$k], num(s.tag, s.acc)))
+            }
+            slow!(s)
+        }; |s| {
             let l = s.tag.encode_f64(s.f[$k]);
             let c = rel_rt!($rel, s, l, s.acc);
             act!($act, s, c)
@@ -3360,6 +3419,9 @@ macro_rules! cmp_int {
             }
             slow!(s)
         }; |s| {
+            if is_num(s.tag, s.acc) {
+                act!($act, s, rel!($rel, i2f(raw(s.g[$k])), num(s.tag, s.acc)))
+            }
             let l = s.tag.box_i32(raw(s.g[$k]));
             let c = rel_rt!($rel, s, l, s.acc);
             act!($act, s, c)
@@ -4708,6 +4770,11 @@ stencil_slow!("jrel_smi"; |s| {
     }
     slow!(s)
 }; |s| {
+    if is_num(s.tag, s.acc) {
+        let (a, b) = (i2f(imm()), num(s.tag, s.acc));
+        let o = if a < b { 0 } else if a == b { 1 } else if a > b { 2 } else { 3 };
+        act!(jt, s, holds(imm64_u32() as i32, o))
+    }
     let c = holds(imm64_u32() as i32, rt_compare!(s, Value::from_i32(imm()), s.acc));
     act!(jt, s, c)
 });

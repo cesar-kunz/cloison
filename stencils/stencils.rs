@@ -5423,11 +5423,11 @@ unsafe fn mega_load(tag: NumberTag, o: Value) -> Option<Value> {
 /// `mega_load`'s; `v` boxed) as the runtime's megamorphic store table
 /// (at `imm64b`; see `vm::MegaStore`) has it, if it does, as the
 /// interpreter's store cache does: whether it did. `int`: `v` is an int32,
-/// which fits only an any-value field or an int32's, and needs no barrier.
-/// (An int32 into a `Num` field, which takes it as a double, is left to
-/// the runtime.)
+/// which needs no barrier. An int32 into a `Num` field is stored as the
+/// double it is (as the runtime stores it: SiYuan's coordinates, 35 M
+/// stores a run through the runtime).
 #[inline(always)]
-unsafe fn mega_store(tag: NumberTag, o: Value, v: Value, int: bool) -> bool {
+unsafe fn mega_store(tag: NumberTag, o: Value, mut v: Value, int: bool) -> bool {
     unsafe {
         if !is_cell_g(tag, o) {
             return false;
@@ -5460,7 +5460,11 @@ unsafe fn mega_store(tag: NumberTag, o: Value, v: Value, int: bool) -> bool {
                     is_cell(tag, v) && (*cell(v)).shape == ft
                 };
             if !fits {
-                return false;
+                if ft != FIELD_NUM || !(int || tag.is_int32(v)) {
+                    return false;
+                }
+                core::hint::cold_path();
+                v = Value::from_f64_arith(v.as_i32_unchecked() as f64);
             }
         }
         let loc = (*e).loc;
@@ -6393,10 +6397,10 @@ macro_rules! property_location {
             s.acc = Value::from_bits(r);
             next!(s)
         });
-        // target x86_64 set_named_rt_g{}: 42 fallthrough 25 the probe (way 1 cold), `mov [rdi+r11], r12`, the barrier (16): an any-value field's 46 (the fall-through: an int32 field's store of a non-int32, to `__slow`; was 82 with tag and slots spilled, 2026-10-28)
-        // target x86_64 set_named_rt_m: 43 now 54 as `_g`, the slot loaded first, with `push rbp` (2026-10-28)
-        // target aarch64 set_named_rt_g{}: 47 the probe (way 1 cold), `str x20, [x24, x10]`, the barrier (15) (2026-10-28)
-        // target aarch64 set_named_rt_m: 48 fallthrough 43 (the fall-through stores a value no barrier needs, the barrier's test and a transition's capacity in `props`' cell cold; 2026-10-28)
+        // target x86_64 set_named_rt_g{}: 42 now 55 the probe (way 1 cold), `mov [rdi+r11], r12`, the barrier (16): an any-value field's 46 (the counted path now an int32 converted for a double field, out of line; was 82 with tag and slots spilled, 2026-10-28; judged 2026-12-05)
+        // target x86_64 set_named_rt_m: 43 now 57 as `_g`, the slot loaded first, with `push rbp`, the value copied for the int32's conversion (2026-12-05)
+        // target aarch64 set_named_rt_g{}: 47 now 49 the probe (way 1 cold), `str x20, [x24, x10]`, the barrier (15) (2026-10-28; the int32 copied for a double field's conversion, 2026-12-05)
+        // target aarch64 set_named_rt_m: 48 fallthrough 45 (the int32 copied for a double field's conversion; the fall-through stores a value no barrier needs, the barrier's test and a transition's capacity in `props`' cell cold; 2026-10-28)
         // As `get_named_rt_`, but jumping where it would leave (to a
         // call of a native that loads: a site at a bytecode getter, see
         // `Lowering::via_call`), `acc` `undefined`.
@@ -6433,8 +6437,8 @@ macro_rules! property_location {
             }
             next!(s)
         });
-        // target x86_64 set_named_rt_i_g{}: 27 now 28 the probe (way 1 cold), `cmp qword [r11+16], 2; jae`, `or rax, r14; mov [rdi+r10], rax`: no barrier for an int (was 58, 2026-10-28)
-        // target x86_64 set_named_rt_i_m: 28 now 32 as `_g`, the slot loaded first (2026-10-28)
+        // target x86_64 set_named_rt_i_g{}: 27 now 30 the probe (way 1 cold), `cmp qword [r11+16], 2; jae`, `or rax, r14; mov [rdi+r10], rax`: no barrier for an int (was 58, 2026-10-28; the double field's conversion out of line, 2026-12-05)
+        // target x86_64 set_named_rt_i_m: 28 now 33 as `_g`, the slot loaded first (2026-12-05)
         // target aarch64 set_named_rt_i_g{}: 34 now 35 the probe, `orr x20, x22, x20; str` (was 38, 2026-10-28)
         // target aarch64 set_named_rt_i_m: 35 now 36 (2026-10-28)
         stencil_slow!("set_named_rt_i_", loc!($loc); |s| {

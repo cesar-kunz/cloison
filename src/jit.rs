@@ -3108,6 +3108,14 @@ impl Insn {
         self.native == 11
     }
 
+    /// A call compiled as one of the natives `lower` inlines or calls
+    /// directly, after its callee's guard (unless proven) and its
+    /// argument's load, at its place: the instruction an exit there is
+    /// counted to (see [`Snapshot::exit_at`]).
+    fn inlined_native(&self) -> bool {
+        self.op == Op::Call && self.native != 0 && !self.own_push && !self.rt_intrinsic()
+    }
+
     /// The first of the two registers of `IteratorOpen`'s state, if the
     /// instruction writes them in memory, through the runtime (see
     /// [`Insn::rt_intrinsic`]): `IteratorOpen`, `IteratorNext` or
@@ -13084,8 +13092,9 @@ impl Snapshot {
 pub(crate) struct Snapshot {
     insns: Rc<[Insn]>,
     /// The instruction an exit at (frame, bytecode offset) leaves at: the
-    /// first there, not a hoisted check (looked up at every exit, it took a
-    /// scan of thousands of instructions in TypeScript's inlining
+    /// first there (an inlined native rather than its argument's load
+    /// before it), not a hoisted check (looked up at every exit, it took
+    /// a scan of thousands of instructions in TypeScript's inlining
     /// functions). Those instructions, ordered by frame and offset (see
     /// [`Snapshot::exit_at`]; a map keyed by both took TypeScript 14 MB).
     exit_at: Box<[u32]>,
@@ -18800,6 +18809,21 @@ impl JitFunction {
                 (0..insns.len() as u32).filter(|&k| insns[k as usize].hoisted.get().is_none()).collect();
             exit_at.sort_by_key(|&k| (insns[k as usize].frame, insns[k as usize].pc));
             exit_at.dedup_by_key(|k| (insns[*k as usize].frame, insns[*k as usize].pc));
+            // An inlined native's exits are its own, not those of the
+            // argument's load before it (with the callee proven, no guard
+            // there): counted as a check, they never gave the native up,
+            // and the site went on exiting at each lowering until the
+            // function was out of compilations.
+            for k in exit_at.iter_mut() {
+                let place = |i: &Insn| (i.frame, i.pc);
+                let first = &insns[*k as usize];
+                if first.guard == 0 && !first.bail && first.native == 0 {
+                    let mut at = insns[*k as usize..].iter().take_while(|i| place(i) == place(first));
+                    if let Some(n) = at.position(|i| i.inlined_native() && i.hoisted.get().is_none()) {
+                        *k += n as u32;
+                    }
+                }
+            }
             vm.snap = Rc::new(Snapshot {
                 insns,
                 exit_at: exit_at.into(),

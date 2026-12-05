@@ -15868,6 +15868,14 @@ impl Lowering<'_> {
                 self.push(i, Prop::None);
                 continue;
             }
+            // A derived class's constructor returning `undefined`: its
+            // `this`, leaving (for the intrinsic, which throws) if still
+            // the hole.
+            if i.rt_intrinsic() && !i.bail && i.ic == crate::intrinsics::DERIVED_THIS_ID as u32 {
+                self.push(synth(Op::Ldar, i.reg2, frame, i.pc), Prop::None);
+                self.push(synth(Op::CheckHole, 0, frame, i.pc), Prop::None);
+                continue;
+            }
             // Through the runtime, over its window, then the compiled
             // function's epoch checked, as after a call. (Not if a register
             // of the window is a parameter renamed to its argument's: the

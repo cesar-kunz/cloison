@@ -3463,7 +3463,7 @@ impl<'a> Gen<'a> {
             self.in_params = false;
         }
         self.emit(Op::LdaUndefined, &[]);
-        self.derived_return(self.f.pos)?;
+        self.derived_return(self.f.pos, true)?;
         self.emit(Op::Return, &[]);
         while !self.deferred.is_empty() {
             let (l, s) = self.deferred.remove(0);
@@ -8263,7 +8263,8 @@ impl<'a> Gen<'a> {
     /// `return acc`: through the `finally` blocks being left. (A derived
     /// class's constructor checks what it returns after them, outside its
     /// `try`s: `derived_return`.)
-    fn return_acc(&mut self, pos: Pos) -> R<()> {
+    /// (`undefined`: `acc` is known to hold it.)
+    fn return_acc(&mut self, pos: Pos, undefined: bool) -> R<()> {
         if self.trys.iter().any(|t| t.finally.is_some() || t.close.is_some())
             || self.f.class_kind == 3 && !self.trys.is_empty()
         {
@@ -8273,12 +8274,12 @@ impl<'a> Gen<'a> {
             self.star(r);
             self.leave_trys(0)?;
             self.ldar(r);
-            self.derived_return(pos)?;
+            self.derived_return(pos, undefined)?;
             self.emit(Op::Return, &[]);
             self.reenter_trys(0);
             self.temp = mark;
         } else {
-            self.derived_return(pos)?;
+            self.derived_return(pos, undefined)?;
             self.emit(Op::Return, &[]);
         }
         Ok(())
@@ -8355,12 +8356,12 @@ impl<'a> Gen<'a> {
             self.intrinsic("generator_mode", g, 1);
             self.compare_jump(Op::JumpIfStrictEqualSmi, Arg::Imm(1), rejected);
             self.ldar(v);
-            self.return_acc(pos)?;
+            self.return_acc(pos, false)?;
             self.bind(rejected);
             self.ldar(v);
             self.emit(Op::Throw, &[]);
         } else {
-            self.return_acc(pos)?;
+            self.return_acc(pos, false)?;
         }
         self.bind(done);
         self.ldar(v);
@@ -8418,7 +8419,7 @@ impl<'a> Gen<'a> {
         self.jump(end);
         self.bind(ret);
         self.ldar(v);
-        self.return_acc(pos)?;
+        self.return_acc(pos, false)?;
         self.bind(end);
         self.ldar(v);
         self.temp = mark;
@@ -8530,7 +8531,7 @@ impl<'a> Gen<'a> {
         self.jump(end);
         self.bind(ret);
         self.ldar(v);
-        self.return_acc(pos)?;
+        self.return_acc(pos, false)?;
         self.bind(end);
         self.ldar(v);
         self.temp = mark;
@@ -8539,11 +8540,25 @@ impl<'a> Gen<'a> {
 
     /// A derived class's constructor returning `acc`: the object it
     /// returns, else `this` (see `intrinsics::derived_return`).
-    fn derived_return(&mut self, pos: Pos) -> R<()> {
+    fn derived_return(&mut self, pos: Pos, undefined: bool) -> R<()> {
         if self.f.class_kind != 3 || !self.reachable {
             return Ok(());
         }
         let mark = self.temp;
+        // `undefined` returned (`return;`, the end): `this`, checked
+        // initialized (`derived_this`, which compiled code makes inline).
+        if undefined {
+            let t = self.alloc(pos)?;
+            if self.f.uses_this {
+                self.load_raw("%this", pos)?;
+                self.star(t);
+            } else {
+                self.mov(0, t);
+            }
+            self.intrinsic("derived_this", t, 1);
+            self.temp = mark;
+            return Ok(());
+        }
         let v = self.alloc(pos)?;
         self.star(v);
         let t = self.alloc(pos)?;
@@ -8927,7 +8942,7 @@ impl<'a> Gen<'a> {
                 if self.f.is_async && self.f.generator && e.is_some() {
                     self.yield_acc(s.pos)?;
                 }
-                self.return_acc(s.pos)?;
+                self.return_acc(s.pos, e.is_none())?;
             }
             StmtKind::Break(label) | StmtKind::Continue(label) => {
                 let brk = matches!(s.kind, StmtKind::Break(_));

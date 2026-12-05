@@ -5318,9 +5318,26 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         // `Math.max` and `Math.min`: the first in its window register (in
         // memory), the second boxed in `acc`; one of them, as it is (an
         // int32 stays one: a double would widen the fields it goes to).
+        // Of two int32s, an int32; of two doubles, a double (`_ff`, in
+        // `facc`: BeepBox's limiter's `Math.max` of two `Math.abs` typed
+        // what followed it, all through the generic arithmetic).
         _ if insn.native == 8 || insn.native == 9 => {
-            out.acc = Any;
-            return Sel::new(if insn.native == 8 { "math_max" } else { "math_min" }, "", out);
+            let first = st.regs.get(insn.reg2 as usize + 1).copied().unwrap_or(Any);
+            let base = if insn.native == 8 { "math_max" } else { "math_min" };
+            return match (first, st.acc) {
+                (F64, F64) => {
+                    out.acc = F64;
+                    Sel::new(base, "ff", out)
+                }
+                (I32, I32) => {
+                    out.acc = I32;
+                    Sel::new(base, "", out)
+                }
+                _ => {
+                    out.acc = Any;
+                    Sel::new(base, "", out)
+                }
+            };
         }
         _ if insn.native == 5 => {
             let case = if st.acc == I32 { "i" } else { "" };
@@ -8611,6 +8628,9 @@ fn stencil_for(
         ("math_max" | "math_min", _) => {
             let x = insn.reg2 + 1;
             pre.extend(spill_piece(homes.get(x as usize).copied().unwrap_or(Home::Mem), x));
+            if sel.case == "ff" {
+                return (pre, cat!(sel.base, "_ff_m"));
+            }
             box_acc(&mut pre);
             cat!(sel.base, "_m")
         }

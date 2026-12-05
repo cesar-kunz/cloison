@@ -3,7 +3,7 @@
 Every property access and inlined builtin that compiled code runs inline,
 with what it checks and what makes the cases it doesn't check safe. Look
 here first when adding a fast path, and keep these properties true when
-changing the object model. As of 2026-12-04: stencils by name
+changing the object model. As of 2026-12-05: stencils by name
 (`stencils/stencils.rs`), their selection by function (`src/jit.rs`:
 `select_types`, `select_cached`, `stencil_for` and the `Lowering`
 methods).
@@ -132,6 +132,18 @@ loaded from a prototype slot holding it (`proven_callee`, valid under
 the prototype epoch); a replaced builtin fails the guard or drops the
 code. Another realm's builtin is another object.
 
+An exit at an inlined builtin counts toward giving its site up, as an
+exit at a guard does (`callee_exits`): past `MAX_PROPERTY_EXITS`, the
+next lowering compiles a call. Exits are counted to the instruction
+they leave at, looked up by frame and bytecode offset
+(`Snapshot::exit_at`): the first instruction at that place, but the
+builtin's own call (`Insn::inlined_native`) when the first there is
+neither a guard, a bail nor a builtin. With the callee proven, the
+first instruction there is the argument's load the lowering puts
+before the call, a plain move: counted to it, an exit on a non-number
+would count as a check's, leave the builtin chosen, and the site exit
+again at each lowering until the function is out of compilations.
+
 | Builtin | Stencils | Checks | Why the rest is safe |
 |---|---|---|---|
 | `push` (1) | `array_push_*`, `_i`, `_knc` | `is_array` (not `_nc`, `_knc`); the value fits `elems_code`; `len < cap`; else `push_transition` (none for a value that fits) or `rt_array_push`, after exiting on any flag but `EXTERNAL`, `PROTOTYPE`, and for `_knc` on a value that doesn't fit | Not inlined under `indices_protected`. Flagged arrays have `NO_ELEMENTS`. **The push may change the array's shape**: onto a receiver whose elements are numbers (`Int`, `Num`), `_knc` exits instead, and the push is compiled as widening once it did (`widened`); otherwise an array's `Obj` type becomes `Ext` after it in every register, but where its elements take the value (`push_keeps_shape`), and only for the receiver's shape where that is exact. |
@@ -142,7 +154,35 @@ code. Another realm's builtin is another object.
 | `Math.sqrt` (6), `max`/`min` of two (8, 9) | `math_sqrt*`, `math_max*`, `math_min*` | numbers; a non-number exits (its conversion may run code) | NaN and ±0 handled. Of two int32s typed int32 (one of them); of two doubles `math_max_ff_m`/`math_min_ff_m`, typed double. |
 | `Math.pow` (7) | `math_pow*` | | Always `math::pow`, the builtin's and `**`'s. |
 | `Math.abs` (12) | `math_abs*` | numbers; a non-number exits; `_i` exits at -2**31 (`acc` unchanged) | The sign bit cleared: -0 is +0, NaN stays NaN; the boxed form boxes `abs(-2**31)` as a double. |
-| a leaf native of one argument (13: `Math.floor`, `Math.sin`, …; `Code::leaf`) | `call_leaf` | the callee guarded; a cell argument exits (its conversion may run code) | Only a native of the calling code's realm (`leaf_native`, at lowering: the interpreter's `leaf_call` checks it as it calls). `cloison_rt_leaf` calls its Rust function with `vm.callee` the function (`Prop::Leaf`), without a frame, safepoint or callee record: it runs no JS, allocates nothing, throws nothing on a non-cell; no epoch check after. |
+| a leaf native of one argument (13: `Math.floor`, `Math.sin`, …; `Code::leaf`) | `call_leaf` | the callee guarded; a cell argument exits before the call (`cloison_rt_leaf` returns 0: its conversion may run code), the interpreter calls it | A leaf is a native marked so (`Code::leaf`) because, given no cell, it runs no JS, allocates no cell, throws nothing and doesn't recurse. Only a native of the calling code's realm (`leaf_native`, at lowering: the interpreter's `leaf_call` checks it as it calls; compiled code's realm is its code's). `cloison_rt_leaf` calls its Rust function with `vm.callee` the function (`Prop::Leaf`), without a frame, safepoint or callee record; no epoch check after. |
+
+## Numbers of no known type
+
+A value the lowering has no type for is boxed, and the generic
+stencils test it. Their fast paths take int32s; their slow pieces
+(`__slow` helpers, out of line) take two numbers before the runtime
+call, which converts anything else and may run code:
+
+- **Relations and `==`** (`jlt_*`, `tlt_*`, `test_lt_*`, their forms
+  against a constant, `jrel_smi`): two numbers, one a double, compare as
+  doubles, NaN unordered and unequal, as the runtime has them. Not `===`'s
+  helpers, which keep their runtime call.
+- **Against a number kept unboxed**: a double in an `_f` slot
+  (`add_f*`, `jlt_f*`, `tlt_j?_f*`, `teq_*_f*`, `test_eq_f*`) is added
+  to or compared with a boxed number in `acc` as doubles (an int32
+  converted), inline; anything else goes to the runtime from the
+  `__slow` helper, so the numbers' path makes no stack adjustment. An
+  int32 in a `_u` slot, whose fast path takes an int32 `acc`, does the
+  same for a double (or an overflow) in its `__slow` helper.
+- **`Math.max`, `Math.min`** of two: of two int32s typed int32 (the
+  result is one of them); of two doubles `math_max_ff_m`/`math_min_ff_m`,
+  typed double: NaN if either is, `max(-0, +0)` +0 (the bits and-ed),
+  `min`'s -0 (or-ed). Other mixes take the generic stencil, its result
+  typed nothing (a double where an int32 field was would widen it).
+- **Typed arrays' keys and values** (above): `check_acc_key` takes a
+  double key naming an index; `tset_*_a` stores an untyped number;
+  `get_keyed_rt` and `set_keyed_rt` read and write any compiled kind
+  (`typed_load_any`, `typed_store_any`) where a site met several.
 
 ## Iteration
 

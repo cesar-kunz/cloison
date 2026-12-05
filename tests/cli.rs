@@ -1136,3 +1136,39 @@ fn async_function_variables_live_across_awaits() {
     "#;
     prints_in_both_modes("async-registers", src, &[], "10/10/01234 RangeError:awaited:awaited 90000");
 }
+
+/// A native compiled inline (`Math.abs`) leaves on a cell argument, whose
+/// conversion may run code. With its callee proven (no guard before it),
+/// such exits were counted to the argument's load before the call, as a
+/// check: the site was never given up, and left again at each lowering,
+/// then at each entry once the function was out of compilations (every
+/// call here). Counted to the native, a few exits give it up.
+#[test]
+fn an_inlined_native_leaving_on_a_cell_is_given_up() {
+    for native in ["abs"] {
+        let src = format!(
+            "var src = [];\n\
+             for (var i = 0; i < 1000; i++) src.push(i % 100 == 0 ? '3.5' : i * 0.5);\n\
+             function f(src) {{\n\
+             \x20 var s = 0;\n\
+             \x20 for (var i = 0; i < src.length; i++) {{\n\
+             \x20   var y = Math.{native}(src[i]);\n\
+             \x20   s += y * 3 + (y & 7) - (i % 5) + (s > 1e9 ? 1 : 0);\n\
+             \x20 }}\n\
+             \x20 return s;\n\
+             }}\n\
+             var t = 0;\n\
+             for (var r = 0; r < 2000; r++) t += f(src);\n\
+             print(t);"
+        );
+        let out = cloison(&format!("native-cell-{native}"), &src).env("CLOISON_EXITS", "1").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        let calls: u64 = err
+            .lines()
+            .filter(|l| l.contains(" Call ["))
+            .map(|l| l.split_whitespace().next().unwrap().parse::<u64>().unwrap())
+            .sum();
+        assert!(calls < 50, "Math.{native}: {calls} exits at the call\n{err}");
+        assert_eq!(out.status.code(), Some(0), "{err}");
+    }
+}

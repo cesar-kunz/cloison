@@ -6103,13 +6103,18 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         // A number into a typed array of the kind the cache saw: stored as
         // the kind stores it (`tset_*`), the key in a scratch register (see
         // `stencil_for`); checked to be one unless the receiver's shape
-        // says so (`_chk`, against `typed_class_kind`).
+        // says so (`_chk`, against `typed_class_kind`). A value of no
+        // known type boxed (`_a`): an int32 or a double stored as such,
+        // anything else exiting (past `MAX_PROPERTY_EXITS`, the site goes
+        // through the runtime).
         Op::SetKeyed
             if let Some(Prop::Typed { kind }) = spec.props.get(i).copied()
-                && matches!(st.acc, I32 | F64)
-                && typed_store(Some(kind), st.acc == I32).is_some() =>
+                && let Some(case) = match st.acc {
+                    I32 | F64 => typed_store(Some(kind), st.acc == I32),
+                    Any => typed_store_any(kind),
+                    _ => None,
+                } =>
         {
-            let case = typed_store(Some(kind), st.acc == I32).unwrap();
             let known = reg.shape().and_then(typed_kind) == Some(kind);
             let case = match (known, spec.views_detached) {
                 (true, false) => case,
@@ -6677,7 +6682,7 @@ fn typed_store(kind: Option<u8>, int: bool) -> Option<&'static str> {
         (K::I8 | K::U8, true) => "b8_i",
         (K::I8 | K::U8, false) => "b8_f",
         (K::U8Clamped, true) => "c8_i",
-        (K::U8Clamped, false) => return None,
+        (K::U8Clamped, false) => "c8_f",
         (K::I16 | K::U16, true) => "b16_i",
         (K::I16 | K::U16, false) => "b16_f",
         (K::I32 | K::U32, true) => "b32_i",
@@ -6690,12 +6695,34 @@ fn typed_store(kind: Option<u8>, int: bool) -> Option<&'static str> {
     })
 }
 
+/// The `tset_*` case storing a boxed value of any type into a typed array
+/// of kind `kind` (`_a`): an int32 or a double, else exiting.
+fn typed_store_any(kind: u8) -> Option<&'static str> {
+    use crate::object::TypedKind as K;
+    Some(match K::from_u8(kind) {
+        K::I8 | K::U8 => "b8_a",
+        K::U8Clamped => "c8_a",
+        K::I16 | K::U16 => "b16_a",
+        K::I32 | K::U32 => "b32_a",
+        K::F32 => "f32_a",
+        K::F64 => "f64_a",
+        K::I64 | K::U64 | K::F16 => return None,
+    })
+}
+
 /// The checking variant (`_chk`) of a `tset_*` case.
 fn typed_checked(case: &str) -> &'static str {
     match case {
         "b8_i" => "b8_i_chk",
         "b8_f" => "b8_f_chk",
         "c8_i" => "c8_i_chk",
+        "c8_f" => "c8_f_chk",
+        "b8_a" => "b8_a_chk",
+        "c8_a" => "c8_a_chk",
+        "b16_a" => "b16_a_chk",
+        "b32_a" => "b32_a_chk",
+        "f32_a" => "f32_a_chk",
+        "f64_a" => "f64_a_chk",
         "b16_i" => "b16_i_chk",
         "b16_f" => "b16_f_chk",
         "b32_i" => "b32_i_chk",
@@ -6710,13 +6737,15 @@ fn typed_checked(case: &str) -> &'static str {
 /// The variant of a `tset_*` case checking the view's buffer (`_d`), and
 /// its class and kind too (`_dchk`): see `Spec::views_detached`.
 fn typed_detached(case: &str, checked: bool) -> &'static str {
-    const CASES: [&str; 11] =
-        ["b8_i", "b8_f", "c8_i", "b16_i", "b16_f", "b32_i", "b32_f", "f32_i", "f32_f", "f64_i", "f64_f"];
-    const D: [&str; 11] = [
-        "b8_i_d", "b8_f_d", "c8_i_d", "b16_i_d", "b16_f_d", "b32_i_d", "b32_f_d", "f32_i_d", "f32_f_d", "f64_i_d",
-        "f64_f_d",
+    const CASES: [&str; 18] = [
+        "b8_i", "b8_f", "c8_i", "b16_i", "b16_f", "b32_i", "b32_f", "f32_i", "f32_f", "f64_i", "f64_f", "c8_f", "b8_a",
+        "c8_a", "b16_a", "b32_a", "f32_a", "f64_a",
     ];
-    const DCHK: [&str; 11] = [
+    const D: [&str; 18] = [
+        "b8_i_d", "b8_f_d", "c8_i_d", "b16_i_d", "b16_f_d", "b32_i_d", "b32_f_d", "f32_i_d", "f32_f_d", "f64_i_d",
+        "f64_f_d", "c8_f_d", "b8_a_d", "c8_a_d", "b16_a_d", "b32_a_d", "f32_a_d", "f64_a_d",
+    ];
+    const DCHK: [&str; 18] = [
         "b8_i_dchk",
         "b8_f_dchk",
         "c8_i_dchk",
@@ -6728,6 +6757,13 @@ fn typed_detached(case: &str, checked: bool) -> &'static str {
         "f32_f_dchk",
         "f64_i_dchk",
         "f64_f_dchk",
+        "c8_f_dchk",
+        "b8_a_dchk",
+        "c8_a_dchk",
+        "b16_a_dchk",
+        "b32_a_dchk",
+        "f32_a_dchk",
+        "f64_a_dchk",
     ];
     let k = CASES.iter().position(|&c| c == case).unwrap();
     if checked { DCHK[k] } else { D[k] }

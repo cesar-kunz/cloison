@@ -7966,9 +7966,10 @@ impl Vm {
         unsafe {
             debug_assert_eq!(f.class(), Class::Function);
             let code = f.code().live();
-            // A bytecode function's slot 0 is always `prototype`.
+            // A bytecode function's slot 0 is always `prototype`: used if
+            // an object (not a string, a symbol or a BigInt, cells too).
             let p = *f.ptr().cast::<u8>().add(crate::layout::slots_offset(Class::Function)).cast::<Value>();
-            let proto = if p.is_cell() {
+            let proto = if crate::props::is_object(p) {
                 p
             } else if !self.realms.is_empty() && code.realm != self.realm {
                 // (`f`'s realm's.)

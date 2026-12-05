@@ -5157,8 +5157,13 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         let no = Spec { widened: Some(&HashSet::default()), ..*spec };
         let mut sel = select_types(insn, i, &any, &no);
         // Generic code knows no shapes, and keeps `acc` boxed: no typed
-        // array's element (a key checked to be an int32 gives it unboxed).
-        if matches!(sel.case, "nc" | "na") || sel.base == "tget" {
+        // array's element (a key checked to be an index gives it
+        // unboxed), but the generic load, through the runtime.
+        if sel.base == "tget" {
+            let table = unsafe { (*crate::interp::current_vm()).single_chars_at() };
+            return Sel { ops: Some((0, table, 0)), ..Sel::new("get_keyed_rt", "", any) };
+        }
+        if matches!(sel.case, "nc" | "na") {
             return Sel::new("bail", "", any);
         }
         let (base, case) = (sel.base, sel.case);
@@ -6173,12 +6178,13 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         Op::GetKeyed => {
             let prop = spec.props.get(i).copied().unwrap_or(Prop::None);
             // A typed array's element at a key not known to be a number:
-            // the key checked to be an int32 (the check exits before the
-            // instruction; past `MAX_PROPERTY_EXITS` exits there the site
-            // goes through the runtime), then as at an int32 key. (BeepBox's
-            // limiter read its `Float32Array`s at a loop-carried index the
-            // runtime gave, `Math.min`'s: through `get_keyed_rt`, every
-            // element through the runtime.)
+            // the key checked to be an int32, or made one from a double
+            // naming an index (`check_acc_key`: `ta[n / 2]`; anything else
+            // exits before the instruction; past `MAX_PROPERTY_EXITS` exits
+            // there the site goes through the runtime), then as at an int32
+            // key. (BeepBox's limiter read its `Float32Array`s at a
+            // loop-carried index the runtime gave, `Math.min`'s: through
+            // `get_keyed_rt`, every element through the runtime.)
             let key_check = matches!(prop, Prop::Typed { .. }) && st.acc == Any && !widened.contains(&i);
             let ix = st.acc == I32 || key_check;
             let pick = |plain: &'static str, i: &'static str| if ix { i } else { plain };
@@ -6264,7 +6270,7 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                     (true, false, true) => CHECKED_FKD[k],
                 };
                 out.acc = ty;
-                let check = key_check.then_some(("check_acc_int", 0, 0));
+                let check = key_check.then_some(("check_acc_key", 0, 0));
                 return Sel { ops: Some((typed_class_kind(kind), 0, 0)), check, ..Sel::new("tget", case, out) };
             }
             // (A site that gave up on the stencils, but with an int32 key

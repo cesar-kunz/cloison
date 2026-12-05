@@ -7386,6 +7386,29 @@ stencil!("check_acc_int"; |s| {
     }
     next!(s)
 });
+// A typed array's key of no known type (`jit`'s `tget_*` at a key
+// `Any`): an int32 as it is; a double naming an index (integral, -0 too)
+// made that int32, in `acc` (an equivalent key, -0 read as 0, both the
+// key "0": the load consumes it, and the interpreter reads it so where
+// the load exits); anything else exits. (`ta[n / 2]`'s keys exited at an
+// int32 check till the site gave up on the stencils.)
+// target x86_64 check_acc_key: 2 `cmp r12, r14; jb slow`, as `check_acc_int` (2026-12-05)
+// target aarch64 check_acc_key: 2 `cmp x20, x22; b.lo slow` (2026-12-05)
+stencil_slow!("check_acc_key"; |s| {
+    if !s.tag.is_int32(s.acc) {
+        slow!(s)
+    }
+    next!(s)
+}; |s| {
+    if is_number(s.tag, s.acc)
+        && let Some(i) = f64_index(s.tag.decode_f64(s.acc))
+        && i <= i32::MAX as u32
+    {
+        s.acc = s.tag.box_i32(i as i32);
+        next!(s)
+    }
+    exit!(s)
+});
 // target x86_64 check_acc_num: 2 `test r12, r14; jz exit` (docs/opcode-targets.md, group 3)
 stencil!("check_acc_num"; |s| {
     if s.acc.to_bits() & s.tag.to_bits() == 0 {

@@ -6195,7 +6195,15 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 (true, true) => typed_detached(case, false),
                 (false, true) => typed_detached(case, true),
             };
-            return Sel { ops: Some((typed_class_kind(kind), 0, 0)), ..Sel::new("tset", case, out) };
+            // (A store past the end does nothing (TypedArraySetElement):
+            // the stencil goes on where the view's length is its own (no
+            // view's buffer detached or made immutable, none tracking a
+            // growable shared one's), else exits: see `PAST_END`. Not a
+            // value typed nothing (`_a`): converting it comes first, and
+            // may run code.)
+            let past_end =
+                if st.acc != Any && !spec.views_detached && !spec.checked_length_views { PAST_END } else { 0 };
+            return Sel { ops: Some((typed_class_kind(kind), past_end, 0)), ..Sel::new("tset", case, out) };
         }
         // `o[k] = acc` (see `set_keyed` in the stencils): no checks of a
         // receiver known to be an array (`nc`); an int32 (`i`) or an object
@@ -6470,6 +6478,15 @@ fn proxy_on_chain(vm: &crate::vm::Vm, mut p: Value) -> bool {
 fn rely_on_protos_of(s: u64) {
     rely_on_protos((s as *const Shape).live().proto)
 }
+
+/// In `imm64` of a typed array store's selection (`tset_*`, not `_d*`):
+/// a store past the end goes on to the next instruction, doing nothing
+/// (TypedArraySetElement), as the view's length is its own; else it exits
+/// through a stub. The stencil's branch target says which. SheetJS's
+/// inflate fills its small Huffman tables past their ends: the stores
+/// exited, and the site, given up, took the runtime for all tables after,
+/// 176 M stores a run.
+const PAST_END: u64 = 1;
 
 /// The classes of cells that are primitives (`props::is_object`): a mask,
 /// what `guard_object` exits on.
@@ -11300,6 +11317,19 @@ impl JitCode {
                 ),
                 _ => (insn.imm, 0, 0),
             };
+            // A typed store past the end (`tset_*` but `_d*`, which exit
+            // there themselves): on to the next instruction where it does
+            // nothing (`PAST_END`), else to a stub that exits.
+            let jump = if s.base == "tset" && !s.case.contains("_d") {
+                if imm64 == PAST_END {
+                    Target::Next
+                } else {
+                    stubs.push(vec![Piece { exit: i as u32, ..Piece::new("bail", 0) }]);
+                    Target::Stub(stubs.len() as u32 - 1)
+                }
+            } else {
+                jump
+            };
             let main = Piece {
                 // `push` and `pop` read the receiver's slot.
                 reg: slot_reg(insn, s, &homes),
@@ -11340,7 +11370,10 @@ impl JitCode {
             // (A check after the stencil exits before the instruction too:
             // `lda_upvalue`'s, which only loads.)
             let post_exits = s.post.is_some_and(|p| Piece::new(p, 0).uses(Sym::Exit));
-            if main.uses(Sym::Exit) || helper_exits || check.is_some() || post_exits {
+            // (A typed store's: its key's piece exits, and its stub past the
+            // end, see `PAST_END`.)
+            let stub_exits = s.base == "tset";
+            if main.uses(Sym::Exit) || helper_exits || check.is_some() || post_exits || stub_exits {
                 // `add_smi_i` adds in place; undo it before anything else.
                 let mut seq: Vec<Piece> = Vec::new();
                 if name == "add_smi_i" {

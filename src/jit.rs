@@ -1303,6 +1303,22 @@ fn rt_get_keyed(a: Value, b: Value) -> u64 {
         }
     }
     let vm = unsafe { &mut *crate::interp::current_vm() };
+    // A string key whose atom it keeps (not an index): as a megamorphic
+    // named load (Snap!'s `this[selector]`, ECharts' option tables, 77 M
+    // and 47 M a run), through the table, noted there on a second miss
+    // (see `Vm::mega_note_keyed`).
+    if a.is_cell()
+        && let Some(name) = crate::vm::Vm::cached_atom(b)
+    {
+        if let Some(v) = vm.mega_get(Obj::of(a), name) {
+            return v.to_bits();
+        }
+        let v = reading(vm, |vm| vm.get_keyed(a, b).map_or(0, |v| v.to_bits()));
+        if v != 0 {
+            vm.mega_note_keyed(a, name);
+        }
+        return v;
+    }
     reading(vm, |vm| vm.get_keyed(a, b).map_or(0, |v| v.to_bits()))
 }
 

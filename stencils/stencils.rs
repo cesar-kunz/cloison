@@ -5810,7 +5810,12 @@ macro_rules! property_location {
             next!(s)
         }; |s| {
             let key = load_imm(s.regs as *mut u8);
-            let args = [get!($loc, s), key, s.acc];
+            let o = get!($loc, s);
+            // (A typed array, of a kind the site's cache didn't settle on.)
+            if s.tag.is_int32(key) && typed_store_any(s.tag, o, int(key) as u32, s.acc) {
+                next!(s)
+            }
+            let args = [o, key, s.acc];
             let r = rt_call_at!(s, cloison_rt_set_keyed, Value::from_bits(args.as_ptr() as u64), Value::UNDEFINED);
             if r == 0 {
                 exit!(s)
@@ -6148,7 +6153,11 @@ macro_rules! property_location {
             slow!(s)
         }; |s| {
             let key = load_imm(s.regs as *mut u8);
-            let args = [get!($loc, s), key, s.acc];
+            let o = get!($loc, s);
+            if is_cell(s.tag, o) && s.tag.is_int32(key) && typed_store_any(s.tag, o, int(key) as u32, s.acc) {
+                next!(s)
+            }
+            let args = [o, key, s.acc];
             // Not merged with `set_keyed_`'s identical helper: each stencil
             // must keep its own.
             core::arch::asm!(concat!("/* set_keyed_rt_", loc!($loc), " */"), options(nomem, nostack, preserves_flags));
@@ -6171,7 +6180,11 @@ macro_rules! property_location {
         }; |s| {
             let key = load_imm(s.regs as *mut u8);
             let v = Value::from_bits(s.acc.to_bits() as u32 as u64 | s.tag.to_bits());
-            let args = [get!($loc, s), key, v];
+            let o = get!($loc, s);
+            if is_cell(s.tag, o) && s.tag.is_int32(key) && typed_store_any(s.tag, o, int(key) as u32, v) {
+                next!(s)
+            }
+            let args = [o, key, v];
             let r = rt_call_at!(s, cloison_rt_set_keyed, Value::from_bits(args.as_ptr() as u64), Value::UNDEFINED);
             if r == 0 {
                 exit!(s)
@@ -6222,10 +6235,10 @@ macro_rules! property_location {
         // `imm64`, as `from_char_code`.)
         // target x86_64 get_keyed_rt_g{}: 16 now 17 `cmp r12, r14; jb slow`, cell (3), bounds (2), `movzx; cmp eax, 4; jae cold`, element (6) with the hit falling through (judged 2026-10-26)
         // target x86_64 get_keyed_rt_m: 17 now 18 as `_g{}` with `mov rax, [r13+k]` (judged 2026-10-26)
-        // target x86_64 get_keyed_rt_g{}__slow,get_keyed_rt_m__slow: 8 now 10 the call with `lea rsp, [rsp-136]`, no `push`/`pop` (judged 2026-10-26)
+        // target x86_64 get_keyed_rt_g{}__slow,get_keyed_rt_m__slow: 27 now 28 a typed array's element of any kind first (`typed_load_any`): cell and int32 key, class, bounds, buffer (10), the kind's range (`shr; movzx; cmp; jae`), a byte's load and box (8); the call (10) after (2026-12-05)
         // target aarch64 get_keyed_rt_g{}: 15 now 17 `cmp x20, x22; b.lo slow`, cell (3), bounds (3), `ldrb; cmp #4; b.hs cold`, element (4) (judged 2026-10-26)
         // target aarch64 get_keyed_rt_m: 16 now 19 as `_g{}` with `ldr x8, [x21, #k]` (judged 2026-10-26)
-        // target aarch64 get_keyed_rt_g{}__slow,get_keyed_rt_m__slow: 8 `stp; mov x29, sp; mov x8, x24; mov x9, x20; bl; cbz; mov x20, x8; ldp` (judged 2026-10-26)
+        // target aarch64 get_keyed_rt_g{}__slow,get_keyed_rt_m__slow: 25 now 26 as on x86-64: a typed array's element of any kind first, then the call (8) (2026-12-05)
         stencil_slow!("get_keyed_rt_", loc!($loc); |s| {
             let o = get!($loc, s);
             if is_cell(s.tag, o) && s.tag.is_int32(s.acc) {
@@ -6256,7 +6269,15 @@ macro_rules! property_location {
             }
             slow!(s)
         }; |s| {
-            let r = rt_call!(s, cloison_rt_get_keyed, get!($loc, s), s.acc);
+            let o = get!($loc, s);
+            if is_cell(s.tag, o)
+                && s.tag.is_int32(s.acc)
+                && let Some(v) = typed_load_any(s.tag, o, int(s.acc) as u32)
+            {
+                s.acc = v;
+                next!(s)
+            }
+            let r = rt_call!(s, cloison_rt_get_keyed, o, s.acc);
             if r == 0 {
                 exit!(s)
             }
@@ -6716,6 +6737,97 @@ unsafe fn buffer_detached(o: Value) -> bool {
     unsafe {
         let b = (*header(p)).code as *const u8;
         (*header(b)).elems_len == 0
+    }
+}
+
+/// Typed array `o`'s element `i`, of whichever kind, boxed: at a site
+/// whose arrays' kinds differ (its cache gave up on one), before the
+/// runtime's load. `None` (the runtime's) where `o` is no typed array,
+/// `i` is past its length or its buffer detached, or its kind is one the
+/// stencils don't read (BigInts, `Float16Array`). (Branches on ranges of
+/// kinds: a `match` would be a jump table, in `.rodata`.)
+#[inline(always)]
+unsafe fn typed_load_any(tag: NumberTag, o: Value, i: u32) -> Option<Value> {
+    let p = o.to_bits() as *const u8;
+    unsafe {
+        let ck = class_kind(header(p));
+        if ck & 0xff != class::TYPED_ARRAY as u32 || i >= (*header(p)).elems_len || buffer_detached(o) {
+            return None;
+        }
+        let e = (*header(p)).elems;
+        let k = ck >> 16;
+        Some(if k < 3 {
+            let b = *e.add(i as usize);
+            tag.box_i32(if k == 0 { b as i8 as i32 } else { b as i32 })
+        } else if k < 5 {
+            let h = *e.cast::<u16>().add(i as usize);
+            tag.box_i32(if k == 3 { h as i16 as i32 } else { h as i32 })
+        } else if k < 7 {
+            let w = *e.cast::<u32>().add(i as usize);
+            if k == 5 || (w as i32) >= 0 { tag.box_i32(w as i32) } else { tag.encode_f64(w as f64) }
+        } else if k == 7 {
+            tag.encode_f64(pure(*e.cast::<f32>().add(i as usize) as f64))
+        } else if k == 8 {
+            tag.encode_f64(pure(*e.cast::<f64>().add(i as usize)))
+        } else {
+            return None;
+        })
+    }
+}
+
+/// Store number `v` into typed array `o`'s element `i`, of whichever kind,
+/// as [`typed_load_any`] reads one: whether it did (else the runtime's:
+/// not a number, a finite double ToInt32 can't truncate here, an
+/// immutable view).
+#[inline(always)]
+unsafe fn typed_store_any(tag: NumberTag, o: Value, i: u32, v: Value) -> bool {
+    let p = o.to_bits() as *const u8;
+    unsafe {
+        let ck = class_kind(header(p));
+        if ck & 0xff != class::TYPED_ARRAY as u32
+            || i >= (*header(p)).elems_len
+            || !is_number(tag, v)
+            || view_unwritable(o)
+        {
+            return false;
+        }
+        let e = (*header(p)).elems;
+        let k = ck >> 16;
+        if k >= 7 {
+            let d = num(tag, v);
+            if k == 7 {
+                *e.cast::<f32>().add(i as usize) = d as f32;
+            } else if k == 8 {
+                *e.cast::<f64>().add(i as usize) = d;
+            } else {
+                return false;
+            }
+            return true;
+        }
+        if k == 2 {
+            *e.add(i as usize) =
+                if tag.is_int32(v) { int(v).clamp(0, 255) as u8 } else { u8_clamp(tag.decode_f64(v)) };
+            return true;
+        }
+        let x = if tag.is_int32(v) {
+            int(v)
+        } else {
+            let d = tag.decode_f64(v);
+            match f64_to_int32(d) {
+                Some(x) => x,
+                // (NaN's and the infinities' ToInt32.)
+                None if !d.is_finite() => 0,
+                None => return false,
+            }
+        };
+        if k < 3 {
+            *e.add(i as usize) = x as u8;
+        } else if k < 5 {
+            *e.cast::<u16>().add(i as usize) = x as u16;
+        } else {
+            *e.cast::<i32>().add(i as usize) = x;
+        }
+        true
     }
 }
 

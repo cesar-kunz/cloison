@@ -126,6 +126,7 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("decorated_extra", crate::decorators::decorated_extra),
     ("decorated_get", crate::decorators::decorated_get),
     ("super_call_n", super_call_n),
+    ("derived_this", derived_this),
 ];
 
 /// `using x = v` (`[state, v, async]`): `v` added to the statement list's
@@ -208,6 +209,7 @@ pub(crate) fn runs_compiled(id: u8) -> bool {
                 | "super_call"
                 | "super_call_n"
                 | "derived_return"
+                | "derived_this"
                 | "get_iterator"
                 | "iterator_step"
                 | "iterator_close"
@@ -257,6 +259,8 @@ pub(crate) const PATTERN_SKIP: u8 = const_id("pattern_skip");
 pub(crate) const ITERATOR_CLOSE: u8 = const_id("iterator_close");
 /// `iterator_close_quiet`'s id.
 pub(crate) const ITERATOR_CLOSE_QUIET: u8 = const_id("iterator_close_quiet");
+/// `derived_this`'s id.
+pub(crate) const DERIVED_THIS_ID: u8 = const_id("derived_this");
 
 fn arg(a: &[Value], i: usize) -> Value {
     a.get(i).copied().unwrap_or(Value::UNDEFINED)
@@ -972,6 +976,15 @@ fn derived_return(_: &mut Vm, a: &[Value]) -> Result<Value> {
         return Err(Error(DERIVED_THIS.into(), None, 0));
     }
     Ok(this)
+}
+
+/// What a derived class's constructor returning `undefined` returns,
+/// `[this]`: `this`, initialized (as [`derived_return`]'s).
+fn derived_this(_: &mut Vm, a: &[Value]) -> Result<Value> {
+    if a[0] == Value::HOLE {
+        return Err(Error(DERIVED_THIS.into(), None, 0));
+    }
+    Ok(a[0])
 }
 
 /// A class constructor called without `new`: `[new.target]`.

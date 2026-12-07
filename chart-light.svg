@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="530" viewBox="0 0 920 530" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img">
+<text x="0" y="18" font-size="15" font-weight="600" fill="#1f2328">Octane, JITs off</text>
+<text x="0" y="36" font-size="12" fill="#59636e">each engine&#x27;s interpreter · score, higher is better</text>
+<text x="164" y="62" font-size="12.5" text-anchor="end" fill="#1f2328" font-weight="600">cloison</text>
+<path d="M172,50 h208.0 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-208.0 z" fill="#2a78d6"><title>cloison: 7,697</title></path>
+<text x="390.0" y="62" font-size="12" fill="#1f2328" font-weight="600">7,697</text>
+<text x="164" y="86" font-size="12.5" text-anchor="end" fill="#1f2328">V8 Ignition</text>
+<path d="M172,74 h152.1 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-152.1 z" fill="#86847d"><title>V8 Ignition: 5,669</title></path>
+<text x="334.1" y="86" font-size="12" fill="#59636e">5,669</text>
+<text x="164" y="110" font-size="12.5" text-anchor="end" fill="#1f2328">JSC LLInt</text>
+<path d="M172,98 h115.7 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-115.7 z" fill="#86847d"><title>JSC LLInt: 4,345</title></path>
+<text x="297.7" y="110" font-size="12" fill="#59636e">4,345</text>
+<text x="164" y="134" font-size="12.5" text-anchor="end" fill="#1f2328">QuickJS</text>
+<path d="M172,122 h80.1 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-80.1 z" fill="#86847d"><title>QuickJS: 3,052</title></path>
+<text x="262.1" y="134" font-size="12" fill="#59636e">3,052</text>
+<text x="164" y="158" font-size="12.5" text-anchor="end" fill="#1f2328">SpiderMonkey</text>
+<path d="M172,146 h56.6 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-56.6 z" fill="#86847d"><title>SpiderMonkey: 2,202</title></path>
+<text x="238.6" y="158" font-size="12" fill="#59636e">2,202</text>
+<text x="164" y="182" font-size="12.5" text-anchor="end" fill="#1f2328">KetteVM (2 of 15)</text>
+<path d="M172,170 h46.4 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-46.4 z" fill="#86847d"><title>KetteVM (2 of 15): 1,831</title></path>
+<text x="228.4" y="182" font-size="12" fill="#59636e">1,831</text>
+<line x1="172" y1="46" x2="172" y2="189" stroke="#d1d9e0" stroke-width="1"/>
+<text x="480" y="18" font-size="15" font-weight="600" fill="#1f2328">Memory of an empty script</text>
+<text x="480" y="36" font-size="12" fill="#59636e">RSS in MB · lower is better</text>
+<text x="644" y="62" font-size="12.5" text-anchor="end" fill="#1f2328">QuickJS</text>
+<path d="M652,50 h15.8 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-15.8 z" fill="#86847d"><title>QuickJS: 3.0</title></path>
+<text x="677.8" y="62" font-size="12" fill="#59636e">3.0</text>
+<text x="644" y="86" font-size="12.5" text-anchor="end" fill="#1f2328" font-weight="600">cloison</text>
+<path d="M652,74 h25.6 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-25.6 z" fill="#2a78d6"><title>cloison: 4.5</title></path>
+<text x="687.6" y="86" font-size="12" fill="#1f2328" font-weight="600">4.5</text>
+<text x="644" y="110" font-size="12.5" text-anchor="end" fill="#1f2328">KetteVM</text>
+<path d="M652,98 h30.2 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-30.2 z" fill="#86847d"><title>KetteVM: 5.2</title></path>
+<text x="692.2" y="110" font-size="12" fill="#59636e">5.2</text>
+<text x="644" y="134" font-size="12.5" text-anchor="end" fill="#1f2328">V8</text>
+<path d="M652,122 h104.6 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-104.6 z" fill="#86847d"><title>V8: 16.5</title></path>
+<text x="766.6" y="134" font-size="12" fill="#59636e">16.5</text>
+<text x="644" y="158" font-size="12.5" text-anchor="end" fill="#1f2328">SpiderMonkey</text>
+<path d="M652,146 h124.4 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-124.4 z" fill="#86847d"><title>SpiderMonkey: 19.5</title></path>
+<text x="786.4" y="158" font-size="12" fill="#59636e">19.5</text>
+<text x="644" y="182" font-size="12.5" text-anchor="end" fill="#1f2328">JavaScriptCore</text>
+<path d="M652,170 h208.0 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-208.0 z" fill="#86847d"><title>JavaScriptCore: 32.2</title></path>
+<text x="870.0" y="182" font-size="12" fill="#59636e">32.2</text>
+<line x1="652" y1="46" x2="652" y2="189" stroke="#d1d9e0" stroke-width="1"/>
+<text x="0" y="228" font-size="15" font-weight="600" fill="#1f2328">Octane, JIT tiers</text>
+<text x="0" y="246" font-size="12" fill="#59636e">up to a tier, full engines fainter · score, higher is better</text>
+<text x="164" y="272" font-size="12.5" text-anchor="end" fill="#1f2328">V8 Maglev</text>
+<path d="M172,260 h167.2 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-167.2 z" fill="#86847d"><title>V8 Maglev: 62,205</title></path>
+<text x="349.2" y="272" font-size="12" fill="#59636e">62,205</text>
+<text x="164" y="296" font-size="12.5" text-anchor="end" fill="#1f2328">JSC DFG</text>
+<path d="M172,284 h131.2 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-131.2 z" fill="#86847d"><title>JSC DFG: 49,124</title></path>
+<text x="313.2" y="296" font-size="12" fill="#59636e">49,124</text>
+<text x="164" y="320" font-size="12.5" text-anchor="end" fill="#1f2328" font-weight="600">cloison</text>
+<path d="M172,308 h79.1 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-79.1 z" fill="#2a78d6"><title>cloison: 30,205</title></path>
+<text x="261.1" y="320" font-size="12" fill="#1f2328" font-weight="600">30,205</text>
+<text x="164" y="344" font-size="12.5" text-anchor="end" fill="#1f2328">JSC Baseline</text>
+<path d="M172,332 h39.0 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-39.0 z" fill="#86847d"><title>JSC Baseline: 15,639</title></path>
+<text x="221.0" y="344" font-size="12" fill="#59636e">15,639</text>
+<text x="164" y="368" font-size="12.5" text-anchor="end" fill="#1f2328">SpiderMonkey Baseline</text>
+<path d="M172,356 h25.7 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-25.7 z" fill="#86847d"><title>SpiderMonkey Baseline: 10,801</title></path>
+<text x="207.7" y="368" font-size="12" fill="#59636e">10,801</text>
+<text x="164" y="392" font-size="12.5" text-anchor="end" fill="#1f2328">V8 Sparkplug</text>
+<path d="M172,380 h21.8 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-21.8 z" fill="#86847d"><title>V8 Sparkplug: 9,375</title></path>
+<text x="203.8" y="392" font-size="12" fill="#59636e">9,375</text>
+<text x="164" y="426" font-size="12.5" text-anchor="end" fill="#59636e">V8, all tiers</text>
+<path d="M172,414 h208.0 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-208.0 z" fill="#c4c2bb"><title>V8, all tiers: 77,018</title></path>
+<text x="390.0" y="426" font-size="12" fill="#59636e">77,018</text>
+<text x="164" y="450" font-size="12.5" text-anchor="end" fill="#59636e">JSC, all tiers</text>
+<path d="M172,438 h195.3 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-195.3 z" fill="#c4c2bb"><title>JSC, all tiers: 72,414</title></path>
+<text x="377.3" y="450" font-size="12" fill="#59636e">72,414</text>
+<text x="164" y="474" font-size="12.5" text-anchor="end" fill="#59636e">SpiderMonkey, all tiers</text>
+<path d="M172,462 h125.7 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-125.7 z" fill="#c4c2bb"><title>SpiderMonkey, all tiers: 47,115</title></path>
+<text x="307.7" y="474" font-size="12" fill="#59636e">47,115</text>
+<line x1="172" y1="256" x2="172" y2="481" stroke="#d1d9e0" stroke-width="1"/>
+<text x="480" y="228" font-size="15" font-weight="600" fill="#1f2328">Peak memory on Octane, JIT tiers</text>
+<text x="480" y="246" font-size="12" fill="#59636e">geomean peak RSS in MB · lower is better</text>
+<text x="644" y="272" font-size="12.5" text-anchor="end" fill="#1f2328">V8 Sparkplug</text>
+<path d="M652,260 h51.4 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-51.4 z" fill="#86847d"><title>V8 Sparkplug: 57.2</title></path>
+<text x="713.4" y="272" font-size="12" fill="#59636e">57.2</text>
+<text x="644" y="296" font-size="12.5" text-anchor="end" fill="#1f2328">V8 Maglev</text>
+<path d="M652,284 h52.4 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-52.4 z" fill="#86847d"><title>V8 Maglev: 58.1</title></path>
+<text x="714.4" y="296" font-size="12" fill="#59636e">58.1</text>
+<text x="644" y="320" font-size="12.5" text-anchor="end" fill="#1f2328">SpiderMonkey Baseline</text>
+<path d="M652,308 h66.5 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-66.5 z" fill="#86847d"><title>SpiderMonkey Baseline: 72.8</title></path>
+<text x="728.5" y="320" font-size="12" fill="#59636e">72.8</text>
+<text x="644" y="344" font-size="12.5" text-anchor="end" fill="#1f2328" font-weight="600">cloison</text>
+<path d="M652,332 h67.1 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-67.1 z" fill="#2a78d6"><title>cloison: 73.3</title></path>
+<text x="729.1" y="344" font-size="12" fill="#1f2328" font-weight="600">73.3</text>
+<text x="644" y="368" font-size="12.5" text-anchor="end" fill="#1f2328">JSC Baseline</text>
+<path d="M652,356 h147.2 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-147.2 z" fill="#86847d"><title>JSC Baseline: 156</title></path>
+<text x="809.2" y="368" font-size="12" fill="#59636e">156</text>
+<text x="644" y="392" font-size="12.5" text-anchor="end" fill="#1f2328">JSC DFG</text>
+<path d="M652,380 h189.6 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-189.6 z" fill="#86847d"><title>JSC DFG: 200</title></path>
+<text x="851.6" y="392" font-size="12" fill="#59636e">200</text>
+<text x="644" y="426" font-size="12.5" text-anchor="end" fill="#59636e">V8, all tiers</text>
+<path d="M652,414 h59.7 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-59.7 z" fill="#c4c2bb"><title>V8, all tiers: 65.7</title></path>
+<text x="721.7" y="426" font-size="12" fill="#59636e">65.7</text>
+<text x="644" y="450" font-size="12.5" text-anchor="end" fill="#59636e">SpiderMonkey, all tiers</text>
+<path d="M652,438 h74.6 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-74.6 z" fill="#c4c2bb"><title>SpiderMonkey, all tiers: 81.1</title></path>
+<text x="736.6" y="450" font-size="12" fill="#59636e">81.1</text>
+<text x="644" y="474" font-size="12.5" text-anchor="end" fill="#59636e">JSC, all tiers</text>
+<path d="M652,462 h208.0 a4,4 0 0 1 4,4 v7 a4,4 0 0 1 -4,4 h-208.0 z" fill="#c4c2bb"><title>JSC, all tiers: 219</title></path>
+<text x="870.0" y="474" font-size="12" fill="#59636e">219</text>
+<line x1="652" y1="256" x2="652" y2="481" stroke="#d1d9e0" stroke-width="1"/>
+<text x="0" y="522" font-size="11" fill="#59636e">Linux x86-64 (AMD EPYC 9454P, shared), cloison of 2026-12-07, measured 2026-12-07; docs/bench has every benchmark, the versions and flags.</text>
+</svg>

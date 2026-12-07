@@ -219,12 +219,19 @@ impl Vm {
     /// for that level, which every such object of it shares (a transition
     /// under [`FIXED_KEY`]: unique shapes, one each, would never be freed,
     /// see `Vm::sweep_shapes`); else a unique one (`unique_shape`).
-    /// Compiled code relying on the old shape is dropped.
+    /// Compiled code relying on the old shape is dropped (`shape_left`):
+    /// the rest checks shapes, which the new one fails, so for an object
+    /// that is no prototype nothing else is (as for any other change of
+    /// shape). Dropping all compiled code at each freeze, as before,
+    /// recompiled TiddlyWiki's hot functions 417,000 times (it freezes
+    /// each tiddler's fields), out of compilations, and more than half
+    /// its time ran interpreted.
     fn fix_shape(&mut self, o: Obj, attrs: Option<Vec<u8>>, level: u8) {
         self.leave_dictionary(o);
         let s = o.shape().live();
+        let is_proto = o.flags() & crate::object::PROTOTYPE != 0;
         if s.unique {
-            return self.unique_shape(o, attrs, true);
+            return self.unique_shape_with(o, attrs, true, is_proto);
         }
         if s.fixed && attrs.as_ref().is_none_or(|a| a == s.attrs()) {
             return;
@@ -268,7 +275,9 @@ impl Vm {
             }
         };
         crate::object::set_shape(o.ptr(), t);
-        self.bump_code_epoch();
+        if is_proto {
+            self.bump_code_epoch();
+        }
     }
 
     /// A shape as `s` (shared), but no element store's fast path fits it

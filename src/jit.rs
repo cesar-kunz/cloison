@@ -3012,8 +3012,8 @@ struct Insn {
     /// (10) makes the frame's `arguments` from the array of its call's
     /// arguments in `acc` (see `Prop::ArgumentsOf`). `Math.abs` (12). A
     /// leaf native (`Code::leaf`: `Math.floor`, `Math.sin`, …) of one
-    /// argument (13), called directly (see `Prop::Leaf`); of two (14:
-    /// `Math.atan2`); one of a
+    /// argument (13), called directly (see `Prop::Leaf`), a `Call` or a
+    /// `CallUndefined` (`isNaN(x)`); of two (14: `Math.atan2`); one of a
     /// receiver and an argument (15, `Code::leaf_this`: `Map.prototype.
     /// has`, `codePointAt`); `Math.imul` (16).
     native: u8,
@@ -3168,7 +3168,7 @@ impl Insn {
     /// argument's load, at its place: the instruction an exit there is
     /// counted to (see [`Snapshot::exit_at`]).
     fn inlined_native(&self) -> bool {
-        self.op == Op::Call && self.native != 0 && !self.own_push && !self.rt_intrinsic()
+        matches!(self.op, Op::Call | Op::CallUndefined) && self.native != 0 && !self.own_push && !self.rt_intrinsic()
     }
 
     /// The first of the two registers of `IteratorOpen`'s state, if the
@@ -16206,12 +16206,16 @@ impl Lowering<'_> {
             // called: a guard on the callee (unless `proven_callee`), then
             // inline (see `array_push` in the stencils). Not after exits
             // there (a receiver not an array).
-            if i.op == Op::Call && !i.bail && !i.forward {
+            if matches!(i.op, Op::Call | Op::CallUndefined) && !i.bail && !i.forward {
                 let ic = self.out.fbs[frame].ic(i.ic as usize);
                 let (fo, other) = unsafe { ((*ic).holder, (*ic.add(1)).holder) };
                 let vm = unsafe { &*self.state.vm };
                 let realm = f.code.live().realm;
                 let native = match (fo, i.imm) {
+                    // (Without a receiver: a leaf native of one argument,
+                    // which takes none, `isNaN(x)`.)
+                    (f, 1) if i.op == Op::CallUndefined && leaf_native(f, realm) => 13,
+                    _ if i.op == Op::CallUndefined => 0,
                     (f, 1) if f == vm.array_push_fn && !vm.indices_protected => 1,
                     (f, 0) if f == vm.array_pop_fn => 2,
                     (f, 1) if f == vm.char_code_at_fn => 4,
@@ -16239,7 +16243,12 @@ impl Lowering<'_> {
                     // take their argument in `acc`, `pow`, `max` and `min`
                     // their second (there already if the call's setup stored
                     // it last).
-                    let last_arg = i.reg2 + if matches!(native, 7..=9 | 14 | 16) { 2 } else { 1 };
+                    let last_arg = i.reg2
+                        + match native {
+                            _ if i.op == Op::CallUndefined => 0,
+                            7..=9 | 14 | 16 => 2,
+                            _ => 1,
+                        };
                     let stored = self
                         .out
                         .insns
@@ -21169,11 +21178,13 @@ fn leaf_native(f: *mut crate::object::Object, realm: u32) -> bool {
 /// for `call_leaf` stencils: its result, boxed, called as the
 /// interpreter's `leaf_call` calls one (no frame, safepoint or callee
 /// record: it runs no JS, allocates nothing and throws nothing on a
-/// non-cell argument; `vm.callee` is `f`). 0, to leave before the call,
-/// if `x` is a cell, whose conversion may run code.
+/// non-cell argument; `vm.callee` is `f`). Or with a string, which they
+/// convert to a number running no JS either (`isNaN(s)`: Univer's 57
+/// million calls). 0, to leave before the call, if `x` is another cell,
+/// whose conversion may run code.
 extern "C" fn cloison_rt_leaf(x: Value, f: Value) -> u64 {
     unwinding(0, || {
-        if x.is_cell() {
+        if x.is_cell() && !crate::vm::is_string(x) {
             return 0;
         }
         let o = Obj::of(f);
@@ -21182,7 +21193,8 @@ extern "C" fn cloison_rt_leaf(x: Value, f: Value) -> u64 {
         vm.constructing = false;
         vm.callee = o.ptr();
         let args = [x];
-        // SAFETY: `x` is no cell.
+        // SAFETY: `x` is no cell, or a string, which nothing collecting
+        // while the native runs (it allocates no cell) keeps where it is.
         let args = unsafe { crate::brand::Args::rooted(&args) };
         native(vm, Value::UNDEFINED, args).map_or(0, |v| v.to_bits())
     })
@@ -21211,19 +21223,20 @@ fn is_native(f: *mut crate::object::Object, native: crate::vm::NativeFn) -> bool
 
 /// Leaf native `vm.callee` (stored there by `call_leaf2` stencils) called
 /// with `x` and `y`, as `cloison_rt_leaf` calls one of one argument: its
-/// result, boxed, or 0 to leave before the call where either is a cell.
-/// (0 is a way out, never a result: the only value whose bits are 0 is
+/// result, boxed, or 0 to leave before the call where either is a cell
+/// other than a string (as `cloison_rt_leaf`). (0 is a way out, never a result: the only value whose bits are 0 is
 /// `EMPTY`, which no native returns; so for `cloison_rt_leaf_this`.)
 extern "C" fn cloison_rt_leaf2(x: Value, y: Value) -> u64 {
     unwinding(0, || {
-        if x.is_cell() || y.is_cell() {
+        if [x, y].iter().any(|&v| v.is_cell() && !crate::vm::is_string(v)) {
             return 0;
         }
         let vm = unsafe { &mut *crate::interp::current_vm() };
         let native = Obj::of(crate::object::object_value(vm.callee)).code().live().native.unwrap();
         vm.constructing = false;
         let args = [x, y];
-        // SAFETY: neither is a cell.
+        // SAFETY: neither is a cell, or a string, which nothing collecting
+        // while the native runs (it allocates no cell) keeps where it is.
         let args = unsafe { crate::brand::Args::rooted(&args) };
         native(vm, Value::UNDEFINED, args).map_or(0, |v| v.to_bits())
     })

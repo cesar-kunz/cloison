@@ -525,9 +525,10 @@ pub struct Code {
     /// The native of test262's `$262.IsHTMLDDA`: its object has the
     /// [[IsHTMLDDA]] internal slot (see `js::set_html_dda`).
     pub(crate) html_dda: bool,
-    /// A native that, given arguments none of which is a cell, runs no JS,
-    /// allocates no cell, throws nothing and doesn't recurse: the
-    /// interpreter calls it directly (see `interp::leaf_call`).
+    /// A native that, given arguments none of which is a cell but strings,
+    /// runs no JS, allocates no cell (a string made flat aside), throws
+    /// nothing and doesn't recurse: the interpreter calls it directly (see
+    /// `interp::leaf_call`).
     pub(crate) leaf: bool,
     /// A native of a receiver and one argument that, for the values its
     /// kind admits ([`LEAF_THIS_ANY`], [`LEAF_THIS_STRING`]; 0: none), runs
@@ -9992,7 +9993,8 @@ fn is_leaf(f: NativeFn) -> bool {
         b::math_fround,
         b::math_hypot,
     ];
-    math.iter().any(|&g| g as usize == f as usize)
+    let numbers: [NativeFn; 4] = [b::is_nan, b::is_finite, b::number_is_nan, b::number_is_finite];
+    math.iter().chain(&numbers).any(|&g| g as usize == f as usize)
 }
 
 /// [`Code::leaf_this`]: any receiver and argument (`Map.prototype.get`,

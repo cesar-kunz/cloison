@@ -2533,19 +2533,19 @@ fn number_is_safe_integer(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     ))
 }
 
-fn number_is_finite(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn number_is_finite(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     Ok(Value::from_bool(arg(&a, 0).as_number().is_some_and(f64::is_finite)))
 }
 
-fn number_is_nan(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn number_is_nan(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     Ok(Value::from_bool(arg(&a, 0).as_number().is_some_and(f64::is_nan)))
 }
 
-fn is_nan(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn is_nan(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     Ok(Value::from_bool(math_arg(&a, 0).is_nan()))
 }
 
-fn is_finite(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn is_finite(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     Ok(Value::from_bool(math_arg(&a, 0).is_finite()))
 }
 

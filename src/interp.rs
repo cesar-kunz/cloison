@@ -5580,16 +5580,18 @@ unsafe fn is_leaf(tag: NumberTag, f: Value) -> bool {
 }
 
 /// A call of leaf native `f` (`is_leaf`) whose arguments let it run as
-/// one: its result, called directly, without `Vm::call_other`'s entry
-/// (no frame top, safepoint or held atoms: it runs no JS, interns nothing
-/// and can't fail). Else `None`, for the general path.
+/// one, none a cell but strings (which leaf natives convert to numbers
+/// running no JS and allocating no cell: `isNaN(s)`): its result, called
+/// directly, without `Vm::call_other`'s entry (no frame top, safepoint or
+/// held atoms: it runs no JS, interns nothing and can't fail). Else
+/// `None`, for the general path.
 #[inline(always)]
 unsafe fn leaf_call(regs: *mut Value, f: Value, this: Value, args: *const Value, argc: usize) -> Option<Value> {
     unsafe {
         let o = as_object(f);
         let code = (*o).code.get();
         let args = std::slice::from_raw_parts(args, argc);
-        if args.iter().any(|a| a.is_cell()) {
+        if args.iter().any(|&a| a.is_cell() && !crate::vm::is_string(a)) {
             return None;
         }
         let vm = &mut *frame_vm(regs);
@@ -5598,7 +5600,8 @@ unsafe fn leaf_call(regs: *mut Value, f: Value, this: Value, args: *const Value,
         }
         vm.constructing = false;
         vm.callee = o;
-        // SAFETY: none of `args` is a cell (checked above).
+        // SAFETY: the frame's registers, in the VM stack (and nothing
+        // collects in a leaf native).
         code.live().native.unwrap()(vm, this, crate::brand::Args::rooted(args)).ok()
     }
 }

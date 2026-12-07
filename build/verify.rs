@@ -37,6 +37,10 @@ const STORES_BEFORE_EXIT: &[(&str, &str)] = &[
     // Recording the exit is the point: its exit is the code's exit tail,
     // which returns to the driver, never an exit stub that resumes.
     ("exit", "records the exit, then goes to the code's exit tail"),
+    // `Vm::callee`, which the native's runtime call reads, is scratch:
+    // every native call sets it, the interpreter's redo too.
+    ("call_leaf2_m", "stores the VM's callee, which every native call sets"),
+    ("call_leaf_this_m", "stores the VM's callee, which every native call sets"),
 ];
 
 /// Whether stencil `name` may store before an exit: one of

@@ -189,6 +189,8 @@ unsafe extern "C" {
     fn cloison_rt_intrinsic();
     fn cloison_rt_iter();
     fn cloison_rt_leaf();
+    fn cloison_rt_leaf2();
+    fn cloison_rt_leaf_this();
 }
 
 /// Call runtime function `$f` with two boxed arguments; returns the raw
@@ -7587,6 +7589,60 @@ stencil!("call_leaf"; |s| {
         exit!(s)
     }
     s.acc = Value::from_bits(r);
+    next!(s)
+});
+
+// A leaf native of two arguments (`Insn::native` 14: `Math.atan2`,
+// `Math.hypot`, …), or one with a receiver (15: `Map.prototype.has`,
+// `String.prototype.codePointAt`, …), after a guard on the callee: the
+// first argument or the receiver boxed in memory (the register at
+// `cloison_hole_reg`), the other boxed in `acc`. The function (`imm64`)
+// is stored as the VM's callee (at `imm64b`), where `cloison_rt_leaf2` or
+// `cloison_rt_leaf_this` finds it, and called as `call_leaf` calls one.
+// Leave before the call where they return 0: a value whose conversion
+// may run code, or an error, which the interpreter makes.
+// target x86_64 call_leaf2_m,call_leaf_this_m: 13 `push rax; movabs rax, f; movabs r10, at; mov [r10], rax; mov rax, [r13+k]; mov r11, r12; lea rsp; call; lea rsp; test rax, rax; je exit; mov r12, rax; pop rax` (2026-12-07)
+// target aarch64 call_leaf2_m,call_leaf_this_m: 15 `stp x29, x30, [sp, #-16]!; mov x29, sp; movz/movk x8, f (3); movz/movk x9, at (3); str x8, [x9]; ldr x8, [x21, #k]; mov x9, x20; bl; cbz x8, exit; mov x20, x8; ldp` (2026-12-07)
+macro_rules! call_leaf2 {
+    ($name:literal, $f:ident) => {
+        stencil!($name; |s| {
+            *(imm64b() as *mut u64) = imm64();
+            let r = rt_call!(s, $f, load_m(s.regs), s.acc);
+            if r == 0 {
+                exit!(s)
+            }
+            s.acc = Value::from_bits(r);
+            next!(s)
+        });
+    };
+}
+call_leaf2!("call_leaf2_m", cloison_rt_leaf2);
+call_leaf2!("call_leaf_this_m", cloison_rt_leaf_this);
+
+// `Math.imul(x, y)` (`Insn::native` 16), after a guard on the callee:
+// `x` boxed in memory (the register at `cloison_hole_reg`), `y` boxed in
+// `acc`; the int32 in `acc`. A double is truncated and wrapped, as
+// ToInt32 does (`f64_to_int32`); leave where either isn't a number
+// (converting it may run code), or a double past 2^63 or not finite.
+// target x86_64 math_imul_m: 6 now 9 two int32s: `mov rax, [r13+k]; cmp rax, r14; jb dbl; cmp r12, r14; jb dbl; imul r12d, eax` (the product unboxed); LLVM tests both with `setae` and `test` (2026-12-07)
+// target aarch64 math_imul_m: 5 two int32s: `ldr x8, [x21, #k]; cmp x8, x22; ccmp x20, x22, #0, hs; b.lo dbl; mul w20, w20, w8` (2026-12-07)
+stencil!("math_imul_m"; |s| {
+    let (x, y) = (load_m(s.regs), s.acc);
+    if s.tag.is_int32(x) && s.tag.is_int32(y) {
+        s.acc = unboxed(int(x).wrapping_mul(int(y)));
+        next!(s)
+    }
+    let i = |v: Value| {
+        if s.tag.is_int32(v) {
+            Some(int(v))
+        } else if is_number(s.tag, v) {
+            f64_to_int32(s.tag.decode_f64(v))
+        } else {
+            None
+        }
+    };
+    let (Some(a), Some(b)) = (i(x), i(y)) else { exit!(s) };
+    s.acc = unboxed(a.wrapping_mul(b));
     next!(s)
 });
 

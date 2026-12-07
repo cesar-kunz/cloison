@@ -529,6 +529,12 @@ pub struct Code {
     /// allocates no cell, throws nothing and doesn't recurse: the
     /// interpreter calls it directly (see `interp::leaf_call`).
     pub(crate) leaf: bool,
+    /// A native of a receiver and one argument that, for the values its
+    /// kind admits ([`LEAF_THIS_ANY`], [`LEAF_THIS_STRING`]; 0: none), runs
+    /// no JS, allocates no cell (a string made flat aside), recurses not
+    /// and changes nothing but its result: compiled code calls it
+    /// directly (`jit`'s `call_leaf_this`), the interpreter if it fails.
+    pub(crate) leaf_this: u8,
     /// Its `arguments` object may be reachable once it has returned (see
     /// `asm::FunctionDef::arguments_escape`, `Vm::release_mapped`).
     pub(crate) arguments_escape: bool,
@@ -7945,6 +7951,7 @@ impl Vm {
             reads_only: crate::interp::reads_only(f) || name.starts_with("get "),
             html_dda,
             leaf: is_leaf(f),
+            leaf_this: leaf_this(f),
             arguments_escape: false,
             strict: false,
             simple_parameters: true,
@@ -8786,6 +8793,7 @@ impl Vm {
                     reads_only: false,
                     html_dda: false,
                     leaf: false,
+                    leaf_this: 0,
                     arguments_escape: f.arguments_escape,
                     ctor_capacity: Cell::new(MAX_INLINE_CAPACITY),
                     ctor_shape: Cell::new(std::ptr::null()),
@@ -9985,6 +9993,28 @@ fn is_leaf(f: NativeFn) -> bool {
         b::math_hypot,
     ];
     math.iter().any(|&g| g as usize == f as usize)
+}
+
+/// [`Code::leaf_this`]: any receiver and argument (`Map.prototype.get`,
+/// `has`, `Set.prototype.has`: a key's hash and comparison run no JS;
+/// `Array.isArray`).
+pub(crate) const LEAF_THIS_ANY: u8 = 1;
+/// [`Code::leaf_this`]: a string receiver and an argument that isn't a
+/// cell (`String.prototype.codePointAt`: converting another may run JS).
+pub(crate) const LEAF_THIS_STRING: u8 = 2;
+
+/// Native `f`'s [`Code::leaf_this`].
+fn leaf_this(f: NativeFn) -> u8 {
+    use crate::collections as c;
+    let any: [NativeFn; 4] = [c::map_get, c::map_has, c::set_has, crate::array::array_is_array];
+    let string: [NativeFn; 1] = [crate::builtins::string_code_point_at];
+    if any.iter().any(|&g| g as usize == f as usize) {
+        LEAF_THIS_ANY
+    } else if string.iter().any(|&g| g as usize == f as usize) {
+        LEAF_THIS_STRING
+    } else {
+        0
+    }
 }
 
 /// `Object(…)` and `new Object(…)`: an object argument itself, else a new

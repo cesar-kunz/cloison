@@ -452,7 +452,7 @@ fn create(vm: &mut Vm, o: Value, i: f64, v: Value) -> Result<()> {
     vm.create_data_property(o, key(i), v)
 }
 
-fn array_is_array(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn array_is_array(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let v = arg(&a, 0);
     if vm.proxies_exist {
         return crate::proxy::is_array(vm, v).map(Value::from_bool);

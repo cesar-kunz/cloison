@@ -12612,6 +12612,19 @@ enum Tier {
 const HOT_HEAT: i64 = 1_000;
 
 const MAX_PROPERTY_EXITS: u32 = 4;
+/// Exits at a named or keyed access after which it is given up, through
+/// the runtime's megamorphic table (`Prop::Runtime`). Sooner than a global
+/// load or store, which given up bails at each run (it has no runtime
+/// path): at [`MAX_PROPERTY_EXITS`] there, Snap!'s `copy` left 427,000
+/// times at a `LdaGlobal` given up at two. Each exit costs a lowering, a
+/// compilation and a cooling (see `cooling`); a function whose receivers
+/// come in many shapes (TiddlyWiki's parsers, MathJax's base class
+/// constructors, one shape for each subclass) left four times at each of
+/// its accesses, out of compilations before its feedback had settled.
+/// Measured (instructions, against four): TiddlyWiki -3.4%, Sass -1.2%,
+/// Excalidraw -0.9%, MathJax -0.7%, 15 web apps -0.5% geomean; Octane
+/// TypeScript -3.3%, PdfJS -1.2%.
+const RUNTIME_ACCESS_EXITS: u32 = 2;
 /// Exits at a named load given up on (through the runtime, which leaves
 /// at a bytecode getter), counted with those before, after which it is a
 /// call (see `Lowering::via_call`).
@@ -16785,7 +16798,11 @@ impl Lowering<'_> {
                     self.out.insns[skip].target = self.out.insns.len();
                 }
                 _ => {
-                    let given_up = self.state.property_exits.get(&origin).is_some_and(|&n| n >= MAX_PROPERTY_EXITS);
+                    let max = match i.op {
+                        Op::GetKeyed | Op::SetKeyed | Op::GetNamed | Op::SetNamed => RUNTIME_ACCESS_EXITS,
+                        _ => MAX_PROPERTY_EXITS,
+                    };
+                    let given_up = self.state.property_exits.get(&origin).is_some_and(|&n| n >= max);
                     let prop = match i.op {
                         // (Any key: a name, a typed array's index, ….)
                         Op::GetKeyed if given_up => Prop::Runtime,

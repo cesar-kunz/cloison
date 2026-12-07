@@ -13,11 +13,11 @@ console, CyberChef (Apache-2.0), PCjs (MIT) booting FreeDOS, TiddlyWiki
 a reference run.
 
 Measured on the host and engine builds of [octane.md](octane.md) (cloison
-of 2026-12-03, KetteVM on 2026-12-02, the other engines on 2026-11-11),
+of 2026-12-07, KetteVM on 2026-12-02, the other engines on 2026-11-11),
 by `scripts/compare/webapps.py` (results in `bench/compare/webapps.tsv`):
 one run per engine and app, the process's wall time from start to exit and
-its peak RSS. cloison's runs are at a load of 15 to 22 (the interpreter's
-and the JIT's runs side by side); the other engines' at
+its peak RSS. cloison's runs are at a load of 12 to 16 (Octane's runs for the README's
+chart beside them); the other engines' at
 15 to 40 (other users' jobs on the shared host), so their times may be
 somewhat pessimistic. cloison runs its `intl` build (TypeScript's
 completions need `Intl.Collator`, Univer `Intl.Segmenter`).
@@ -29,59 +29,60 @@ in a geomean, and a geomean over fewer apps says how many.
 ## In short
 
 - cloison runs the 15 apps correctly, with or without its JIT.
-- **Interpreted, it is the fastest interpreter measured**: 1.10× V8's
-  Ignition, 1.39× JavaScriptCore's LLInt, 1.8× QuickJS, 1.7× ARK, 2.9×
+- **Interpreted, it is the fastest interpreter measured**: 1.15× V8's
+  Ignition, 1.46× JavaScriptCore's LLInt, 1.9× QuickJS, 1.8× ARK, 3.0×
   SpiderMonkey's interpreter (each over the apps both run), and first of
-  all the interpreters on pdf.js, JSNES, ECharts, CyberChef, BeepBox,
-  PCjs and SiYuan.
-- **With its JIT it is 2.5 times as fast as ARK's JIT**, and 4 to 5
-  times slower than V8, JavaScriptCore and SpiderMonkey (4.1 to 4.9; Univer
-  4.7 to 6.6).
-- The JIT gains less here than on Octane (1.42× over the interpreter,
-  geomean): compiled code exits to the interpreter at an instruction that
-  has no stencil, and generators and async functions run interpreted.
+  all the interpreters on pdf.js, JSNES, Sass, ECharts, CyberChef,
+  BeepBox, PCjs and SiYuan.
+- **With its JIT it is 3.8 times as fast as ARK's JIT**, and about 3
+  times slower than V8, JavaScriptCore and SpiderMonkey (2.8 to 3.2;
+  Univer 3.2 to 4.5).
+- The JIT gains less here than on Octane (2.0× over the interpreter,
+  geomean, 1.42× on 2026-12-03): compiled code still exits to the
+  interpreter at an instruction that has no stencil, and hot functions
+  can run out of compiles.
 
 ## Wall time with a JIT, seconds (lower is better)
 
 | | cloison | V8 | JSC | SpiderMonkey | ARK JIT |
 |---|---:|---:|---:|---:|---:|
-| excalidraw | 54.4 | 9.77 | 9.40 | 9.81 | ✗ |
-| pdfjs | 62.0 | 11.8 | 9.70 | 12.2 | ✗ |
-| typescript | 79.7 | 12.5 | 16.9 | 19.1 | ✗ |
-| jsnes | 46.5 | 9.00 | 9.07 | 15.0 | 125 |
-| sass | 50.1 | 7.23 | 8.05 | 10.7 | 73.3 |
-| sheetjs | 52.3 | 13.6 | 14.6 | 13.8 | 684 |
-| echarts | 37.2 | 8.28 | 9.83 | 10.3 | 88.1 |
-| mathjax | 16.4 | 3.23 | 3.65 | 3.77 | 24.4 |
-| snap | 52.2 | 10.2 | 8.34 | 11.0 | ✗ |
-| cyberchef | 18.0 | 7.18 | 9.60 | 6.80 | ✗ |
-| beepbox | 14.8 | 2.24 | 2.91 | 2.33 | 29.2 |
-| pcjs | 20.8 | 4.10 | 2.89 | 5.57 | 36.9 |
-| univer | 439 | 76.3 | 66.1 | 93.6 | ✗ |
-| siyuan | 37.5 | 9.09 | 8.85 | 10.1 | 79.2 |
-| tiddlywiki | 32.2 | 8.22 | ≠ | 9.80 | ✗ |
-| **geomean** | **42.9** | **8.73** | **9.01** (14) | **10.4** | **76.3** (8) |
+| excalidraw | 37.9 | 9.77 | 9.40 | 9.81 | ✗ |
+| pdfjs | 29.6 | 11.8 | 9.70 | 12.2 | ✗ |
+| typescript | 58.2 | 12.5 | 16.9 | 19.1 | ✗ |
+| jsnes | 15.6 | 9.00 | 9.07 | 15.0 | 125 |
+| sass | 28.4 | 7.23 | 8.05 | 10.7 | 73.3 |
+| sheetjs | 40.5 | 13.6 | 14.6 | 13.8 | 684 |
+| echarts | 30.2 | 8.28 | 9.83 | 10.3 | 88.1 |
+| mathjax | 15.0 | 3.23 | 3.65 | 3.77 | 24.4 |
+| snap | 30.6 | 10.2 | 8.34 | 11.0 | ✗ |
+| cyberchef | 14.7 | 7.18 | 9.60 | 6.80 | ✗ |
+| beepbox | 8.19 | 2.24 | 2.91 | 2.33 | 29.2 |
+| pcjs | 15.0 | 4.10 | 2.89 | 5.57 | 36.9 |
+| univer | 300 | 76.3 | 66.1 | 93.6 | ✗ |
+| siyuan | 27.9 | 9.09 | 8.85 | 10.1 | 79.2 |
+| tiddlywiki | 28.2 | 8.22 | ≠ | 9.80 | ✗ |
+| **geomean** | **28.6** | **8.73** | **9.01** (14) | **10.4** | **76.3** (8) |
 
 ## Wall time without a JIT, seconds (lower is better)
 
 | | cloison | V8 `--jitless` | JSC no JIT | SpiderMonkey no JIT | QuickJS | ARK |
 |---|---:|---:|---:|---:|---:|---:|
-| excalidraw | 60.3 | 59.0 | 64.9 | 150 | ✗ | ≠ |
-| pdfjs | 96.0 | 141 | 142 | 320 | 197 | ✗ |
-| typescript | 83.7 | 75.7 | 96.7 | 201 | ✗ | 91.8 |
-| jsnes | 142 | 262 | 250 | 665 | 326 | 276 |
-| sass | 65.2 | 58.0 | 74.2 | 175 | 140 | 69.6 |
-| sheetjs | 68.8 | 54.4 | 94.0 | 132 | 105 | 533 |
-| echarts | 98.9 | 206 | 185 | 435 | ✗ | 157 |
-| mathjax | 13.8 | 14.6 | 13.8 | 47.7 | 15.1 | 11.5 |
-| snap | 46.5 | 43.9 | 66.4 | 146 | 89.3 | ✗ |
-| cyberchef | 36.8 | 57.3 | 80.2 | 96.0 | 79.2 | ✗ |
-| beepbox | 28.8 | 38.7 | 43.7 | 91.1 | 54.6 | 61.9 |
-| pcjs | 43.1 | 48.7 | 52.2 | 155 | 68.4 | 73.3 |
-| univer | 551 | 442 | 663 | 1,473 | ✗ | ✗ |
-| siyuan | 41.5 | 43.4 | 66.8 | 110 | 84.5 | 61.6 |
-| tiddlywiki | 30.1 | 16.9 | ≠ | 44.3 | ✗ | ✗ |
-| **geomean** | **61.1** | **66.9** | **89.6** (14) | **175** | **89.2** (10) | **92.1** (9) |
+| excalidraw | 60.4 | 59.0 | 64.9 | 150 | ✗ | ≠ |
+| pdfjs | 92.6 | 141 | 142 | 320 | 197 | ✗ |
+| typescript | 82.8 | 75.7 | 96.7 | 201 | ✗ | 91.8 |
+| jsnes | 139 | 262 | 250 | 665 | 326 | 276 |
+| sass | 57.8 | 58.0 | 74.2 | 175 | 140 | 69.6 |
+| sheetjs | 64.4 | 54.4 | 94.0 | 132 | 105 | 533 |
+| echarts | 95.6 | 206 | 185 | 435 | ✗ | 157 |
+| mathjax | 13.3 | 14.6 | 13.8 | 47.7 | 15.1 | 11.5 |
+| snap | 44.1 | 43.9 | 66.4 | 146 | 89.3 | ✗ |
+| cyberchef | 36.1 | 57.3 | 80.2 | 96.0 | 79.2 | ✗ |
+| beepbox | 28.7 | 38.7 | 43.7 | 91.1 | 54.6 | 61.9 |
+| pcjs | 39.1 | 48.7 | 52.2 | 155 | 68.4 | 73.3 |
+| univer | 508 | 442 | 663 | 1,473 | ✗ | ✗ |
+| siyuan | 39.5 | 43.4 | 66.8 | 110 | 84.5 | 61.6 |
+| tiddlywiki | 28.4 | 16.9 | ≠ | 44.3 | ✗ | ✗ |
+| **geomean** | **58.4** | **66.9** | **89.6** (14) | **175** | **89.2** (10) | **92.1** (9) |
 
 KetteVM (of 2026-12-01) runs none of the apps yet: thirteen stop at their
 first regular expression, which it doesn't compile, and Excalidraw and
@@ -127,11 +128,19 @@ to 21 s and SheetJS from 63 s to 52 s, with the JIT's changes since
 PCjs (40 s → 43 s) look slower: run again at a lower load, they took
 60 s and 42 s.
 
+On 2026-12-07 they are 58 s and 29 s. With the JIT, every app is faster:
+pdf.js 62 s → 30 s, JSNES 47 s → 16 s, Univer 439 s → 300 s, TypeScript
+80 s → 58 s, BeepBox 15 s → 8 s. Since 2026-12-03 compiled code calls
+functions with exception handlers, class constructors and natives
+directly, steps iterators and generators, computes untyped doubles and
+typed-array accesses inline, caches absent properties for megamorphic
+loads, and gives up an access through the runtime after a few exits
+instead of compiling the function again.
+
 ## Open issues
 
-- **Univer** is the slowest against the JIT engines (439 s, V8 76 s): its
-  hot paths are in functions with exception handlers, which compiled code
-  doesn't call directly, and in object spread and iterator instructions
-  without stencils.
+- **Univer** is the slowest against the JIT engines (300 s, V8 76 s):
+  its collections' hashing, natives that allocate (`Set.add`, `Map.set`)
+  through the runtime, and call sites that see two callees.
 - Peak memory is about 1.2 times V8's and SpiderMonkey's here: see
   [memory.md](memory.md).

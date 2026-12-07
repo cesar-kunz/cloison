@@ -174,3 +174,47 @@ cloison	Map entry	bytes	122.6
 cloison	Map entry	bytes_at_2n	119.1
 cloison	array element (int)	bytes	16.9
 cloison	array element (int)	bytes_at_2n	17.2
+cloison	empty {}	bytes	35.5
+cloison	empty {}	bytes_at_2n	50.4
+cloison-nojit	empty {}	bytes	71.2
+cloison-nojit	empty {}	bytes_at_2n	68.6
+cloison	{a,b,c} literal	bytes	81.5
+cloison	{a,b,c} literal	bytes_at_2n	83.3
+cloison-nojit	{a,b,c} literal	bytes	101.9
+cloison-nojit	{a,b,c} literal	bytes_at_2n	100.6
+cloison	ctor, 3 fields	bytes	83.6
+cloison	ctor, 3 fields	bytes_at_2n	83.6
+cloison-nojit	ctor, 3 fields	bytes	100.7
+cloison-nojit	ctor, 3 fields	bytes_at_2n	100.7
+cloison	{10 props} literal	bytes	134.8
+cloison	{10 props} literal	bytes_at_2n	143.1
+cloison-nojit	{10 props} literal	bytes	175.2
+cloison-nojit	{10 props} literal	bytes_at_2n	156.1
+cloison	array [i,i,i]	bytes	115.7
+cloison	array [i,i,i]	bytes_at_2n	99.7
+cloison-nojit	array [i,i,i]	bytes	100.8
+cloison-nojit	array [i,i,i]	bytes_at_2n	102.5
+cloison	array of 3 doubles	bytes	82.6
+cloison	array of 3 doubles	bytes_at_2n	83.1
+cloison-nojit	array of 3 doubles	bytes	99.3
+cloison-nojit	array of 3 doubles	bytes_at_2n	101.9
+cloison	closure	bytes	208.1
+cloison	closure	bytes_at_2n	201.0
+cloison-nojit	closure	bytes	194.4
+cloison-nojit	closure	bytes_at_2n	191.5
+cloison	string, 16 chars	bytes	134.9
+cloison	string, 16 chars	bytes_at_2n	118.7
+cloison-nojit	string, 16 chars	bytes	102.3
+cloison-nojit	string, 16 chars	bytes_at_2n	103.5
+cloison	heap double	bytes	0.0
+cloison	heap double	bytes_at_2n	0.1
+cloison-nojit	heap double	bytes	0.0
+cloison-nojit	heap double	bytes_at_2n	0.0
+cloison	Map entry	bytes	122.6
+cloison	Map entry	bytes_at_2n	119.0
+cloison-nojit	Map entry	bytes	122.6
+cloison-nojit	Map entry	bytes_at_2n	118.8
+cloison	array element (int)	bytes	16.9
+cloison	array element (int)	bytes_at_2n	17.1
+cloison-nojit	array element (int)	bytes	16.9
+cloison-nojit	array element (int)	bytes_at_2n	17.0

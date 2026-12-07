@@ -19312,8 +19312,17 @@ impl JitFunction {
         field_epoch: u32,
     ) -> Option<(Rc<JitCode>, Value, usize)> {
         let vm = self.vm.as_ref()?;
-        // (A spent function's call is counted late there.)
-        if vm.dirty || vm.epoch != epoch || vm.field_epoch != field_epoch || vm.spent && pc == 0 {
+        // Out of compilations, the versions are entered `dirty` too (as
+        // `vm_prepare` does: no lowering comes, but for an entry given up,
+        // `no_entry`), so is the start (counted late, see
+        // `JitFunction::spent`): a version there means it isn't waiting
+        // for its reserved compilation. Through `vm_prepare`, each call
+        // of jsnes's `emulate` ran `spent` and the version search, a
+        // fifth of its time.
+        if vm.dirty && (!vm.spent || !vm.no_entry.is_empty() && vm.no_entry.contains(&pc))
+            || vm.epoch != epoch
+            || vm.field_epoch != field_epoch
+        {
             return None;
         }
         let found = {
@@ -19325,6 +19334,7 @@ impl JitFunction {
         self.used.set(true);
         if let Some(vm) = self.vm.as_mut() {
             vm.entries = vm.entries.wrapping_add(1);
+            vm.late.0 += u32::from(vm.spent && pc == 0);
         }
         if pc != 0 {
             self.stats.osr_entries += 1;

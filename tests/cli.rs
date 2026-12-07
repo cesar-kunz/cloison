@@ -1173,3 +1173,27 @@ fn an_inlined_native_leaving_on_a_cell_is_given_up() {
         assert_eq!(out.status.code(), Some(0), "{err}");
     }
 }
+
+/// A constructor storing the object itself into a field it adds
+/// (GopherJS's `this.$val = this`, in each of its structs): the field's
+/// type is the object's shape from before the store, which the compiled
+/// transition's check, made before the shape changes, sees. With the
+/// shape after, the check failed at every store and compiled code left
+/// there (2.0 M exits in the SiYuan app; here one per ~1,000 objects).
+#[test]
+fn storing_an_object_into_its_own_new_field_stays_compiled() {
+    let src = "function Self(a) { this.a = a; this.$val = this; }\n\
+               var t = 0;\n\
+               for (var i = 0; i < 300000; i++) { var y = new Self(i); t += y.$val.a; }\n\
+               t;";
+    let out = cloison("self-field", src).env("CLOISON_EXITS", "1").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    let stores: u64 = err
+        .lines()
+        .filter(|l| l.contains(" SetNamed ["))
+        .map(|l| l.split_whitespace().next().unwrap().parse::<u64>().unwrap())
+        .sum();
+    assert!(stores < 20, "{stores} exits at the stores\n{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "44999850000\n");
+    assert_eq!(out.status.code(), Some(0), "{err}");
+}

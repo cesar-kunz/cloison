@@ -3606,7 +3606,16 @@ impl Vm {
 
     /// Add the property that shape `new`, a transition from `o`'s, adds,
     /// with `value`: its slot.
+    ///
+    /// The field's type is `value`'s as it was before: `o` itself stored
+    /// into its new field (`this.$val = this`, GopherJS's every struct)
+    /// counts with its shape before the transition, which it extends
+    /// after, as `FieldType::Obj` allows. So the inline caches' and the
+    /// compiled transitions' checks, made before the shape changes, see
+    /// it fit; with the shape after, each such store failed them, and
+    /// compiled code exited at every one.
     pub(crate) fn add_property_shaped(&mut self, o: Obj, new: *const Shape, value: Value) -> u32 {
+        let t = FieldType::of(value);
         let ns = new.live();
         let slot = ns.keys().len() as u32 - 1;
         let proto = o.flags() & PROTOTYPE != 0;
@@ -3624,7 +3633,7 @@ impl Vm {
         } else {
             unsafe { crate::object::set_shape_unchecked(o.ptr(), new) };
         }
-        self.store_field(o, slot, value);
+        self.store_field_typed(o, slot, value, t);
         if proto {
             self.prototype_reshaped(relied);
         }
@@ -3702,10 +3711,12 @@ impl Vm {
         self.store_field_typed(o, slot, value, FieldType::of(value))
     }
 
-    /// [`Vm::store_field`] given `value`'s type, `FieldType::of(value)`.
+    /// [`Vm::store_field`] given `value`'s type, `FieldType::of(value)`
+    /// (or, `value` being `o` itself, its type before the transition
+    /// that added the slot: see `add_property_shaped`).
     #[inline(always)]
     fn store_field_typed(&mut self, o: Obj, slot: u32, value: Value, t: FieldType) {
-        debug_assert_eq!(t, FieldType::of(value));
+        debug_assert!(t == FieldType::of(value) || value == object_value(o.ptr()));
         unsafe {
             let shape = o.shape().live();
             let cell = &*shape.fields()[slot as usize];
@@ -3721,18 +3732,18 @@ impl Vm {
                 crate::heap::store(o.ptr().cast(), at, value);
                 return;
             }
-            self.store_field_slow(o, slot, value);
+            self.store_field_slow(o, slot, value, t);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn store_field_slow(&mut self, o: Obj, slot: u32, value: Value) {
+    fn store_field_slow(&mut self, o: Obj, slot: u32, value: Value, t: FieldType) {
         unsafe {
             let shape = o.shape().live();
             let cell = &*shape.fields()[slot as usize];
             let old = cell.get();
-            let new = old.join(FieldType::of(value));
+            let new = old.join(t);
             if new != old {
                 cell.set(new);
                 // Its int32s become doubles once compiled code would read

@@ -632,10 +632,12 @@ impl Default for FieldCell {
 /// `Vm::field_epoch` when that changes it, which drops compiled code that
 /// assumed the old type.
 ///
-/// `Obj(s)` means the values were objects of shape `s` when stored. They
-/// may have gained properties since, so a load gives an object of *at
-/// least* shape `s` (`jit::Ty::Ext`): transitions only append slots, so
-/// `s`'s own properties are where `s` has them.
+/// `Obj(s)` means the values were objects of shape `s` when stored (an
+/// object stored into the field it is getting, `this.$val = this`: its
+/// shape before, see `Vm::add_property_shaped`). They may have gained
+/// properties since, so a load gives an object of *at least* shape `s`
+/// (`jit::Ty::Ext`): transitions only append slots, so `s`'s own
+/// properties are where `s` has them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldType {
     /// Nothing stored yet.

@@ -785,7 +785,7 @@ fn string_pad_end(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     pad(vm, this, &a, false)
 }
 
-fn string_code_point_at(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn string_code_point_at(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let i = int_arg(&a, 0);
     if i < 0.0 || i >= u.len() as f64 {

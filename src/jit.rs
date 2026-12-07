@@ -1787,6 +1787,8 @@ fn takes_frame(name: &str) -> bool {
 fn runtime_function(name: &str) -> usize {
     match name {
         "cloison_rt_leaf" => cloison_rt_leaf as *const () as usize,
+        "cloison_rt_leaf2" => cloison_rt_leaf2 as *const () as usize,
+        "cloison_rt_leaf_this" => cloison_rt_leaf_this as *const () as usize,
         "cloison_rt_mod" => cloison_rt_mod as *const () as usize,
         "cloison_rt_instance_of" => cloison_rt_instance_of as *const () as usize,
         "cloison_rt_get_keyed" => cloison_rt_get_keyed as *const () as usize,
@@ -3010,7 +3012,10 @@ struct Insn {
     /// (10) makes the frame's `arguments` from the array of its call's
     /// arguments in `acc` (see `Prop::ArgumentsOf`). `Math.abs` (12). A
     /// leaf native (`Code::leaf`: `Math.floor`, `Math.sin`, …) of one
-    /// argument (13), called directly (see `Prop::Leaf`).
+    /// argument (13), called directly (see `Prop::Leaf`); of two (14:
+    /// `Math.atan2`); one of a
+    /// receiver and an argument (15, `Code::leaf_this`: `Map.prototype.
+    /// has`, `codePointAt`); `Math.imul` (16).
     native: u8,
     /// For a `push` (`native` 1): onto an array this code made, not a
     /// call in the program. An array literal's element (`PushLiteral`,
@@ -3101,7 +3106,7 @@ impl Insn {
     /// frame's `arguments`
     /// made from an array.
     fn takes_acc(&self) -> bool {
-        matches!(self.native, 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 13) || self.store_check
+        matches!(self.native, 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12..=16) || self.store_check
     }
 
     fn reads_reg(&self) -> bool {
@@ -4923,9 +4928,9 @@ struct Soft {
 /// for `push` and `pop`).
 fn slot_reg(insn: &Insn, sel: &Sel, homes: &[Home]) -> u8 {
     let own = match insn.native {
-        1 | 2 | 4 => insn.reg2,
+        1 | 2 | 4 | 15 => insn.reg2,
         // `Math.pow`'s base, `Math.max`'s and `min`'s first.
-        7..=9 => insn.reg2 + 1,
+        7..=9 | 14 | 16 => insn.reg2 + 1,
         _ => insn.reg,
     };
     match sel.reg.map(|r| (r, homes.get(r as usize).copied().unwrap_or(Home::Mem))) {
@@ -5360,6 +5365,22 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             out.acc = Any;
             let Some(&Prop::Leaf { func }) = spec.props.get(i) else { unreachable!("a leaf call without its native") };
             return Sel { ops: Some((0, func, 0)), ..Sel::new("call_leaf", "", out) };
+        }
+        // A leaf native of two arguments, or of a receiver and one: the
+        // first (or the receiver) in memory, the other boxed in `acc`; the
+        // function stored as the VM's callee (`call_leaf2`).
+        _ if insn.native == 14 || insn.native == 15 => {
+            out.acc = Any;
+            let Some(&Prop::Leaf { func }) = spec.props.get(i) else { unreachable!("a leaf call without its native") };
+            let callee = unsafe { &raw mut (*crate::interp::current_vm()).callee } as u64;
+            let base = if insn.native == 14 { "call_leaf2" } else { "call_leaf_this" };
+            return Sel { ops: Some((0, func, callee)), ..Sel::new(base, "", out) };
+        }
+        // `Math.imul`: the first in memory, the second boxed in `acc`; an
+        // int32.
+        _ if insn.native == 16 => {
+            out.acc = I32;
+            return Sel::new("math_imul", "", out);
         }
         // `Math.max` and `Math.min`: the first in its window register (in
         // memory), the second boxed in `acc`; one of them, as it is (an
@@ -8676,6 +8697,13 @@ fn stencil_for(
             } else {
                 cat!("math_pow_", sel.case, "_m")
             }
+        }
+        // The first (or the receiver), from memory; the second boxed.
+        ("call_leaf2" | "call_leaf_this" | "math_imul", _) => {
+            let x = slot_reg(insn, sel, homes);
+            pre.extend(spill_piece(homes.get(x as usize).copied().unwrap_or(Home::Mem), x));
+            box_acc(&mut pre);
+            cat!(sel.base, "_m")
         }
         // The first, from memory; the second boxed.
         ("math_max" | "math_min", _) => {
@@ -16197,6 +16225,12 @@ impl Lowering<'_> {
                     // `Math.sin`, …: BeepBox's synths, Excalidraw's
                     // geometry), called directly.
                     (f, 1) if leaf_native(f, realm) => 13,
+                    (f, 2) if leaf_native(f, realm) && is_native(f, crate::builtins::math_imul) => 16,
+                    // Of two arguments (`Math.atan2`, `Math.hypot`), or a
+                    // receiver and one (`Map.prototype.has`,
+                    // `codePointAt`).
+                    (f, 2) if leaf_native(f, realm) => 14,
+                    (f, 1) if leaf_this_native(f, realm) => 15,
                     _ => 0,
                 };
                 let exits = self.state.callee_exits.get(&origin).copied().unwrap_or(0);
@@ -16205,7 +16239,7 @@ impl Lowering<'_> {
                     // take their argument in `acc`, `pow`, `max` and `min`
                     // their second (there already if the call's setup stored
                     // it last).
-                    let last_arg = i.reg2 + if matches!(native, 7..=9) { 2 } else { 1 };
+                    let last_arg = i.reg2 + if matches!(native, 7..=9 | 14 | 16) { 2 } else { 1 };
                     let stored = self
                         .out
                         .insns
@@ -16223,7 +16257,7 @@ impl Lowering<'_> {
                     }
                     i.native = native;
                     let prop = match native {
-                        13 => Prop::Leaf { func: crate::object::object_value(fo).to_bits() },
+                        13..=15 => Prop::Leaf { func: crate::object::object_value(fo).to_bits() },
                         _ => Prop::None,
                     };
                     self.push(i, prop);
@@ -21151,6 +21185,74 @@ extern "C" fn cloison_rt_leaf(x: Value, f: Value) -> u64 {
         // SAFETY: `x` is no cell.
         let args = unsafe { crate::brand::Args::rooted(&args) };
         native(vm, Value::UNDEFINED, args).map_or(0, |v| v.to_bits())
+    })
+}
+
+/// Whether function object `f` is a native of realm `realm` with a
+/// receiver and one argument that compiled code may call directly
+/// (`Code::leaf_this`, `call_leaf_this`).
+fn leaf_this_native(f: *mut crate::object::Object, realm: u32) -> bool {
+    if f.is_null() {
+        return false;
+    }
+    let o = Obj::of(crate::object::object_value(f));
+    if o.class() != crate::object::Class::Native {
+        return false;
+    }
+    let code = o.code().live();
+    code.leaf_this != 0 && code.native.is_some() && code.realm == realm
+}
+
+/// Whether native function object `f` (a `leaf_native`'s) is `native`'s.
+fn is_native(f: *mut crate::object::Object, native: crate::vm::NativeFn) -> bool {
+    let o = Obj::of(crate::object::object_value(f));
+    o.code().live().native.is_some_and(|g| g as usize == native as usize)
+}
+
+/// Leaf native `vm.callee` (stored there by `call_leaf2` stencils) called
+/// with `x` and `y`, as `cloison_rt_leaf` calls one of one argument: its
+/// result, boxed, or 0 to leave before the call where either is a cell.
+/// (0 is a way out, never a result: the only value whose bits are 0 is
+/// `EMPTY`, which no native returns; so for `cloison_rt_leaf_this`.)
+extern "C" fn cloison_rt_leaf2(x: Value, y: Value) -> u64 {
+    unwinding(0, || {
+        if x.is_cell() || y.is_cell() {
+            return 0;
+        }
+        let vm = unsafe { &mut *crate::interp::current_vm() };
+        let native = Obj::of(crate::object::object_value(vm.callee)).code().live().native.unwrap();
+        vm.constructing = false;
+        let args = [x, y];
+        // SAFETY: neither is a cell.
+        let args = unsafe { crate::brand::Args::rooted(&args) };
+        native(vm, Value::UNDEFINED, args).map_or(0, |v| v.to_bits())
+    })
+}
+
+/// Native `vm.callee` (stored there by `call_leaf_this` stencils, its
+/// `Code::leaf_this` not 0) called with receiver `this` and argument
+/// `x`: its result, boxed, or 0 to leave before the call where its kind
+/// doesn't admit them (converting them may run code) or it fails (the
+/// interpreter throws the error).
+extern "C" fn cloison_rt_leaf_this(this: Value, x: Value) -> u64 {
+    unwinding(0, || {
+        let vm = unsafe { &mut *crate::interp::current_vm() };
+        let code = Obj::of(crate::object::object_value(vm.callee)).code().live();
+        let admitted = match code.leaf_this {
+            crate::vm::LEAF_THIS_ANY => true,
+            crate::vm::LEAF_THIS_STRING => crate::vm::is_string(this) && !x.is_cell(),
+            _ => false,
+        };
+        if !admitted {
+            return 0;
+        }
+        let native = code.native.unwrap();
+        vm.constructing = false;
+        let args = [x];
+        // SAFETY: nothing collects while the native runs (see
+        // `Code::leaf_this`), so `x`, even a cell, stays where it is.
+        let args = unsafe { crate::brand::Args::rooted(&args) };
+        native(vm, this, args).map_or(0, |v| v.to_bits())
     })
 }
 

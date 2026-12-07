@@ -657,7 +657,7 @@ fn map_ctor(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     collection_ctor(vm, &a, Class::Map, Proto::Map, "Map")
 }
 
-fn map_get(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn map_get(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let o = this_of(this, Class::Map, "Map.prototype.get")?;
     Ok(map_get_of(o, arg(&a, 0)))
 }
@@ -684,7 +684,7 @@ fn map_set_of(vm: &mut Vm, o: Obj, k: Value, v: Value) -> Result<()> {
     Ok(())
 }
 
-fn map_has(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn map_has(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let o = this_of(this, Class::Map, "Map.prototype.has")?;
     Ok(Value::from_bool(find(o, arg(&a, 0)).is_some()))
 }
@@ -784,7 +784,7 @@ fn set_add(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     Ok(this)
 }
 
-fn set_has(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn set_has(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let o = this_of(this, Class::Set, "Set.prototype.has")?;
     Ok(Value::from_bool(find(o, arg(&a, 0)).is_some()))
 }

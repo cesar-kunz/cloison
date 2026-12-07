@@ -1148,10 +1148,10 @@ pub struct Vm {
     pub(crate) proto_epoch: u32,
     /// [`Vm::lookup`]'s results, by the receiver's shape and the name (see
     /// [`LookupEntry`]).
-    // gc: cleared forget_lookups; kept free_zombies
+    // gc: cleared forget_lookups; pruned sweep_shapes; kept free_zombies
     lookups: Box<[std::cell::Cell<LookupEntry>]>,
     /// See [`MegaEntry`].
-    // gc: cleared forget_lookups; kept free_zombies
+    // gc: cleared forget_lookups; pruned sweep_shapes; kept free_zombies
     megas: Box<[MegaEntry]>,
     /// By `megas`' entry, the (shape, name) key (`mega_key`) the runtime's
     /// keyed loads last missed there: noted on a second miss in a row (see
@@ -2815,6 +2815,22 @@ impl Vm {
                 && (!live(e.shape as *const Shape) || e.new_shape != 0 && !live(e.new_shape as *const Shape))
             {
                 *e = MegaStore::EMPTY;
+            }
+        }
+        // And the runtime's lookups (`Vm::lookup`) and compiled code's
+        // megamorphic loads (`megas`, entry 0 the prototype epoch's
+        // address): an entry of a dead shape never matches again, and kept
+        // it a zombie. (Compiled code reading objects of a prototype made
+        // at each step left 750 there, and as many more they held.)
+        for e in self.lookups.iter() {
+            let s = e.get().shape;
+            if !s.is_null() && !live(s) {
+                e.set(LookupEntry::EMPTY);
+            }
+        }
+        for e in self.megas[1..].iter_mut() {
+            if e.shape != 0 && !live(e.shape as *const Shape) {
+                *e = MegaEntry::EMPTY;
             }
         }
         // (A dead shape is a zombie still: its address may be read.)

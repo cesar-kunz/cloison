@@ -10751,9 +10751,13 @@ impl JitCode {
             if let (Some(s), Some(st), Some(Prop::Call { site: k, direct: true, .. })) =
                 (s.as_mut(), &ins[i], props.get(i))
             {
-                let (this, args) = call_types(i, st);
+                let (this, mut args) = call_types(i, st);
                 let site = vm_sites[*k as usize].get();
                 let bound = unsafe {
+                    // The arguments past the callee's parameters don't type
+                    // its entry: callers differing only in them share the
+                    // site.
+                    args.truncate((*site).nparams as usize);
                     if (*site).self_call
                         && at_start
                         && !(*site).bound
@@ -12434,6 +12438,9 @@ struct VmState {
     widened: HashSet<(usize, usize)>,
     property_exits: HashMap<(usize, usize), u32>,
     callee_exits: HashMap<(usize, usize), u32>,
+    /// Those of `callee_exits` at a call whose only guards leaving there
+    /// check its receiver is an object (see [`Lowering::guard_this`]).
+    this_exits: HashMap<(usize, usize), u32>,
     /// Exits through a bail per entry; past [`MAX_BAIL_EXITS`] the entry is
     /// left to the interpreter. Those in an inlined frame count instead
     /// per call site (its parent's code and the call's offset) and
@@ -12767,6 +12774,9 @@ pub(crate) struct CallSite {
     /// Calls through the runtime of a closure other than the one bound
     /// (see [`Dispatch`]).
     misses: u32,
+    /// Calls through the runtime since the site stopped calling directly
+    /// (see [`REBIND_WAIT`]).
+    waits: u32,
     dispatch: Option<Box<Dispatch>>,
     /// The callee's registers are captured and its call countdown hasn't
     /// run out (see [`Lowering::direct_target`]): binding waits till it
@@ -12787,6 +12797,9 @@ pub(crate) struct CallSite {
     /// registers after the callee's (`f`), made through `rt_super`, also
     /// through the runtime.
     superc: bool,
+    /// Why the lowering made the call through the runtime, if it did
+    /// (`CLOISON_EXITS`' report of calls through the runtime says it).
+    why: &'static str,
 }
 
 /// A direct call site whose callee varies (gbemu's `OPCODE[op](this)`,
@@ -12891,6 +12904,10 @@ fn callee_compiles(callee: *const crate::vm::Code) -> u32 {
 /// Exits of a direct callee before its call site stops calling directly.
 const MAX_DIRECT_EXITS: u32 = 4;
 
+/// Calls a site that stopped calling directly makes through the runtime
+/// before it binds again, if its callee hasn't compiled since.
+const REBIND_WAIT: u32 = 256;
+
 /// Claim direct-call candidate `site` for a caller version passing `this`
 /// and arguments of the types `this` and `args` (the caller's types when
 /// compiling: facts, like entry types), and bind it to a version of its
@@ -12924,8 +12941,24 @@ unsafe fn bind_direct(site: *mut CallSite, this: Ty, args: &[Ty]) -> bool {
             site.pending = true;
             true
         }
+        // No version fits now (the callee out of compilations, say), but
+        // one may later: claimed, given up as after exits (see
+        // `CallSite::give_up`). Through the runtime, a call from this
+        // version would never bind: jsnes's `emulate`, 47 million calls
+        // so, the site bound for the caller's other versions.
+        Version::None if may_bind_later(site.callee) => {
+            site.claim = Some((this, args.to_vec()));
+            site.give_up();
+            true
+        }
         Version::None => false,
     }
+}
+
+/// Whether `callee`, which no direct call binds to now, may be bound to
+/// later: its code isn't too large to compile.
+fn may_bind_later(callee: *const crate::vm::Code) -> bool {
+    callee.live().jit.try_borrow().ok().is_some_and(|f| f.as_ref().is_some_and(|f| !f.too_large))
 }
 
 impl CallSite {
@@ -12971,6 +13004,7 @@ impl CallSite {
             pending: false,
             retry: 0,
             misses: 0,
+            waits: 0,
             table: std::ptr::null_mut(),
             dispatch: None,
             ..*self
@@ -13076,7 +13110,11 @@ impl CallSite {
         // on the native stack below this rebinding (a pending site bound
         // by `cloison_rt_call` from inside its callee, say). It stays alive
         // with the VM, as dropping it would free code returned into.
-        if let Some(old) = self.target.replace(code) {
+        // (Bound again to the same code, after an exit of a callee out
+        // of compilations: nothing retired.)
+        if let Some(old) = self.target.replace(code)
+            && !self.target.as_ref().is_some_and(|c| Rc::ptr_eq(c, &old))
+        {
             unsafe { (*self.vm).jit_caches.retired.push(old) };
         }
         self.bound = true;
@@ -13093,8 +13131,20 @@ impl CallSite {
                 self.pending = false;
             }
             Version::Busy => {}
-            Version::None => self.pending = false,
+            // (Given up as after exits: tried again once the callee
+            // compiled, or after `REBIND_WAIT` calls.)
+            Version::None => self.give_up(),
         }
+    }
+
+    /// Stop calling directly (see `MAX_DIRECT_EXITS`): calls go through
+    /// the runtime until the callee compiles again, or for
+    /// [`REBIND_WAIT`] calls.
+    fn give_up(&mut self) {
+        self.pending = false;
+        self.exits = self.exits.max(MAX_DIRECT_EXITS);
+        self.retry = callee_compiles(self.callee);
+        self.waits = 0;
     }
 }
 
@@ -16756,12 +16806,14 @@ impl Lowering<'_> {
             retry: 0,
             by_code: false,
             misses: 0,
+            waits: 0,
             table: std::ptr::null_mut(),
             dispatch: None,
             wait_hot: false,
             sets: [0; 4],
             this_object: false,
             superc: false,
+            why: "",
         }
     }
 
@@ -16809,14 +16861,18 @@ impl Lowering<'_> {
         if i.forward {
             site.op = Op::CallApplyArguments;
         }
-        let mut direct = self.direct_target(&i, fo, &mut site) && i.imm as u32 <= site.nparams;
+        let mut direct = self.direct_target(&i, fo, &mut site) && self.takes_args(&site, i.imm as usize);
+        if !direct && site.why.is_empty() {
+            site.why = "extra_args";
+        }
         // (Through the runtime, which boxes it, once a primitive `this` has
         // left at the guard too often.)
         site.this_object = self.receiver_is_object(frame, &i);
         if direct && self.boxes_this(&i, fo) && !site.this_object {
             let code = self.out.frames[frame].code;
-            if (self.state.callee_exits.get(&(code as usize, i.pc))).is_some_and(|&n| n >= MAX_PROPERTY_EXITS) {
+            if (self.state.this_exits.get(&(code as usize, i.pc))).is_some_and(|&n| n >= MAX_PROPERTY_EXITS) {
                 direct = false;
+                site.why = "boxes_this";
             } else {
                 self.guard_this(frame, &i, fo);
                 site.this_object = true;
@@ -16842,6 +16898,24 @@ impl Lowering<'_> {
         } else {
             self.push(i, p);
         }
+    }
+
+    /// Whether direct call candidate `site` may pass its callee `argc`
+    /// arguments: no more than its parameters, or more that it can't
+    /// tell: it doesn't read its arguments through its frame's header
+    /// (`arguments`, a rest parameter), and reads none of the registers
+    /// past its parameters the extra ones land in before writing them
+    /// (the call's setup writes them for a call through the runtime,
+    /// whose window they are). dart2js's Sass calls `addStackFrame` with
+    /// more arguments than it takes, 18 million calls through the
+    /// runtime; PCjs, 7.7 million.
+    fn takes_args(&mut self, site: &CallSite, argc: usize) -> bool {
+        let nparams = site.nparams as usize;
+        if argc <= nparams {
+            return true;
+        }
+        let live = self.entry_live(site.callee);
+        frame_args_upto(site.callee).is_none() && (nparams + 1..=argc).all(|r| !live.get(r).is_some_and(|&l| l))
     }
 
     /// The bytecode functions call `i`'s cache has seen, if more than one
@@ -16877,6 +16951,7 @@ impl Lowering<'_> {
     fn direct_target(&mut self, i: &Insn, fo: *mut Object, site: &mut CallSite) -> bool {
         use crate::object::Class;
         if fo.is_null() {
+            site.why = "uncached";
             return false;
         }
         let class = unsafe { Obj::from_ptr(fo) }.class();
@@ -16884,6 +16959,7 @@ impl Lowering<'_> {
             site.cached = unsafe { Obj::from_ptr(fo) }.code();
         }
         if class != Class::Function {
+            site.why = "native";
             return false;
         }
         let callee = unsafe { Obj::from_ptr(fo) }.code();
@@ -16893,11 +16969,18 @@ impl Lowering<'_> {
         // Nor a function passing its arguments on, which reads them from
         // its frame's header (see `Insn::forward`).
         // Nor `new` of one that isn't a constructor: the runtime throws.
-        if callee.live().interpreted && !callee.live().catches_only
-            || self.nullable_this(i, fo)
-            || self.frame_args(callee)
-            || i.op == Op::Construct && !callee.live().constructor()
-        {
+        site.why = if callee.live().interpreted && !callee.live().catches_only {
+            "interpreted"
+        } else if self.nullable_this(i, fo) {
+            "nullable_this"
+        } else if self.frame_args(callee) {
+            "frame_args"
+        } else if i.op == Op::Construct && !callee.live().constructor() {
+            "not_constructor"
+        } else {
+            ""
+        };
+        if !site.why.is_empty() {
             return false;
         }
         // Its only closure, which its lowerings for direct calls (with no
@@ -16942,6 +17025,7 @@ impl Lowering<'_> {
             let compiled =
                 callee.live().jit.try_borrow().ok().is_some_and(|f| f.as_ref().is_some_and(|f| !f.versions.is_empty()));
             if !compiled && (self.state.tier == Tier::Warm || left == i32::MAX) {
+                site.why = if self.state.tier == Tier::Warm { "warm_caller" } else { "cold_capturing" };
                 return false;
             }
             site.wait_hot = !compiled;
@@ -17676,6 +17760,7 @@ impl Lowering<'_> {
                 if let Prop::Call { direct, .. } = &mut self.out.props[d.call] {
                     *direct = false;
                 }
+                site.why = "registers";
             }
         }
         if fits {
@@ -18783,6 +18868,7 @@ impl JitFunction {
             widened: HashSet::default(),
             property_exits: HashMap::default(),
             callee_exits: HashMap::default(),
+            this_exits: HashMap::default(),
             bail_exits: HashMap::default(),
             inline_bails: HashMap::default(),
             no_inline: HashSet::default(),
@@ -19074,18 +19160,41 @@ impl JitFunction {
     /// there) fit, compiled if needed, with the register count its frame
     /// uses. Direct calls from other compiled code use it: they pick the
     /// version when compiling, from the arguments' types.
+    ///
+    /// Out of compilations, a version there already, as a call through
+    /// the runtime would enter (`vm_prepare`): unless the epochs it was
+    /// compiled under moved, even with the function `dirty` (a lowering
+    /// that won't come). Without it, every call of a function out of
+    /// compilations went through the runtime and its version search:
+    /// jsnes's `emulate`, 77 million calls a run.
     unsafe fn entry_version(
         &mut self,
         epoch: u32,
         field_epoch: u32,
         make_state: impl Fn(&[bool], bool) -> TypeState,
     ) -> Option<(Rc<JitCode>, usize)> {
-        if self.too_large || self.spent(0) {
+        if self.too_large {
             return None;
         }
+        let spent = self.spent(0);
         let vm = self.vm.as_mut().unwrap();
         if vm.no_entry.contains(&0) {
             return None;
+        }
+        let fits = |a: Ty, v: Ty| a == v || a == Ty::Bot || v == Ty::Any;
+        let fitting = |vs: &[(TypeState, Rc<JitCode>)], state: &TypeState| {
+            vs.iter()
+                .find(|(st, _)| fits(state.acc, st.acc) && state.regs.iter().all(|(r, a)| fits(a, st.regs[r])))
+                .map(|(_, code)| code.clone())
+        };
+        if spent {
+            if vm.epoch != epoch || vm.field_epoch != field_epoch {
+                return None;
+            }
+            let entry = *self.versions.keys().find(|&&e| self.insns[e].pc == 0 && self.insns[e].frame == 0)?;
+            let live = self.live_at.get(&entry)?;
+            let state = make_state(&live.at_entry, live.acc_at_entry);
+            return fitting(&self.versions[&entry], &state).map(|code| (code, self.nregs));
         }
         let _compiling = Compiling::of(vm.root);
         if vm.dirty || vm.epoch != epoch || vm.field_epoch != field_epoch {
@@ -19098,11 +19207,8 @@ impl JitFunction {
         let live =
             self.live_at.entry(entry).or_insert_with(|| Rc::new(EntryLive::new(insns, entry, nregs, frames))).clone();
         let state = make_state(&live.at_entry, live.acc_at_entry);
-        let fits = |a: Ty, v: Ty| a == v || a == Ty::Bot || v == Ty::Any;
-        if let Some((_, code)) = self.versions.get(&entry).and_then(|vs| {
-            vs.iter().find(|(st, _)| fits(state.acc, st.acc) && state.regs.iter().all(|(r, a)| fits(a, st.regs[r])))
-        }) {
-            return Some((code.clone(), self.nregs));
+        if let Some(code) = self.versions.get(&entry).and_then(|vs| fitting(vs, &state)) {
+            return Some((code, self.nregs));
         }
         self.stats.compiles += 1;
         self.stats.compilations += 1;
@@ -19630,6 +19736,22 @@ impl JitFunction {
             vm.cool = cooling(&mut vm.coolings, out_of_compiles);
             (vm.settle_mark, vm.settles) = (vm.root.live().ic_misses.get(), 0);
             *vm.callee_exits.entry(origin).or_insert(0) += 1;
+            // The receiver's guards' own, told apart from those of the
+            // cases of a call inlined there, which leave for another
+            // callee: counted together, Sass's dart2js `call$0`s and
+            // `accept$1`s, polymorphic, were called through the runtime
+            // once not inlined, 36 million calls. (Every guard there is
+            // looked at: a polymorphic call's other cases come after the
+            // first one's body. Only at a call whose first guard is a
+            // case's or the receiver's.)
+            let place = |i: &&Insn| (i.frame as usize, i.pc) == (frame, exit_pc);
+            let leaves = |i: &&Insn| i.guard != 0 && !i.next_case;
+            let this_guard = |i: &Insn| i.on_shape && i.guard == THIS_GUARD;
+            if (insn.next_case || this_guard(&insn))
+                && snap.insns[k..].iter().filter(place).filter(leaves).all(this_guard)
+            {
+                *vm.this_exits.entry(origin).or_insert(0) += 1;
+            }
             // A push taken to keep its array's shape (`knc`, see
             // `select_types`) that left, maybe to widen the elements:
             // lowered again, it widens them.
@@ -21125,6 +21247,7 @@ unsafe fn direct_exit(
             site.pending = site.claim.is_some() && site.exits < MAX_DIRECT_EXITS;
             if site.exits == MAX_DIRECT_EXITS {
                 site.retry = callee_compiles(site.callee);
+                site.waits = 0;
             }
         }
         let callee_regs = caller.add(site.frame);
@@ -21183,8 +21306,8 @@ fn rt_call(regs: Value, site: Value) -> Value {
         (*site.vm).new_target = Value::EMPTY;
         (*site.vm).safepoint(regs.to_bits() as *mut Value);
         // `CLOISON_EXITS`: also the calls through the runtime, by callee and why.
-        if *EXITS_ON.get_or_init(|| std::env::var_os("CLOISON_EXITS").is_some()) && !site.callee.is_null() {
-            count_rt_call(site);
+        if *EXITS_ON.get_or_init(|| std::env::var_os("CLOISON_EXITS").is_some()) {
+            count_rt_call(site, *(regs.to_bits() as *const Value).add(site.f));
         }
         // A direct call of another bytecode function than the one bound,
         // often: its own site, which the call looks for in the table from
@@ -21211,13 +21334,18 @@ fn rt_call(regs: Value, site: Value) -> Value {
         // bind it again once the callee compiled since. (Warm-up exits, at
         // stores to a constructor's `this` whose shapes differ by subclass,
         // say, made constructors run in the interpreter for good.)
-        if site.claim.is_some()
-            && !site.pending
-            && site.exits >= MAX_DIRECT_EXITS
-            && callee_compiles(site.callee) != site.retry
-        {
-            site.exits = 0;
-            site.pending = true;
+        // Or after `REBIND_WAIT` calls, as a callee out of compilations
+        // won't compile again (but for a regrant): its exits are no more
+        // than calls through the runtime would take, entering the same
+        // code (jsnes's `emulate`, out of compilations, left at one call
+        // in 2,300: its 77 million calls went through the runtime after
+        // the first four exits).
+        if site.claim.is_some() && !site.pending && site.exits >= MAX_DIRECT_EXITS {
+            site.waits += 1;
+            if callee_compiles(site.callee) != site.retry || site.waits >= REBIND_WAIT {
+                site.exits = 0;
+                site.pending = true;
+            }
         }
         // A direct call whose callee was being compiled: bind it now, for
         // the next calls.
@@ -21258,21 +21386,39 @@ fn rt_call(regs: Value, site: Value) -> Value {
     }
 }
 
-/// `CLOISON_EXITS`' count of a call through the runtime at `site`. Out of
-/// line: inlined, its key's formatting widened `cloison_rt_call`'s frame,
-/// which compiled code calling compiled code through the runtime stacks
-/// once a call, toward the compiled calls' native stack limit.
+/// `CLOISON_EXITS`' count of a call through the runtime at `site` of
+/// `fv`, keyed by the function called (marked `*` if not the site's
+/// callee, which the counts were keyed by before: a lead, not an
+/// attribution), its caller, why the lowering made it through the runtime
+/// (`why`, empty if it didn't), and the site's state. Out of line:
+/// inlined, its key's formatting widened `cloison_rt_call`'s frame, which
+/// compiled code calling compiled code through the runtime stacks once a
+/// call, toward the compiled calls' native stack limit.
 #[cold]
 #[inline(never)]
-fn count_rt_call(site: &CallSite) {
+fn count_rt_call(site: &CallSite, fv: Value) {
+    use crate::object::Class;
+    let called = if fv.is_cell() && matches!(Obj::of(fv).class(), Class::Function | Class::Native) {
+        let c = Obj::of(fv).code();
+        let other = !site.callee.is_null() && c != site.callee;
+        format!("{}{}", c.live().name, if other { "*" } else { "" })
+    } else {
+        "?".to_string()
+    };
     let key = format!(
-        "rt_call {} entry={} pending={} exits={} claim={} bound={}",
-        site.callee.live().name,
+        "rt_call {called} <- {} why={} wait_hot={} misses={} dispatch={} entry={} pending={} exits={} claim={} \
+         bound={} self={}",
+        site.caller.live().name,
+        site.why,
+        site.wait_hot,
+        site.misses.min(DISPATCH_AFTER),
+        site.dispatch.as_ref().map_or(0, |d| d.sites.len()),
         site.entry != 0,
         site.pending,
         site.exits,
         site.claim.is_some(),
-        site.bound
+        site.bound,
+        site.self_call
     );
     *EXITS.lock().unwrap().entry(key).or_default() += 1;
 }
@@ -21349,6 +21495,7 @@ pub fn census(vm: &crate::vm::Vm) -> (Vec<(&'static str, usize)>, Vec<(&'static 
                 + set(&v.widened)
                 + map(&v.property_exits)
                 + map(&v.callee_exits)
+                + map(&v.this_exits)
                 + map(&v.bail_exits)
                 + map(&v.inline_bails)
                 + set(&v.no_inline)

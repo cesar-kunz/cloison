@@ -6410,6 +6410,52 @@ pub(crate) unsafe fn call_from_jit(
     }
 }
 
+/// [`call_from_jit`] of native `fv` (`Call` or `CallUndefined`, its
+/// operands `w` and `argc`), with none of the cases for other callees
+/// (`f.call`, `f.apply`, bound functions): as `Vm::call_own` calls it,
+/// without the check that its values are the VM's (they are the
+/// compiled frame's). `EMPTY` on an error.
+///
+/// # Safety
+/// As [`call_from_jit`]; `fv` must be a native function.
+pub(crate) unsafe fn call_native_from_jit(
+    vm: &mut Vm,
+    regs: *mut Value,
+    op: Op,
+    w: usize,
+    argc: usize,
+    frame: usize,
+    fv: Value,
+) -> Value {
+    unsafe {
+        let (this, args) =
+            if op == Op::Call { (*regs.add(w), regs.add(w + 1)) } else { (Value::UNDEFINED, regs.add(w)) };
+        // (Past every register the compiled code uses.)
+        let saved = vm.native_top;
+        vm.native_top = regs.add(frame - HEADER);
+        // SAFETY: the compiled frame's registers, in the VM stack.
+        let rooted = crate::brand::Args::rooted(std::slice::from_raw_parts(args, argc));
+        let o = Obj::of(fv);
+        let code = o.code().live();
+        let r = if !vm.realms.is_empty() && code.realm != vm.realm {
+            vm.call_own(fv, this, rooted)
+        } else if let Err(e) = check_native_stack(vm) {
+            Err(e)
+        } else {
+            let native = code.native.unwrap();
+            vm.constructing = false;
+            vm.callee = o.ptr();
+            vm.run_native(|vm| native(vm, this, rooted))
+        };
+        vm.native_top = saved;
+        if vm.conv_thrown {
+            let e = vm.take_conv_error();
+            return throw(vm, e);
+        }
+        r.unwrap_or_else(|e| throw(vm, e))
+    }
+}
+
 /// For [`call_from_jit`]: `argc` arguments at `args` held in
 /// `Vm::held_args`, unless they lie in the VM stack, which the collector
 /// scans, or are `outer`, the outer call's.

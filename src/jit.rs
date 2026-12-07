@@ -12800,6 +12800,11 @@ pub(crate) struct CallSite {
     /// Why the lowering made the call through the runtime, if it did
     /// (`CLOISON_EXITS`' report of calls through the runtime says it).
     why: &'static str,
+    /// A `Call` or `CallUndefined` whose cache saw a native (`cached`)
+    /// other than `Function.prototype.call` and `apply`: a call of a
+    /// function of that code is made directly (`interp::call_native_from_jit`),
+    /// without `call_from_jit`'s cases for other callees.
+    native: bool,
 }
 
 /// A direct call site whose callee varies (gbemu's `OPCODE[op](this)`,
@@ -16814,6 +16819,7 @@ impl Lowering<'_> {
             this_object: false,
             superc: false,
             why: "",
+            native: false,
         }
     }
 
@@ -16960,6 +16966,12 @@ impl Lowering<'_> {
         }
         if class != Class::Function {
             site.why = "native";
+            let vm = self.state.vm;
+            site.native = class == Class::Native
+                && matches!(i.op, Op::Call | Op::CallUndefined)
+                && !i.forward
+                && !i.superc
+                && unsafe { site.cached != (*vm).function_call && site.cached != (*vm).function_apply };
             return false;
         }
         let callee = unsafe { Obj::from_ptr(fo) }.code();
@@ -21319,10 +21331,19 @@ fn rt_call(regs: Value, site: Value) -> Value {
         if *EXITS_ON.get_or_init(|| std::env::var_os("CLOISON_EXITS").is_some()) {
             count_rt_call(site, *(regs.to_bits() as *const Value).add(site.f));
         }
+        // The native the site's cache saw (see `CallSite::native`).
+        let fv = *(regs.to_bits() as *const Value).add(site.f);
+        if site.native
+            && fv.is_cell()
+            && Obj::of(fv).class() == crate::object::Class::Native
+            && Obj::of(fv).code() == site.cached
+        {
+            let (op, w, argc, frame) = (site.op, site.w, site.argc, site.frame);
+            return interp::call_native_from_jit(&mut *site.vm, regs.to_bits() as *mut Value, op, w, argc, frame, fv);
+        }
         // A direct call of another bytecode function than the one bound,
         // often: its own site, which the call looks for in the table from
         // now on (see `Dispatch`).
-        let fv = *(regs.to_bits() as *const Value).add(site.f);
         let site = if site.bound
             && site.claim.is_some()
             && matches!(site.op, Op::Call | Op::CallUndefined)

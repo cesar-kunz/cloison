@@ -242,8 +242,12 @@ pub struct Function<'a> {
     pub declaration: bool,
     /// A named function expression, whose name is bound in its body.
     pub binds_name: bool,
-    /// Its body reads `arguments` (not counting nested functions').
+    /// Its body reads `arguments`, or an arrow nested in it (through
+    /// arrows) or a direct `eval` in either may: theirs are its own.
     pub uses_arguments: bool,
+    /// Some of those reads aren't in its own body: an arrow's in it, or
+    /// a direct `eval`'s code's (see `codegen::forwards_arguments`).
+    pub hidden_arguments: bool,
     pub pos: Pos,
     /// Where its parameter list starts (its `(`) and its body ends (past
     /// its `}`): the text compiled again when compiled lazily (see

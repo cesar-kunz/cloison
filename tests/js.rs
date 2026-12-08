@@ -10583,6 +10583,46 @@ out.join(" ");
     assert_eq!(big_stack(|| value(src)), format!("42 {}", ks.join(" ")));
 }
 
+/// A function whose only use of `arguments` is `g.apply(x, arguments)`
+/// passes them on with no `arguments` object; with an arrow in it, or a
+/// direct `eval`, reading them too, it makes one, which those read (they
+/// threw a ReferenceError). In a module as well (the scripts' test of
+/// this has a strict script and a class body).
+#[test]
+fn forwarding_functions_make_arguments_for_their_arrows() {
+    let text = |src: &str| cloison::asm::disassemble(&cloison::js::compile(src).unwrap());
+    let body = |text: &str, f: &str| {
+        let at = text.find(&format!("function {f}")).expect(text);
+        let rest = &text[at + 1..];
+        rest[..rest.find("function ").unwrap_or(rest.len())].to_string()
+    };
+    let src = "\"use strict\"; function g() {}\n\
+               function plain() { return g.apply(this, arguments); }\n\
+               function arrow() { return (() => arguments)() + g.apply(this, arguments); }\n\
+               function evals() { return eval('1') + g.apply(this, arguments); }";
+    let t = text(src);
+    for (f, forwards) in [("plain", true), ("arrow", false), ("evals", false)] {
+        let b = body(&t, f);
+        assert_eq!(b.contains("CallApplyArguments"), forwards, "{b}");
+        assert_eq!(b.contains("CreateArguments"), !forwards, "{b}");
+    }
+    let dir = module_dir(
+        "forwarding-arrows",
+        &[(
+            "main.mjs",
+            "function g() { return arguments.length; }\n\
+             function f1() { return (() => arguments.length)() + g.apply(null, arguments); }\n\
+             function f3() { return (() => () => arguments.length)()() + g.apply(null, arguments); }\n\
+             function f5(a = () => arguments) { return a().length + g.apply(null, arguments); }\n\
+             function f4() { var q = () => typeof arguments; return q() + g.apply(null, arguments); }\n\
+             function f6() { return eval('arguments.length') + g.apply(null, arguments); }\n\
+             class C { m() { return (() => arguments.length)() + g.apply(this, arguments); } }\n\
+             globalThis.result = [f1, f3, f5, f4, f6, (a, b) => new C().m(a, b)].map(f => f(undefined, 2)).join();",
+        )],
+    );
+    assert_eq!(run_module(&dir, "main.mjs").unwrap(), "4,4,4,object2,4,4");
+}
+
 /// `Vm::string_units` reads a cons string without allocating (#69): with
 /// another VM run and dropped since, making it flat would have allocated
 /// through the stale current VM, and two of its slices are read at once.

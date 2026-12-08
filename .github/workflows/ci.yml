@@ -32,6 +32,10 @@ jobs:
       # (Again with each `brand::Scope` checking that nothing was pushed to
       # `vm.handles` by hand above its roots, which its end would drop.)
       - run: cargo test --release --features gc-check
+      # (The branded cells' borrow rules, checked from outside the crate.)
+      - run: cargo test --release --doc --features __unsound-brand-doctests
+        env:
+          CLOISON_BRAND_DOCTESTS: "1"
 
   debug-assertions:
     name: Tests (debug assertions)

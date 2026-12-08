@@ -34,57 +34,9 @@
 //! ending in the order they began, and the VM under them never replaced.
 //! The host has [`crate::vm::Local`], checked at each entry, and
 //! [`crate::handles`]' scopes, whose types refuse both. So none of this
-//! is reachable from outside the crate, which each case below checks.
-//!
-//! The module (its `Scope`, `Handle`, `Fresh`, `Gc`, `Mu`):
-//!
-//! ```compile_fail,E0603
-//! use cloison::brand::Scope;
-//! ```
-//!
-//! The VM's entries that take a raw value or give a `Mu` (each its own
-//! case, for each to be checked):
-//!
-//! ```compile_fail,E0624
-//! let mut vm = cloison::vm::Vm::new();
-//! let _ = vm.mu();
-//! ```
-//!
-//! ```compile_fail,E0624
-//! let mut vm = cloison::vm::Vm::new();
-//! let o = cloison::vm::Local::array(&mut vm).value();
-//! let _ = vm.get_b(o, "length");
-//! ```
-//!
-//! ```compile_fail,E0624
-//! let mut vm = cloison::vm::Vm::new();
-//! let o = cloison::vm::Local::array(&mut vm).value();
-//! let _ = vm.get_keyed_b(o, o);
-//! ```
-//!
-//! ```compile_fail,E0624
-//! let mut vm = cloison::vm::Vm::new();
-//! let o = cloison::vm::Local::array(&mut vm).value();
-//! let _ = vm.to_object_b(o);
-//! ```
-//!
-//! ```compile_fail,E0624
-//! let mut vm = cloison::vm::Vm::new();
-//! let o = cloison::vm::Local::array(&mut vm).value();
-//! let _ = vm.to_string_b(o);
-//! ```
-//!
-//! ```compile_fail,E0624
-//! let mut vm = cloison::vm::Vm::new();
-//! let o = cloison::vm::Local::array(&mut vm).value();
-//! let _ = vm.length_of_b(o);
-//! ```
-//!
-//! ```compile_fail,E0624
-//! let mut vm = cloison::vm::Vm::new();
-//! let f = cloison::vm::Local::array(&mut vm).value();
-//! let _ = vm.call_b(f, f, &[]);
-//! ```
+//! is reachable from outside the crate, which each case below checks
+//! (with the `__unsound-brand-doctests` feature, for the tests only, the module
+//! is public instead, and its doctests check the borrow rules).
 //!
 //! What the host writes instead, a [`crate::handles::HandleScope`]:
 //!
@@ -98,6 +50,149 @@
 //! });
 //! assert_eq!(n.unwrap(), 0.0);
 //! ```
+#![cfg_attr(
+    not(cloison_brand_doctests),
+    doc = r#"
+The module (its `Scope`, `Handle`, `Fresh`, `Gc`, `Mu`):
+
+```compile_fail,E0603
+use cloison::brand::Scope;
+```
+
+The VM's entries that take a raw value or give a `Mu` (each its own
+case, for each to be checked):
+
+```compile_fail,E0624
+let mut vm = cloison::vm::Vm::new();
+let _ = vm.mu();
+```
+
+```compile_fail,E0624
+let mut vm = cloison::vm::Vm::new();
+let o = cloison::vm::Local::array(&mut vm).value();
+let _ = vm.get_b(o, "length");
+```
+
+```compile_fail,E0624
+let mut vm = cloison::vm::Vm::new();
+let o = cloison::vm::Local::array(&mut vm).value();
+let _ = vm.get_keyed_b(o, o);
+```
+
+```compile_fail,E0624
+let mut vm = cloison::vm::Vm::new();
+let o = cloison::vm::Local::array(&mut vm).value();
+let _ = vm.to_object_b(o);
+```
+
+```compile_fail,E0624
+let mut vm = cloison::vm::Vm::new();
+let o = cloison::vm::Local::array(&mut vm).value();
+let _ = vm.to_string_b(o);
+```
+
+```compile_fail,E0624
+let mut vm = cloison::vm::Vm::new();
+let o = cloison::vm::Local::array(&mut vm).value();
+let _ = vm.length_of_b(o);
+```
+
+```compile_fail,E0624
+let mut vm = cloison::vm::Vm::new();
+let f = cloison::vm::Local::array(&mut vm).value();
+let _ = vm.call_b(f, f, &[]);
+```
+
+"#
+)]
+// With the `__unsound-brand-doctests` feature: the rules the borrow checker
+// enforces, as code outside the crate would break them.
+#![cfg_attr(
+    cloison_brand_doctests,
+    doc = r#"
+The case this was made for, `String.raw`'s: what a getter returned,
+held across a call that may collect.
+
+```compile_fail,E0499
+# use cloison::{brand::Scope, vm::Vm, value::Value};
+# fn f(vm: &mut Vm, o: Value) -> cloison::vm::Result<f64> {
+let raw = vm.get_b(o, "raw")?;
+let n = vm.length_of_b(o)?; // another call while `raw` is unrooted
+let m = vm.length_of_b(raw.take())?;
+# Ok(n + m) }
+```
+
+Given on at once, or rooted, it is right:
+
+```
+# use cloison::{brand::Scope, vm::Vm, value::Value};
+# fn f(vm: &mut Vm, o: Value) -> cloison::vm::Result<f64> {
+let raw = vm.get_b(o, "raw")?.take();
+vm.length_of_b(raw)
+# }
+```
+
+
+```
+# use cloison::{brand::Scope, vm::Vm, value::Value};
+# fn f(vm: &mut Vm, o: Value) -> cloison::vm::Result<f64> {
+# Scope::with(vm, |vm, s| {
+let raw = vm.get_b(o, "raw")?.root(s);
+let n = vm.length_of_b(o)?;
+let m = vm.length_of_b(raw.v())?;
+# Ok(n + m) }) }
+```
+
+(The crate's code makes its scopes with `let s = Scope::new(vm)`;
+these doctests, outside it, get one for a call from `Scope::with`.)
+
+A `Gc` held across a call that may collect:
+
+```compile_fail,E0499
+# use cloison::{brand::Scope, vm::Vm, value::Value};
+# fn f(vm: &mut Vm, o: Value) -> cloison::vm::Result<f64> {
+let mu = vm.mu();
+let a = mu.new_array();
+let n = vm.length_of_b(o)?;
+let _ = a;
+# Ok(n) }
+```
+
+```
+# use cloison::{brand::Scope, vm::Vm, value::Value};
+# fn f(vm: &mut Vm, o: Value) -> cloison::vm::Result<f64> {
+# Scope::with(vm, |vm, s| {
+let a = vm.mu().new_array().root(s);
+let n = vm.length_of_b(o)?;
+let _ = a.v();
+# Ok(n) }) }
+```
+
+A native called with arguments no frame roots (they go through
+`Vm::with_args`, which puts them in the VM stack):
+
+```compile_fail,E0308
+# use cloison::{brand::Args, vm::Vm, value::Value};
+fn native(_: &mut Vm, _: Value, a: Args<'_>) -> cloison::vm::Result<Value> {
+    Ok(a.first().copied().unwrap_or(Value::UNDEFINED))
+}
+# fn f(vm: &mut Vm, x: Value) -> cloison::vm::Result<Value> {
+native(vm, Value::UNDEFINED, &[x])
+# }
+```
+
+A handle outliving its scope:
+
+```compile_fail,E0521
+# use cloison::{brand::Scope, vm::Vm, value::Value};
+# fn f(vm: &mut Vm) {
+let mut h = None;
+Scope::with(vm, |vm, s| h = Some(vm.mu().new_array().root(s)));
+let _ = h.map(|h| h.v());
+# }
+```
+"#
+)]
 // (Mu is where the VM's allocators are called: see clippy.toml.)
 #![allow(clippy::disallowed_methods)]
 use std::marker::PhantomData;
@@ -536,6 +631,14 @@ pub struct Scope {
 const LOW: usize = u32::MAX as usize;
 
 impl Scope {
+    /// `f` given `vm` and a scope open for the call (`__unsound-brand-doctests`
+    /// only: what its doctests use, not sound for other code).
+    #[cfg(cloison_brand_doctests)]
+    pub fn with<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm, &Scope) -> T) -> T {
+        let s = Scope::new(vm);
+        f(vm, &s)
+    }
+
     /// A scope from `vm.handles`' current depth; the caller keeps it from
     /// outliving `vm` (see [`Scope`]).
     #[inline(always)]
@@ -735,6 +838,18 @@ impl std::ops::Deref for Args<'_> {
     }
 }
 
+/// An entry of the crate's, `pub` under the `__unsound-brand-doctests` feature
+/// (for the doctests of its borrow rules; unsound for other code: it
+/// takes raw values).
+macro_rules! entry {
+    ($(#[$m:meta])* fn $($rest:tt)*) => {
+        #[cfg(cloison_brand_doctests)]
+        $(#[$m])* pub fn $($rest)*
+        #[cfg(not(cloison_brand_doctests))]
+        $(#[$m])* pub(crate) fn $($rest)*
+    };
+}
+
 impl Vm {
     /// Run `f` with `args` rooted as a native's arguments ([`Args`]):
     /// copied to the VM stack's free top, unless they are there already
@@ -758,17 +873,21 @@ impl Vm {
         f(self).map(Fresh::new)
     }
 
-    /// The VM where nothing collects.
-    #[inline(always)]
-    pub(crate) fn mu(&mut self) -> Mu<'_> {
-        Mu { vm: self, _vm: PhantomData }
+    entry! {
+        /// The VM where nothing collects.
+        #[inline(always)]
+        fn mu(&mut self) -> Mu<'_> {
+            Mu { vm: self, _vm: PhantomData }
+        }
     }
 
-    /// `o[name]`.
-    #[inline(always)]
-    pub(crate) fn get_b(&mut self, o: Value, name: &str) -> Result<Fresh<'_>> {
-        let a = self.intern_name(name);
-        self.get(o, a).map(Fresh::new)
+    entry! {
+        /// `o[name]`.
+        #[inline(always)]
+        fn get_b(&mut self, o: Value, name: &str) -> Result<Fresh<'_>> {
+            let a = self.intern_name(name);
+            self.get(o, a).map(Fresh::new)
+        }
     }
 
     /// `o[a]`, an atom's name.
@@ -777,10 +896,12 @@ impl Vm {
         self.get(o, a).map(Fresh::new)
     }
 
-    /// `o[key]`.
-    #[inline(always)]
-    pub(crate) fn get_keyed_b(&mut self, o: Value, key: Value) -> Result<Fresh<'_>> {
-        self.get_keyed(o, key).map(Fresh::new)
+    entry! {
+        /// `o[key]`.
+        #[inline(always)]
+        fn get_keyed_b(&mut self, o: Value, key: Value) -> Result<Fresh<'_>> {
+            self.get_keyed(o, key).map(Fresh::new)
+        }
     }
 
     /// ToObject, as the object.
@@ -795,31 +916,39 @@ impl Vm {
         self.get_key(o, key).map(Fresh::new)
     }
 
-    /// ToObject.
-    #[inline(always)]
-    pub(crate) fn to_object_b(&mut self, v: Value) -> Result<Fresh<'_>> {
-        self.to_object(v).map(|o| Fresh::new(crate::object::object_value(o.ptr())))
+    entry! {
+        /// ToObject.
+        #[inline(always)]
+        fn to_object_b(&mut self, v: Value) -> Result<Fresh<'_>> {
+            self.to_object(v).map(|o| Fresh::new(crate::object::object_value(o.ptr())))
+        }
     }
 
-    /// ToString, in a run of this VM's (an object's goes through
-    /// `interp::current_vm`, which names no VM between runs: unlike
-    /// [`Vm::get`]'s, this entry doesn't enter the VM from outside).
-    #[inline(always)]
-    pub(crate) fn to_string_b(&mut self, v: Value) -> Result<Fresh<'_>> {
-        debug_assert!(self.running(), "to_string_b outside a run of this VM's");
-        crate::intrinsics::to_string(self, v).map(Fresh::new)
+    entry! {
+        /// ToString, in a run of this VM's (an object's goes through
+        /// `interp::current_vm`, which names no VM between runs: unlike
+        /// [`Vm::get`]'s, this entry doesn't enter the VM from outside).
+        #[inline(always)]
+        fn to_string_b(&mut self, v: Value) -> Result<Fresh<'_>> {
+            debug_assert!(self.running(), "to_string_b outside a run of this VM's");
+            crate::intrinsics::to_string(self, v).map(Fresh::new)
+        }
     }
 
-    /// LengthOfArrayLike.
-    #[inline(always)]
-    pub(crate) fn length_of_b(&mut self, o: Value) -> Result<f64> {
-        self.length_of(o)
+    entry! {
+        /// LengthOfArrayLike.
+        #[inline(always)]
+        fn length_of_b(&mut self, o: Value) -> Result<f64> {
+            self.length_of(o)
+        }
     }
 
-    /// Call `f` with `this` and `args`.
-    #[inline(always)]
-    pub(crate) fn call_b(&mut self, f: Value, this: Value, args: &[Value]) -> Result<Fresh<'_>> {
-        crate::interp::call_function(self, f, this, args).map(Fresh::new)
+    entry! {
+        /// Call `f` with `this` and `args`.
+        #[inline(always)]
+        fn call_b(&mut self, f: Value, this: Value, args: &[Value]) -> Result<Fresh<'_>> {
+            crate::interp::call_function(self, f, this, args).map(Fresh::new)
+        }
     }
 
     /// Construct `f` with `args`, `nt` its `new.target`.

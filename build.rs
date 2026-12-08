@@ -47,6 +47,22 @@ fn main() {
     // `heap::SPACE`): the runtime and the stencils both build with
     // `cloison_tsan`.
     println!("cargo::rustc-check-cfg=cfg(cloison_tsan)");
+
+    // `brand` public for its doctests (Cargo.toml's
+    // `__unsound-brand-doctests`): only if the environment asks too, so
+    // that no crate enabling the feature makes the crate unsound alone.
+    println!("cargo::rustc-check-cfg=cfg(cloison_brand_doctests)");
+    println!("cargo:rerun-if-env-changed=CLOISON_BRAND_DOCTESTS");
+    if env::var_os("CARGO_FEATURE___UNSOUND_BRAND_DOCTESTS").is_some() {
+        if env::var("CLOISON_BRAND_DOCTESTS").as_deref() != Ok("1") {
+            panic!(
+                "the `__unsound-brand-doctests` feature is for cloison's own doctests, \
+                 which also set CLOISON_BRAND_DOCTESTS=1: it makes safe code able to \
+                 corrupt memory"
+            );
+        }
+        println!("cargo::rustc-cfg=cloison_brand_doctests");
+    }
     let tsan = env::var("CARGO_CFG_SANITIZE").is_ok_and(|s| s.split(',').any(|s| s == "thread"));
     if tsan {
         assert!(target == "x86_64-unknown-linux-gnu", "ThreadSanitizer builds are laid out for x86-64 Linux only");

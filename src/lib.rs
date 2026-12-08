@@ -43,7 +43,14 @@ mod array;
 pub mod asm;
 // (The crate's own: its entries take raw values, which code outside
 // it can't vouch for. Embedders root values with `handles`' scopes.)
+#[cfg(not(cloison_brand_doctests))]
 mod brand;
+// (Public for the doctests of the borrow rules only: see Cargo.toml and
+// build.rs, which sets the cfg only with the feature and the
+// environment variable both.)
+#[cfg(cloison_brand_doctests)]
+#[doc(hidden)]
+pub mod brand;
 mod builtins;
 pub mod far;
 mod intrinsics;

@@ -1154,8 +1154,7 @@ fn execute(vm: &mut Vm, m: usize) -> Result<()> {
 fn with_budget<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<T>) -> Result<T> {
     let here = 0u8;
     let saved = vm.native_limit;
-    let budget = (&raw const here as usize).saturating_sub(crate::interp::NATIVE_STACK);
-    vm.native_limit = budget.max(crate::stack::end() + crate::stack::RESERVE);
+    vm.native_limit = crate::stack::limit(&raw const here as usize, crate::interp::NATIVE_STACK);
     let r = f(vm);
     vm.native_limit = saved;
     r

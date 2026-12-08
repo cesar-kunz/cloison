@@ -6197,8 +6197,9 @@ pub(crate) unsafe fn exit_code(regs: *mut Value) -> u64 {
 
 /// Native stack a run lets calls from compiled code use (each runs its
 /// callee to completion on the native stack). Past it, the interpreter
-/// makes them, in its own frames. Thread stacks are at least 2 MiB (Rust's
-/// default for spawned threads).
+/// makes them, in its own frames. On a thread with less stack left than
+/// this (a host's thread of 512 KiB), the limit is the thread's
+/// [`crate::stack::floor_at`] instead.
 pub(crate) const NATIVE_STACK: usize = 1 << 20;
 
 /// Whether the native stack is past the run's limit (`Vm::native_limit`).
@@ -6218,14 +6219,14 @@ pub(crate) fn native_stack_low(vm: &Vm) -> bool {
 pub(crate) const NATIVE_EXTRA: usize = 512 << 10;
 
 /// Whether the native stack is past what natives may use: [`NATIVE_EXTRA`]
-/// past the run's limit, and never within [`crate::stack::RESERVE`] of the
-/// thread's stack end.
+/// past the run's limit, and never past the thread's
+/// [`crate::stack::floor_at`].
 #[inline(always)]
 pub(crate) fn native_stack_exhausted(vm: &Vm) -> bool {
     let here = 0u8;
     let here = &raw const here as usize;
     here < vm.native_limit && {
-        let floor = vm.native_limit.saturating_sub(NATIVE_EXTRA).max(crate::stack::end() + crate::stack::RESERVE);
+        let floor = vm.native_limit.saturating_sub(NATIVE_EXTRA).max(crate::stack::floor_at(here));
         here < floor
     }
 }

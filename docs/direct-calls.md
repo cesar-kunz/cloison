@@ -370,7 +370,13 @@ dispatch table its closures (`Dispatch::kept`).
 
 Each compiled callee runs on the native stack, one call deeper than its
 caller. A run allows compiled calls `interp::NATIVE_STACK` (1 MiB) of
-native stack (`Vm::native_limit`). Past it, the direct call's check
+native stack (`Vm::native_limit`), less on a thread with less stack
+left than that: never past `stack::floor_at`, the thread's stack end
+plus a reserve (a quarter of the stack, at most 256 KiB), found once
+per thread from its attributes. On such a thread natives keep part of
+what is left below the limit (half, up to `NATIVE_EXTRA`); on a stack
+that isn't the thread's own (a host's coroutine), the floor is unknown
+and never reached, as before. Past it, the direct call's check
 fails and the call goes to `cloison_rt_call`, which, seeing the stack
 low, sets `Vm::redo_call` and returns: the caller exits before the call,
 and the interpreter makes it in its own frames. When the VM stack check

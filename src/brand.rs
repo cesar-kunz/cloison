@@ -23,88 +23,80 @@
 //! A native's arguments and `this` are rooted already (the VM stack). A
 //! raw [`Value`] in a Rust local is what this replaces: the code still
 //! holding them is what CI's `CLOISON_GC_NO_NATIVE_ROOTS=drop` run of the
-//! scripts checks, on the paths they take.
+//! scripts checks, on the paths they take. docs/gc-branding.md shows
+//! what each type refuses to compile, and why.
 //!
-//! The case this was made for, `String.raw`'s: what a getter returned,
-//! held across a call that may collect.
+//! All of it is the crate's own. Its entries take raw [`Value`]s, which
+//! only the crate's code can vouch for: that a cell is of this VM, and
+//! still alive (a value the host kept past a collection, or another
+//! VM's, read freed memory or had a VM root the other's cell). A
+//! [`Scope`]'s handles also count on the crate's discipline: scopes
+//! ending in the order they began, and the VM under them never replaced.
+//! The host has [`crate::vm::Local`], checked at each entry, and
+//! [`crate::handles`]' scopes, whose types refuse both. So none of this
+//! is reachable from outside the crate, which each case below checks.
 //!
-//! ```compile_fail,E0499
-//! # use cloison::{brand::Scope, vm::Vm, value::Value};
-//! # fn f(vm: &mut Vm, o: Value) -> cloison::vm::Result<f64> {
-//! let raw = vm.get_b(o, "raw")?;
-//! let n = vm.length_of_b(o)?; // another call while `raw` is unrooted
-//! let m = vm.length_of_b(raw.take())?;
-//! # Ok(n + m) }
+//! The module (its `Scope`, `Handle`, `Fresh`, `Gc`, `Mu`):
+//!
+//! ```compile_fail,E0603
+//! use cloison::brand::Scope;
 //! ```
 //!
-//! Given on at once, or rooted, it is right:
+//! The VM's entries that take a raw value or give a `Mu` (each its own
+//! case, for each to be checked):
 //!
-//! ```
-//! # use cloison::{brand::Scope, vm::Vm, value::Value};
-//! # fn f(vm: &mut Vm, o: Value) -> cloison::vm::Result<f64> {
-//! let raw = vm.get_b(o, "raw")?.take();
-//! vm.length_of_b(raw)
-//! # }
+//! ```compile_fail,E0624
+//! let mut vm = cloison::vm::Vm::new();
+//! let _ = vm.mu();
 //! ```
 //!
-//!
-//! ```
-//! # use cloison::{brand::Scope, vm::Vm, value::Value};
-//! # fn f(vm: &mut Vm, o: Value) -> cloison::vm::Result<f64> {
-//! # Scope::with(vm, |vm, s| {
-//! let raw = vm.get_b(o, "raw")?.root(s);
-//! let n = vm.length_of_b(o)?;
-//! let m = vm.length_of_b(raw.v())?;
-//! # Ok(n + m) }) }
+//! ```compile_fail,E0624
+//! let mut vm = cloison::vm::Vm::new();
+//! let o = cloison::vm::Local::array(&mut vm).value();
+//! let _ = vm.get_b(o, "length");
 //! ```
 //!
-//! (The crate's code makes its scopes with `let s = Scope::new(vm)`;
-//! outside it, [`Scope::with`] gives one for a call.)
-//!
-//! A `Gc` held across a call that may collect:
-//!
-//! ```compile_fail,E0499
-//! # use cloison::{brand::Scope, vm::Vm, value::Value};
-//! # fn f(vm: &mut Vm, o: Value) -> cloison::vm::Result<f64> {
-//! let mu = vm.mu();
-//! let a = mu.new_array();
-//! let n = vm.length_of_b(o)?;
-//! let _ = a;
-//! # Ok(n) }
+//! ```compile_fail,E0624
+//! let mut vm = cloison::vm::Vm::new();
+//! let o = cloison::vm::Local::array(&mut vm).value();
+//! let _ = vm.get_keyed_b(o, o);
 //! ```
 //!
-//! ```
-//! # use cloison::{brand::Scope, vm::Vm, value::Value};
-//! # fn f(vm: &mut Vm, o: Value) -> cloison::vm::Result<f64> {
-//! # Scope::with(vm, |vm, s| {
-//! let a = vm.mu().new_array().root(s);
-//! let n = vm.length_of_b(o)?;
-//! let _ = a.v();
-//! # Ok(n) }) }
+//! ```compile_fail,E0624
+//! let mut vm = cloison::vm::Vm::new();
+//! let o = cloison::vm::Local::array(&mut vm).value();
+//! let _ = vm.to_object_b(o);
 //! ```
 //!
-//! A native called with arguments no frame roots (they go through
-//! `Vm::with_args`, which puts them in the VM stack):
-//!
-//! ```compile_fail,E0308
-//! # use cloison::{brand::Args, vm::Vm, value::Value};
-//! fn native(_: &mut Vm, _: Value, a: Args<'_>) -> cloison::vm::Result<Value> {
-//!     Ok(a.first().copied().unwrap_or(Value::UNDEFINED))
-//! }
-//! # fn f(vm: &mut Vm, x: Value) -> cloison::vm::Result<Value> {
-//! native(vm, Value::UNDEFINED, &[x])
-//! # }
+//! ```compile_fail,E0624
+//! let mut vm = cloison::vm::Vm::new();
+//! let o = cloison::vm::Local::array(&mut vm).value();
+//! let _ = vm.to_string_b(o);
 //! ```
 //!
-//! A handle outliving its scope:
+//! ```compile_fail,E0624
+//! let mut vm = cloison::vm::Vm::new();
+//! let o = cloison::vm::Local::array(&mut vm).value();
+//! let _ = vm.length_of_b(o);
+//! ```
 //!
-//! ```compile_fail,E0521
-//! # use cloison::{brand::Scope, vm::Vm, value::Value};
-//! # fn f(vm: &mut Vm) {
-//! let mut h = None;
-//! Scope::with(vm, |vm, s| h = Some(vm.mu().new_array().root(s)));
-//! let _ = h.map(|h| h.v());
-//! # }
+//! ```compile_fail,E0624
+//! let mut vm = cloison::vm::Vm::new();
+//! let f = cloison::vm::Local::array(&mut vm).value();
+//! let _ = vm.call_b(f, f, &[]);
+//! ```
+//!
+//! What the host writes instead, a [`crate::handles::HandleScope`]:
+//!
+//! ```
+//! let mut vm = cloison::vm::Vm::new();
+//! let n = vm.with_handles(|s| {
+//!     let a = s.array();
+//!     let length = s.intern("length");
+//!     let n = s.get(a, length).map_err(|e| s.owned_error(e))?;
+//!     s.to_number(n).map_err(|e| s.owned_error(e))
+//! });
+//! assert_eq!(n.unwrap(), 0.0);
 //! ```
 // (Mu is where the VM's allocators are called: see clippy.toml.)
 #![allow(clippy::disallowed_methods)]
@@ -167,14 +159,6 @@ impl<'a, T: Rootable> Fresh<'a, Option<T>> {
     #[inline(always)]
     pub fn transpose(self) -> Option<Fresh<'a, T>> {
         self.v.map(Fresh::new)
-    }
-}
-
-impl<'a> Fresh<'a, (Value, Value)> {
-    /// The two fresh values, each fresh.
-    #[inline(always)]
-    pub fn split(self) -> (Fresh<'a>, Fresh<'a>) {
-        (Fresh::new(self.v.0), Fresh::new(self.v.1))
     }
 }
 
@@ -534,9 +518,10 @@ impl<'a> Mu<'a> {
 /// Values rooted until it ends: slots of `Vm::handles`, cut back as it
 /// drops. It doesn't borrow the VM (calls that collect come meanwhile),
 /// so it must not outlive it, which nothing checks: the crate's code
-/// makes one with [`Scope::new`], and code outside the crate gets one
-/// only for a call, from [`Scope::with`] (a `Scope` kept past its VM had
-/// it write freed memory as it dropped).
+/// makes one with [`Scope::new`], and keeps it from outliving its VM,
+/// from ending before a scope that began after it (it would cut that
+/// one's roots), and its VM from being replaced under it (its handles
+/// would read the other's slots).
 #[must_use]
 pub struct Scope {
     vm: *mut Vm,
@@ -551,35 +536,6 @@ pub struct Scope {
 const LOW: usize = u32::MAX as usize;
 
 impl Scope {
-    /// `f` given `vm` and a scope open for the call, which ends as `f`
-    /// returns or unwinds: neither the scope nor its handles can leave
-    /// `f` (`T` is chosen outside it).
-    ///
-    /// ```
-    /// # use cloison::{brand::Scope, vm::Vm};
-    /// let mut vm = Vm::new();
-    /// let n = Scope::with(&mut vm, |vm, s| {
-    ///     let a = vm.mu().new_array().root(s);
-    ///     vm.length_of_b(a.v())
-    /// });
-    /// assert_eq!(n.unwrap(), 0.0);
-    /// ```
-    ///
-    /// [`Scope::new`] is the crate's: a scope kept past its VM.
-    ///
-    /// ```compile_fail,E0624
-    /// let s = {
-    ///     let mut vm = cloison::vm::Vm::new();
-    ///     cloison::brand::Scope::new(&mut vm)
-    /// };
-    /// drop(s);
-    /// ```
-    #[inline]
-    pub fn with<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm, &Scope) -> T) -> T {
-        let s = Scope::new(vm);
-        f(vm, &s)
-    }
-
     /// A scope from `vm.handles`' current depth; the caller keeps it from
     /// outliving `vm` (see [`Scope`]).
     #[inline(always)]
@@ -804,13 +760,13 @@ impl Vm {
 
     /// The VM where nothing collects.
     #[inline(always)]
-    pub fn mu(&mut self) -> Mu<'_> {
+    pub(crate) fn mu(&mut self) -> Mu<'_> {
         Mu { vm: self, _vm: PhantomData }
     }
 
     /// `o[name]`.
     #[inline(always)]
-    pub fn get_b(&mut self, o: Value, name: &str) -> Result<Fresh<'_>> {
+    pub(crate) fn get_b(&mut self, o: Value, name: &str) -> Result<Fresh<'_>> {
         let a = self.intern_name(name);
         self.get(o, a).map(Fresh::new)
     }
@@ -823,7 +779,7 @@ impl Vm {
 
     /// `o[key]`.
     #[inline(always)]
-    pub fn get_keyed_b(&mut self, o: Value, key: Value) -> Result<Fresh<'_>> {
+    pub(crate) fn get_keyed_b(&mut self, o: Value, key: Value) -> Result<Fresh<'_>> {
         self.get_keyed(o, key).map(Fresh::new)
     }
 
@@ -841,25 +797,28 @@ impl Vm {
 
     /// ToObject.
     #[inline(always)]
-    pub fn to_object_b(&mut self, v: Value) -> Result<Fresh<'_>> {
+    pub(crate) fn to_object_b(&mut self, v: Value) -> Result<Fresh<'_>> {
         self.to_object(v).map(|o| Fresh::new(crate::object::object_value(o.ptr())))
     }
 
-    /// ToString.
+    /// ToString, in a run of this VM's (an object's goes through
+    /// `interp::current_vm`, which names no VM between runs: unlike
+    /// [`Vm::get`]'s, this entry doesn't enter the VM from outside).
     #[inline(always)]
-    pub fn to_string_b(&mut self, v: Value) -> Result<Fresh<'_>> {
+    pub(crate) fn to_string_b(&mut self, v: Value) -> Result<Fresh<'_>> {
+        debug_assert!(self.running(), "to_string_b outside a run of this VM's");
         crate::intrinsics::to_string(self, v).map(Fresh::new)
     }
 
     /// LengthOfArrayLike.
     #[inline(always)]
-    pub fn length_of_b(&mut self, o: Value) -> Result<f64> {
+    pub(crate) fn length_of_b(&mut self, o: Value) -> Result<f64> {
         self.length_of(o)
     }
 
     /// Call `f` with `this` and `args`.
     #[inline(always)]
-    pub fn call_b(&mut self, f: Value, this: Value, args: &[Value]) -> Result<Fresh<'_>> {
+    pub(crate) fn call_b(&mut self, f: Value, this: Value, args: &[Value]) -> Result<Fresh<'_>> {
         crate::interp::call_function(self, f, this, args).map(Fresh::new)
     }
 

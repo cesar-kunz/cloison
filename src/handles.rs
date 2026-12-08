@@ -121,6 +121,39 @@
 //! });
 //! ```
 //!
+//! An outer scope rooting while an inner one is open (the inner one's
+//! end would cut that root, its slot going to the next value rooted):
+//!
+//! ```compile_fail,E0501
+//! let mut vm = cloison::vm::Vm::new();
+//! vm.with_handles(|outer| {
+//!     outer.scope(|inner, _| {
+//!         inner.array();
+//!         outer.array();
+//!     });
+//! });
+//! ```
+//!
+//! ```
+//! let mut vm = cloison::vm::Vm::new();
+//! vm.with_handles(|outer| {
+//!     let a = outer.escape_scope(|inner, _| Ok(inner.array())).unwrap();
+//!     let b = outer.array();
+//!     assert_eq!(outer.display(a), outer.display(b));
+//! });
+//! ```
+//!
+//! The VM replaced under an open scope (its slots then the other's):
+//!
+//! ```compile_fail,E0499
+//! use cloison::vm::Vm;
+//! let mut vm = Vm::new();
+//! vm.with_handles(|s| {
+//!     s.array();
+//!     vm = Vm::new();
+//! });
+//! ```
+//!
 //! A `ScopedLocal` made up (its fields are private), or a raw value
 //! given for one, doesn't compile either:
 //!

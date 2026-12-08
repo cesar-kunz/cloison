@@ -228,7 +228,7 @@ pub fn via_vm_other(vm: &mut vm::Vm) {
     std::hint::black_box(x);
 }
 
-/// Runs a closure (as `handle_scope` and `Scope::with` do).
+/// Runs a closure (as `handle_scope` does).
 #[inline(never)]
 pub fn with<F: FnOnce()>(f: F) {
     f()

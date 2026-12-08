@@ -887,6 +887,62 @@ t + " " + JSON.stringify(h(7, 3));
     }
 }
 
+/// Warm code entered at a loop header that exits to the interpreter
+/// leaves it the frame's registers that compiled code never read (a local
+/// whose reads it folded to an int32 constant), not zeroed: the
+/// interpreter read the hole there, `typeof` said "object" and a property
+/// access on it crashed.
+#[test]
+fn warm_exits_keep_the_locals_compiled_code_folded() {
+    let src = r#"
+function f(o) { var h = 7; for (var i = 0; i < 24; i++) o[i / 2] = i; return h; }
+function g(o) { var h = -1; for (var i = 0; i < 24; i++) o[i / 2] = i; return [h]; }
+var out = [];
+for (var n = 0; n < 100; n++) {
+  var r = f(n % 2 ? [] : {}), a = g({});
+  if (r !== 7 || !(0 in a) || a[0] !== -1) out.push(n + " " + typeof r + " " + (0 in a));
+}
+out.length ? out.join() : typeof f({}) + " " + f({}).x;
+"#;
+    let module = cloison::js::compile(src).unwrap();
+    for budget in [1, 1000] {
+        let mut vm = Vm::new();
+        vm.set_warm_tier(true);
+        vm.set_tier_back_edges(budget);
+        let v = vm.run(&module).unwrap();
+        assert_eq!(display(v, &vm), "number undefined", "tier at {budget}");
+    }
+}
+
+/// Warm code entered at a loop header that exits before it writes a local
+/// only the interpreter reads hands the interpreter that local's frame
+/// word, not whatever its machine register held: entry loads every
+/// register an exit writes back when the interpreter's liveness at exits
+/// isn't known.
+#[test]
+fn warm_exits_before_a_write_keep_the_local() {
+    let src = r#"
+var o = new Proxy({}, { set(t, k, v) { if (v === 9) throw 1; return true; } });
+function f(o) {
+  var h = -5;
+  for (var i = 0; i < 24; i++) { try { o[i] = i; h = i; } catch (e) { return h; } }
+  return -1;
+}
+var out = [];
+for (var n = 0; n < 50; n++) out.push(f(o));
+out.join();
+"#;
+    let module = cloison::js::compile(src).unwrap();
+    let expected = ["8"; 50].join(",");
+    for budget in [1, 2, 1000] {
+        let mut vm = Vm::new();
+        vm.set_warm_tier(true);
+        vm.set_tier_back_edges(budget);
+        let v = vm.run(&module).unwrap();
+        assert_eq!(display(v, &vm), expected, "tier at {budget}");
+    }
+}
+
 #[test]
 fn expressions() {
     // `!`, `!=`, `&&` and `||` as values, the conditional operator, the

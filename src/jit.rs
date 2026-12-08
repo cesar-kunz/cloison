@@ -10854,7 +10854,11 @@ impl JitCode {
             ins[entry].as_ref().unwrap(),
             &homes,
             &load_at_entry,
-            feedback.is_none(),
+            // Without the interpreter's liveness at exits, an exit writes
+            // back every slot (`exit_spills`): each must hold the frame's
+            // value until compiled code writes it, not what the machine
+            // register held before entry.
+            feedback.is_none() || share_live.is_none(),
         );
         // In a VM frame, the registers dead at entry are zeroed: their words
         // hold what an earlier frame there left (an inlined frame's, one
@@ -10865,11 +10869,16 @@ impl JitCode {
         // differs from the one the code last zeroed at): a word stale for
         // one collection keeps garbage alive for one cycle, and code that
         // is entered constantly (Richards' tasks) would otherwise pay at
-        // every entry.
+        // every entry. Not without the interpreter's liveness at exits
+        // (`share_live`; the warm tier doesn't compute it): dead to
+        // compiled code isn't dead to the interpreter after an exit. (Warm
+        // code entered at a loop header zeroed a local whose reads it had
+        // folded to an int32 constant; the interpreter read the hole there
+        // after an exit.)
         let mut entry_seq = entry_seq;
         let mut clear = Vec::new();
         let cur = crate::interp::current_vm();
-        if feedback.is_some() && !cur.is_null() {
+        if feedback.is_some() && share_live.is_some() && !cur.is_null() {
             // (Not `this`, which the caller of a `new` frame reads after;
             // nor a captured register, which a closure may read.)
             let kept = |r: usize| live_at_entry[r] || load_at_entry[r] || captured.get(r) == Some(&true);

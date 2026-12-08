@@ -4288,7 +4288,12 @@ impl Vm {
             };
             return;
         };
-        if self.is_accessor(h, slot) || name == self.a_name && self.virtual_before(o, h, name).is_some() {
+        // (Nor where a typed array before the holder answers a numeric
+        // name: `get_named_miss` doesn't cache it either.)
+        if self.is_accessor(h, slot)
+            || name == self.a_name && self.virtual_before(o, h, name).is_some()
+            || self.typed_holder(o, name).is_some()
+        {
             return;
         }
         let loc = h.shape().live().location(slot);

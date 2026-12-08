@@ -70,22 +70,22 @@ fn arg(a: &[Value], i: usize) -> Value {
     a.get(i).copied().unwrap_or(Value::UNDEFINED)
 }
 
-/// ToIntegerOrInfinity (7.1.5): never -0 (step 2 makes it +0, and a
-/// truncation to zero is mathematical, `𝔽(truncate(ℝ(number)))`), which
-/// a value passed on would show (`splice(0, -0)`'s ArraySpeciesCreate).
-fn to_integer(v: Value) -> f64 {
-    let d = to_number(v);
-    if d.is_nan() { 0.0 } else { d.trunc() + 0.0 }
+/// ToIntegerOrInfinity (7.1.5) of an argument, what its conversion threw
+/// thrown (`?`): the method reads and writes nothing after it.
+#[inline]
+fn to_integer(vm: &mut Vm, v: Value) -> Result<f64> {
+    vm.integer_of(v)
 }
 
 /// A relative index argument (`slice`'s): `default` if undefined, else
 /// counted from `len` if negative, clamped to `0..=len`.
-fn relative(v: Value, len: f64, default: f64) -> f64 {
+#[inline]
+fn relative(vm: &mut Vm, v: Value, len: f64, default: f64) -> Result<f64> {
     if v.is_undefined() {
-        return default;
+        return Ok(default);
     }
-    let n = to_integer(v);
-    if n < 0.0 { (len + n).max(0.0) } else { n.min(len) }
+    let n = to_integer(vm, v)?;
+    Ok(if n < 0.0 { (len + n).max(0.0) } else { n.min(len) })
 }
 
 /// Whether `o` is a plain array whose elements the fast paths may read
@@ -401,7 +401,7 @@ fn flatten(
 fn array_flat(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
-    let depth = if arg(&a, 0).is_undefined() { 1.0 } else { to_integer(arg(&a, 0)).max(0.0) };
+    let depth = if arg(&a, 0).is_undefined() { 1.0 } else { to_integer(vm, arg(&a, 0))?.max(0.0) };
     let out = species_create(vm, o, 0.0)?.root(&sc).v();
     flatten(vm, out, o, len, 0.0, depth, None)?;
     Ok(out)
@@ -478,7 +478,7 @@ pub(crate) fn array_join(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value>
     // the loop on, in the joins' marked handles.)
     let (o, len) = this_rooted(vm, &sc, this)?;
     let sep: Vec<u16> = match a.first() {
-        Some(v) if !v.is_undefined() => to_string_units(*v),
+        Some(v) if !v.is_undefined() => vm.units_of(*v)?,
         _ => vec![b',' as u16],
     };
     drop(sc);
@@ -861,8 +861,8 @@ fn array_unshift(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
 fn array_slice(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
-    let k = relative(arg(&a, 0), len, 0.0);
-    let end = relative(arg(&a, 1), len, len);
+    let k = relative(vm, arg(&a, 0), len, 0.0)?;
+    let end = relative(vm, arg(&a, 1), len, len)?;
     let count = (end - k).max(0.0);
     // (A plain array's result isn't given its length, of holes, to have
     // every one written over: the copy below sets it, or the loop's end.)
@@ -928,11 +928,11 @@ fn array_slice(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
 fn array_splice(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
-    let start = relative(arg(&a, 0), len, 0.0);
+    let start = relative(vm, arg(&a, 0), len, 0.0)?;
     let (del, items): (f64, &[Value]) = match a.len() {
         0 => (0.0, &[]),
         1 => (len - start, &[]),
-        _ => ((to_integer(a[1])).clamp(0.0, len - start), &a[2..]),
+        _ => (to_integer(vm, a[1])?.clamp(0.0, len - start), &a[2..]),
     };
     let n = items.len() as f64;
     if len + n - del > 9007199254740991.0 {
@@ -1152,7 +1152,7 @@ pub(crate) fn array_index_of(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Va
     if len == 0.0 {
         return Ok(Value::from_i32(-1));
     }
-    let n = if a.len() > 1 { to_integer(a[1]) } else { 0.0 };
+    let n = if a.len() > 1 { to_integer(vm, a[1])? } else { 0.0 };
     if n >= len {
         return Ok(Value::from_i32(-1));
     }
@@ -1193,7 +1193,7 @@ pub(crate) fn array_last_index_of(vm: &mut Vm, this: Value, a: Args<'_>) -> Resu
     if len == 0.0 {
         return Ok(Value::from_i32(-1));
     }
-    let n = if a.len() > 1 { to_integer(a[1]) } else { len - 1.0 };
+    let n = if a.len() > 1 { to_integer(vm, a[1])? } else { len - 1.0 };
     let mut k = if n >= 0.0 { n.min(len - 1.0) } else { len + n };
     while k >= 0.0 {
         k = skip_back(vm, o, k);
@@ -1220,7 +1220,7 @@ pub(crate) fn array_includes(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Va
     if len == 0.0 {
         return Ok(Value::FALSE);
     }
-    let n = if a.len() > 1 { to_integer(a[1]) } else { 0.0 };
+    let n = if a.len() > 1 { to_integer(vm, a[1])? } else { 0.0 };
     let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
     while k < len {
         // (Past missing indices, each `undefined`.)
@@ -1444,8 +1444,8 @@ pub(crate) fn array_reduce_right(vm: &mut Vm, this: Value, a: Args<'_>) -> Resul
 fn array_fill(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
-    let mut k = relative(arg(&a, 1), len, 0.0);
-    let end = relative(arg(&a, 2), len, len);
+    let mut k = relative(vm, arg(&a, 1), len, 0.0)?;
+    let end = relative(vm, arg(&a, 2), len, len)?;
     let v = arg(&a, 0);
     // A plain array's elements, holes too (nothing indexed above it to
     // see a store), written in place: the first takes the elements to a
@@ -1476,9 +1476,9 @@ fn array_fill(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
 pub(crate) fn array_copy_within(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
-    let mut to = relative(arg(&a, 0), len, 0.0);
-    let mut from = relative(arg(&a, 1), len, 0.0);
-    let end = relative(arg(&a, 2), len, len);
+    let mut to = relative(vm, arg(&a, 0), len, 0.0)?;
+    let mut from = relative(vm, arg(&a, 1), len, 0.0)?;
+    let end = relative(vm, arg(&a, 2), len, len)?;
     let mut count = (end - from).min(len - to);
     let dir = if from < to && to < from + count {
         from += count - 1.0;
@@ -1906,7 +1906,7 @@ pub(crate) fn apply_list(vm: &mut Vm, list: Value) -> Result<Vec<Value>> {
 pub(crate) fn array_at(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
-    let n = to_integer(arg(&a, 0));
+    let n = to_integer(vm, arg(&a, 0))?;
     let k = if n < 0.0 { len + n } else { n };
     if k < 0.0 || k >= len {
         return Ok(Value::UNDEFINED);
@@ -2016,11 +2016,11 @@ fn array_to_sorted(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
 fn array_to_spliced(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
-    let start = relative(arg(&a, 0), len, 0.0);
+    let start = relative(vm, arg(&a, 0), len, 0.0)?;
     let skip = match a.len() {
         0 => 0.0,
         1 => len - start,
-        _ => to_integer(a[1]).clamp(0.0, len - start),
+        _ => to_integer(vm, a[1])?.clamp(0.0, len - start),
     };
     let items = a.get(2..).unwrap_or(&[]);
     let n = len + items.len() as f64 - skip;
@@ -2043,7 +2043,7 @@ fn array_to_spliced(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
 fn array_with(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let sc = Scope::new(vm);
     let (o, len) = this_rooted(vm, &sc, this)?;
-    let n = to_integer(arg(&a, 0));
+    let n = to_integer(vm, arg(&a, 0))?;
     let k = if n < 0.0 { len + n } else { n };
     if k < 0.0 || k >= len {
         return Err(Error::range_error("Invalid index"));

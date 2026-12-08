@@ -5041,6 +5041,15 @@ fn is_no_top(vm: &Vm, e: &Error) -> bool {
 /// VM stack's free top, which the runtime code that may get here records
 /// (`Vm::native_top`, see [`with_top_acc`]), run to completion.
 pub(crate) fn call_function(vm: &mut Vm, f: Value, this: Value, args: &[Value]) -> crate::vm::Result<Value> {
+    // A conversion of the operation calling threw, its error not taken
+    // yet: thrown, the call not made. Every getter, setter, trap and
+    // callback the runtime calls comes here, so none runs after an
+    // abrupt conversion its operation would have stopped at (the spec's
+    // `?`), whatever the operation checks itself. (Not when the operation
+    // is to be redone, whose conversions run again: see `Vm::conv_redo`.)
+    if vm.conv_failed() && !vm.conv_redo {
+        return Err(vm.take_conv_error());
+    }
     if !f.is_cell() || !matches!(Obj::of(f).class(), Class::Function | Class::Native) {
         return Err(Error::type_error(format!("{} is not a function", crate::vm::shown(f))));
     }

@@ -1710,10 +1710,12 @@ impl Vm {
         Ok(true)
     }
 
-    /// `o.length` as a length (ToLength: an integer from 0 to 2^53 - 1).
+    /// `o.length` as a length (LengthOfArrayLike: `? ToLength(? Get(o,
+    /// "length"))`, an integer from 0 to 2^53 - 1), what its conversion
+    /// threw thrown before the caller goes on.
     pub(crate) fn length_of(&mut self, o: Value) -> Result<f64> {
         let n = self.get(o, self.a_length)?;
-        let n = to_number(n);
+        let n = if n.is_cell() { self.converted(to_number(n))? } else { n.to_number() };
         Ok(if n.is_nan() || n <= 0.0 { 0.0 } else { n.trunc().min(9007199254740991.0) })
     }
 }

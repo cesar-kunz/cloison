@@ -191,6 +191,7 @@ unsafe extern "C" {
     fn cloison_rt_leaf();
     fn cloison_rt_leaf2();
     fn cloison_rt_leaf_this();
+    fn cloison_rt_alloc_this();
 }
 
 /// Call runtime function `$f` with two boxed arguments; returns the raw
@@ -7618,6 +7619,25 @@ macro_rules! call_leaf2 {
 }
 call_leaf2!("call_leaf2_m", cloison_rt_leaf2);
 call_leaf2!("call_leaf_this_m", cloison_rt_leaf_this);
+
+// A native of a receiver and at most one argument that may allocate
+// (`Insn::native` 17: `Set.prototype.add`, `String.prototype.trim`, …),
+// after a guard on the callee: as `call_leaf_this_m`, but through
+// `cloison_rt_alloc_this`, which takes the frame (a safepoint first).
+// It leaves before the call where that returns 0: values whose conversion
+// may run code, an error, or the native changed what the code relies on
+// (its call made again by the interpreter changes nothing more).
+// target x86_64 call_alloc_this_m: 13 as `call_leaf_this_m`: the frame is in r13 already (2026-12-08)
+// target aarch64 call_alloc_this_m: 15 as `call_leaf_this_m`: the frame is in x21 already (2026-12-08)
+stencil!("call_alloc_this_m"; |s| {
+    *(imm64b() as *mut u64) = imm64();
+    let r = rt_call_at!(s, cloison_rt_alloc_this, load_m(s.regs), s.acc);
+    if r == 0 {
+        exit!(s)
+    }
+    s.acc = Value::from_bits(r);
+    next!(s)
+});
 
 // `Math.imul(x, y)` (`Insn::native` 16), after a guard on the callee:
 // `x` boxed in memory (the register at `cloison_hole_reg`), `y` boxed in

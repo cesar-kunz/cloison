@@ -536,6 +536,16 @@ pub struct Code {
     /// and changes nothing but its result: compiled code calls it
     /// directly (`jit`'s `call_leaf_this`), the interpreter if it fails.
     pub(crate) leaf_this: u8,
+    /// A native of a receiver and at most one argument that, for the
+    /// values its kind admits ([`ALLOC_THIS_ANY`], [`ALLOC_THIS_STRING`];
+    /// 0: none), runs no JS, recurses not, changes nothing JS can see
+    /// but its own collection and its result, and does the same if
+    /// called again with the same values (a second `set.add(k)` adds
+    /// nothing): compiled code calls it directly with a safepoint before
+    /// (`jit`'s `call_alloc_this`), the interpreter if it fails. It may
+    /// allocate; a missing argument is passed as `undefined`, which it
+    /// takes as missing.
+    pub(crate) alloc_this: u8,
     /// Its `arguments` object may be reachable once it has returned (see
     /// `asm::FunctionDef::arguments_escape`, `Vm::release_mapped`).
     pub(crate) arguments_escape: bool,
@@ -8033,6 +8043,7 @@ impl Vm {
             html_dda,
             leaf: is_leaf(f),
             leaf_this: leaf_this(f),
+            alloc_this: alloc_this(f),
             arguments_escape: false,
             strict: false,
             simple_parameters: true,
@@ -8875,6 +8886,7 @@ impl Vm {
                     html_dda: false,
                     leaf: false,
                     leaf_this: 0,
+                    alloc_this: 0,
                     arguments_escape: f.arguments_escape,
                     ctor_capacity: Cell::new(MAX_INLINE_CAPACITY),
                     ctor_shape: Cell::new(std::ptr::null()),
@@ -10094,6 +10106,47 @@ fn leaf_this(f: NativeFn) -> u8 {
         LEAF_THIS_ANY
     } else if string.iter().any(|&g| g as usize == f as usize) {
         LEAF_THIS_STRING
+    } else {
+        0
+    }
+}
+
+/// [`Code::alloc_this`]: any receiver and argument (`Set.prototype.add`:
+/// a key's hash and comparison run no JS).
+pub(crate) const ALLOC_THIS_ANY: u8 = 1;
+/// [`Code::alloc_this`]: a string receiver and an argument that is a
+/// string or no cell (`trim`, `toLowerCase`, `charAt`, `indexOf`, …:
+/// converting another may run JS).
+pub(crate) const ALLOC_THIS_STRING: u8 = 2;
+/// [`Code::alloc_this`]: any receiver, which it ignores, and one argument
+/// (not none) that is a string or no cell (`String.fromCodePoint`).
+pub(crate) const ALLOC_THIS_ARG: u8 = 3;
+
+/// Native `f`'s [`Code::alloc_this`].
+fn alloc_this(f: NativeFn) -> u8 {
+    use crate::builtins as b;
+    let any: [NativeFn; 1] = [crate::collections::set_add];
+    let string: [NativeFn; 13] = [
+        b::string_trim,
+        b::string_trim_start,
+        b::string_trim_end,
+        b::string_to_lower_case,
+        b::string_to_upper_case,
+        b::string_char_at,
+        b::string_index_of,
+        b::string_last_index_of,
+        b::string_starts_with,
+        b::string_ends_with,
+        b::string_includes,
+        b::string_slice,
+        b::string_substring,
+    ];
+    if any.iter().any(|&g| g as usize == f as usize) {
+        ALLOC_THIS_ANY
+    } else if string.iter().any(|&g| g as usize == f as usize) {
+        ALLOC_THIS_STRING
+    } else if f as usize == b::string_from_code_point as NativeFn as usize {
+        ALLOC_THIS_ARG
     } else {
         0
     }

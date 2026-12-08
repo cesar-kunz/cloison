@@ -829,7 +829,7 @@ fn set_ctor(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 }
 
 /// `set.add(value)`: the set.
-fn set_add(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn set_add(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let o = this_of(this, Class::Set, "Set.prototype.add")?;
     let k = normalize(arg(&a, 0));
     if find(o, k).is_none() {

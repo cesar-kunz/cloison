@@ -13432,3 +13432,33 @@ n;";
     assert_eq!(display(vm.run(&cloison::js::compile(src).unwrap()).unwrap(), &vm), (199990000 + 60000).to_string());
     assert!(vm.heap_allocated() < 128 << 20, "heap {} MiB", vm.heap_allocated() >> 20);
 }
+
+/// `Local::try_string_with` hands `fill` zero units, as it says, not what
+/// the heap hole held before: after strings died and a collection freed
+/// them, a `fill` that writes nothing saw their units (and the addresses
+/// in dead cells' headers, or the poison of freed cells when verifying),
+/// and made a JS string of them.
+#[test]
+fn string_fill_starts_from_zeros() {
+    for verify in [None, Some(1 << 20)] {
+        let mut vm = Vm::new();
+        if let Some(bytes) = verify {
+            vm.set_gc_verify(bytes);
+        }
+        vm.run(
+            &cloison::js::compile(
+                "var a = []; for (var i = 0; i < 1e5; i++) a.push('\\uffff'.repeat(40) + i); a = null; $262.gc(); 1",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for len in [1, 3, 40, 41, 200] {
+            for _ in 0..2_000 {
+                let mut seen = None;
+                let s = Local::try_string_with(&mut vm, len, |u| seen = Some(u.to_vec())).unwrap();
+                assert_eq!(seen.unwrap(), vec![0; len], "fill's units (verify {verify:?}, length {len})");
+                assert_eq!(&*s.string_units(&vm).unwrap(), &vec![0; len][..]);
+            }
+        }
+    }
+}

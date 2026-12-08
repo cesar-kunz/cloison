@@ -540,7 +540,8 @@ impl<'a> Mu<'a> {
         Gc { v: self.with(|vm| vm.new_string(units)), _vm: PhantomData }
     }
 
-    /// A new string of `len` units, `fill` writing them.
+    /// A new string of `len` units, `fill` writing every one (see
+    /// `Vm::new_string_with`: they are not zero before).
     #[inline(always)]
     pub(crate) fn new_string_with(&self, len: usize, fill: impl FnOnce(&mut [u16])) -> Gc<'a> {
         Gc { v: self.with(|vm| vm.new_string_with(len, fill)), _vm: PhantomData }

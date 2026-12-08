@@ -625,7 +625,9 @@ pub unsafe fn swap_words(a: *mut Value, b: *mut Value) {
 /// written by mistake (#217, #220). The mutator, its only writer, reads it
 /// plainly ([`Racy::get`]); another thread reads it with an atomic load
 /// ([`Racy::load`]). A store costs what a plain one does: a `mov`, a
-/// `str` (`stlr` for `publish` on arm64).
+/// `str` (`stlr` for `publish` on arm64). The stores are the crate's
+/// alone: the collector follows the word, so safe code outside, given an
+/// `&Object`, must not be able to point it anywhere.
 #[repr(transparent)]
 pub struct Racy<T: Word>(core::cell::UnsafeCell<T>);
 
@@ -645,14 +647,14 @@ impl<T: Word> Racy<T> {
 
     /// Store `v`, with a Relaxed atomic store.
     #[inline(always)]
-    pub fn set(&self, v: T) {
+    pub(crate) fn set(&self, v: T) {
         unsafe { T::store(self.0.get(), v) }
     }
 
     /// Store `v` with a Release store, for the marker to read with
     /// [`Racy::acquire`]: what was written before it is seen with it.
     #[inline(always)]
-    pub fn publish(&self, v: T) {
+    pub(crate) fn publish(&self, v: T) {
         unsafe { T::store_release(self.0.get(), v) }
     }
 
@@ -711,7 +713,7 @@ impl<T: Word> Published<T> {
 
     /// Store `v` with a Release store.
     #[inline(always)]
-    pub fn publish(&self, v: T) {
+    pub(crate) fn publish(&self, v: T) {
         unsafe { T::store_release(self.0.get(), v) }
     }
 

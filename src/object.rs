@@ -989,7 +989,8 @@ struct ShapeSlot {
 }
 
 /// Each thread's chunks of shapes (never returned to the allocator till
-/// the thread ends) and their free slots.
+/// the thread ends, or its last shape is freed after) and their free
+/// slots.
 #[derive(Default)]
 pub(crate) struct ShapeSlab {
     chunks: Vec<*mut ShapeSlot>,
@@ -1002,6 +1003,14 @@ pub(crate) struct ShapeSlab {
 
 thread_local! {
     static SHAPE_SLAB: RefCell<ShapeSlab> = RefCell::default();
+    /// [`SHAPE_SLAB`] as it was destroyed with shapes still in its chunks
+    /// (`None` if not): a VM outlives it, one the embedder keeps in a
+    /// thread-local of its own, which the thread reached first so destroys
+    /// last. Its shapes are freed into it, and the last frees it. (Without
+    /// a destructor: never destroyed, reachable from any other's. A VM
+    /// forgotten or leaked leaves its thread's slab here for good, as it
+    /// leaves its heap.)
+    static ORPHANED: Cell<Option<&'static mut ShapeSlab>> = const { Cell::new(None) };
 }
 
 impl ShapeSlab {
@@ -1029,10 +1038,21 @@ impl ShapeSlab {
         self.sorted.insert(i, c as usize);
         self.next = SLAB_SHAPES;
     }
+
+    /// The shapes in its chunks, made and not freed.
+    fn handed_out(&self) -> usize {
+        self.chunks.len() * SLAB_SHAPES - self.next - self.free.len()
+    }
 }
 
 impl Drop for ShapeSlab {
     fn drop(&mut self) {
+        if self.handed_out() != 0 {
+            // `SHAPE_SLAB` destroyed before a VM: its chunks are left to
+            // its shapes (see `ORPHANED`).
+            ORPHANED.set(Some(Box::leak(Box::new(std::mem::take(self)))));
+            return;
+        }
         for &c in &self.chunks {
             unsafe { std::alloc::dealloc(c.cast(), ShapeSlab::layout()) };
         }
@@ -1094,9 +1114,26 @@ impl Drop for ShapeBox {
         unsafe { std::ptr::drop_in_place(p) };
         let slot = p.cast::<ShapeSlot>();
         unsafe { (*slot).used = false };
-        // (No VM outlives its thread's slab: none is a thread-local.)
-        SHAPE_SLAB.with_borrow_mut(|slab| slab.free.push(slot));
+        if SHAPE_SLAB.try_with(|slab| slab.borrow_mut().free.push(slot)).is_err() {
+            free_orphaned(slot);
+        }
     }
+}
+
+/// Free `slot` into [`ORPHANED`], the slab destroyed before the VM its
+/// shape was of (the only way [`SHAPE_SLAB`] is gone while a shape is
+/// not), and that slab with its last shape.
+#[cold]
+fn free_orphaned(slot: *mut ShapeSlot) {
+    let Some(slab) = ORPHANED.take() else { return };
+    slab.free.push(slot);
+    if slab.handed_out() != 0 {
+        ORPHANED.set(Some(slab));
+        return;
+    }
+    // SAFETY: leaked from a `Box` by `ShapeSlab::drop`, and taken out of
+    // `ORPHANED`, its only reference.
+    drop(unsafe { Box::from_raw(slab) });
 }
 
 /// Keep shape `s` live for good: compiled code gives it to objects. (`s`
@@ -1318,7 +1355,10 @@ impl Drop for SlotTable {
             let n = unsafe { (*f).tables.get() } - 1;
             unsafe { (*f).tables.set(n) };
             if n == 0 {
-                UNUSED_CELLS.with_borrow_mut(|u| u.push(f));
+                // (Destroyed, a VM dropped as its thread ends after it: no
+                // `cells_left_unused` is collecting them, and the VM frees
+                // its cells with its `CellSlab`.)
+                let _ = UNUSED_CELLS.try_with(|u| u.borrow_mut().push(f));
             }
         }
         let (layout, ..) = SlotTable::layout(self.cap);
@@ -1779,37 +1819,42 @@ mod tests {
         }
     }
 
+    /// A shape of no properties, for the slab's tests.
+    fn empty_shape() -> Shape {
+        Shape {
+            class: Class::Plain,
+            proto: Value::NULL,
+            capacity: Cell::new(0),
+            slots: Slots::empty(),
+            elems: FieldType::None,
+            elems_code: 0,
+            family: std::ptr::null(),
+            push: Cell::new(std::ptr::null_mut()),
+            unique: false,
+            fixed: false,
+            transitions: Default::default(),
+            elem_transitions: Default::default(),
+            relied: Cell::new(false),
+            left: Cell::new(false),
+            lineage_relied: Cell::new(false),
+            parent: std::ptr::null(),
+            mark: Default::default(),
+            traced: Cell::new(0),
+            pinned: Cell::new(false),
+            dictionary: false,
+            proto_relied: Cell::new(0),
+            proto_lineage: Cell::new(false),
+            ext_store_relied: Cell::new(false),
+            from_delete: false,
+        }
+    }
+
     /// The slots of a chunk of shapes not handed out yet are no shape's,
     /// even in memory the allocator had filled (#56).
     #[test]
     fn slots_not_handed_out_are_no_shapes() {
         std::thread::spawn(|| {
-            let s = Shape {
-                class: Class::Plain,
-                proto: Value::NULL,
-                capacity: Cell::new(0),
-                slots: Slots::empty(),
-                elems: FieldType::None,
-                elems_code: 0,
-                family: std::ptr::null(),
-                push: Cell::new(std::ptr::null_mut()),
-                unique: false,
-                fixed: false,
-                transitions: Default::default(),
-                elem_transitions: Default::default(),
-                relied: Cell::new(false),
-                left: Cell::new(false),
-                lineage_relied: Cell::new(false),
-                parent: std::ptr::null(),
-                mark: Default::default(),
-                traced: Cell::new(0),
-                pinned: Cell::new(false),
-                dictionary: false,
-                proto_relied: Cell::new(0),
-                proto_lineage: Cell::new(false),
-                ext_store_relied: Cell::new(false),
-                from_delete: false,
-            };
+            let s = empty_shape();
             // The thread's first chunk in memory filled, `used` and all set,
             // as the allocator may give: given to the slab directly, not
             // freed for `malloc` to give back (which it may not: another
@@ -1833,5 +1878,57 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// A shape outliving its thread's [`SHAPE_SLAB`], as one of a VM the
+    /// embedder keeps in a thread-local of its own, reached first so
+    /// destroyed last: its slot is freed into the chunks the slab left
+    /// (not into freed memory, nor the destroyed slab), and the chunks
+    /// with the last shape.
+    #[test]
+    fn shapes_outlive_their_slab() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        // (Observed in the destructor, checked after `join`: a failed
+        // assert in a thread-local destructor would abort the process.)
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        static WRONG: AtomicUsize = AtomicUsize::new(0);
+        struct Held(Vec<ShapeBox>);
+        fn orphaned() -> bool {
+            let s = ORPHANED.take();
+            let r = s.is_some();
+            ORPHANED.set(s);
+            r
+        }
+        impl Drop for Held {
+            fn drop(&mut self) {
+                // The slab destroyed first (bit 0); orphaned while a shape
+                // is out (bit 1); freed with the last shape (bit 2).
+                if SHAPE_SLAB.try_with(|_| ()).is_ok() {
+                    WRONG.fetch_or(1, SeqCst);
+                }
+                while let Some(b) = self.0.pop() {
+                    if !orphaned() {
+                        WRONG.fetch_or(2, SeqCst);
+                    }
+                    drop(b);
+                    FREED.fetch_add(1, SeqCst);
+                }
+                if orphaned() {
+                    WRONG.fetch_or(4, SeqCst);
+                }
+            }
+        }
+        thread_local!(static HELD: RefCell<Held> = const { RefCell::new(Held(Vec::new())) });
+        std::thread::spawn(|| {
+            HELD.with(|_| ());
+            // Two chunks' worth, some freed before the thread ends.
+            let mut b: Vec<_> = (0..SLAB_SHAPES + 10).map(|_| ShapeBox::new(empty_shape())).collect();
+            b.truncate(SLAB_SHAPES - 5);
+            HELD.with_borrow_mut(|h| h.0 = b);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(WRONG.load(SeqCst), 0);
+        assert_eq!(FREED.load(SeqCst), SLAB_SHAPES - 5);
     }
 }

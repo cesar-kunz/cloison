@@ -2528,7 +2528,9 @@ fn forwards_arguments(p: &Program, f: usize) -> bool {
         && !func.generator
         && !func.is_async
         && !explicit_declarations(p, f).contains(&"arguments")
-        // (None of its own: an arrow in it reads them.)
+        // (Nor if an arrow in it, or a direct `eval`'s code, reads them:
+        // only its own reads are counted below.)
+        && !func.hidden_arguments
         && count(false) > 0
         // (Nor mapped: `apply` may be any function's own, which keeps the
         // object, or writes its elements.)

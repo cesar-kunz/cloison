@@ -225,6 +225,7 @@ fn parse_pass<'a>(
         declaration: false,
         binds_name: false,
         uses_arguments: false,
+        hidden_arguments: false,
         pos: 0,
         params_pos: 0,
         end: 0,
@@ -2225,6 +2226,7 @@ impl<'a> Parser<'_, 'a, '_> {
             name,
             binds_name,
             uses_arguments: false,
+            hidden_arguments: false,
             params: Vec::new(),
             body: Vec::new(),
             parent: Some(self.current),
@@ -2575,6 +2577,7 @@ impl<'a> Parser<'_, 'a, '_> {
             name: None,
             binds_name: false,
             uses_arguments: false,
+            hidden_arguments: false,
             params: Vec::new(),
             body: Vec::new(),
             parent: Some(self.current),
@@ -3266,6 +3269,7 @@ impl<'a> Parser<'_, 'a, '_> {
                     let function = k != 0 && !self.functions[k].module;
                     if k == 0 || function {
                         self.functions[k].uses_arguments = true;
+                        self.functions[k].hidden_arguments = true;
                     }
                     if function {
                         self.functions[k].uses_new_target = true;
@@ -3990,6 +3994,7 @@ impl<'a> Parser<'_, 'a, '_> {
             let k = self.non_arrow();
             if !self.functions[k].module {
                 self.functions[k].uses_arguments = true;
+                self.functions[k].hidden_arguments |= k != self.current;
             }
             // (None in a class field's initializer or a static block, and
             // in a direct `eval`'s code in one.)
@@ -5284,6 +5289,7 @@ impl<'a> Parser<'_, 'a, '_> {
             declaration: false,
             binds_name: false,
             uses_arguments: false,
+            hidden_arguments: false,
             pos,
             params_pos: pos,
             end: pos,
@@ -5340,6 +5346,7 @@ impl<'a> Parser<'_, 'a, '_> {
             declaration: false,
             binds_name: false,
             uses_arguments: false,
+            hidden_arguments: false,
             pos,
             params_pos: pos,
             end: 0,
@@ -5990,6 +5997,7 @@ impl<'a> Parser<'_, 'a, '_> {
             declaration: false,
             binds_name: false,
             uses_arguments: false,
+            hidden_arguments: false,
             pos: end,
             params_pos: end,
             end,

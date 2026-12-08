@@ -178,7 +178,6 @@ fn parse_pass<'a>(
         pending_decorators: Vec::new(),
         arrow_end: usize::MAX,
         assign_at: usize::MAX,
-        pending_head: Vec::new(),
         sub: Sub::No,
         pending_pattern: None,
         pattern_names: Vec::new(),
@@ -463,8 +462,6 @@ struct Parser<'t, 'a, 'p> {
     /// function begins one there, nowhere else (not as an operand, nor
     /// as a class's heritage, `class extends () => {} {}`).
     assign_at: usize,
-    /// A `for` head pattern's names (see `head_tdz`).
-    pending_head: Vec<Name>,
     /// Whose body the statement about to be parsed is.
     sub: Sub,
     /// A `for` head's declaration's pattern (see `pattern_declarator`).
@@ -1833,12 +1830,11 @@ impl<'a> Parser<'_, 'a, '_> {
         Ok(StmtKind::ForIn { var: false, fresh: false, name: h, head, object: expr(self.arena, object), body })
     }
 
-    /// A `for` head's block-scoped names (and `pending_head`'s): not
-    /// initialized through the head's expression (its end here).
+    /// A `for` head's block-scoped names: not initialized through the
+    /// head's expression (its end here).
     fn head_tdz(&mut self, names: &[Name]) {
         let end = self.pos();
-        let pending = std::mem::take(&mut self.pending_head);
-        for n in names.iter().chain(&pending) {
+        for n in names {
             if let Some(l) = self.lexicals.get_mut(n) {
                 l.end = end;
             }
@@ -1853,13 +1849,21 @@ impl<'a> Parser<'_, 'a, '_> {
     /// At `of`: `for (target of iterable) body`'s rest.
     /// (`vars`: the `var`s its body declares first, see `loop_body`.)
     fn for_of_rest(&mut self, kind: u8, target: ExprKind<'a>, vars: Vec<Name>) -> R<StmtKind<'a>> {
+        let head = match &target {
+            ExprKind::Ident(n) => vec![n.clone()],
+            _ => Vec::new(),
+        };
+        self.for_of_head(kind, target, vars, &head)
+    }
+
+    /// `for_of_rest`, `head` the names uninitialized through the iterable
+    /// (ForIn/OfHeadEvaluation steps 2-3). (Passed down, not kept in the
+    /// parser: the iterable may hold a `for` of its own, in a function.)
+    fn for_of_head(&mut self, kind: u8, target: ExprKind<'a>, vars: Vec<Name>, head: &[Name]) -> R<StmtKind<'a>> {
         let pos = self.pos();
         self.advance();
         let iterable = self.assignment(false)?;
-        match &target {
-            ExprKind::Ident(n) => self.head_tdz(std::slice::from_ref(n)),
-            _ => self.head_tdz(&[]),
-        }
+        self.head_tdz(head);
         self.expect(")")?;
         let body = stmt(self.arena, self.loop_body(vars)?);
         Ok(StmtKind::ForOf {
@@ -1876,8 +1880,7 @@ impl<'a> Parser<'_, 'a, '_> {
     fn for_of_pattern(&mut self, kind: u8, p: Pattern<'a>, vars: Vec<Name>) -> R<StmtKind<'a>> {
         let mut names = Vec::new();
         p.names(&mut names);
-        self.pending_head = names;
-        let r = self.for_of_rest(kind, ExprKind::Null, vars)?;
+        let r = self.for_of_head(kind, ExprKind::Null, vars, &names)?;
         let StmtKind::ForOf { kind, target, iterable, body, .. } = r else { unreachable!() };
         Ok(StmtKind::ForOf { kind, target, pattern: Some(Box::new(p)), iterable, body, is_await: false })
     }

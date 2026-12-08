@@ -104,6 +104,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: python3 -I scripts/unsafe-count.py
+      # Every safe function code outside the crate can call that has an
+      # `unsafe` block or takes a raw pointer says why it is sound for any
+      # input (scripts/safe-api-baseline.txt), from rustdoc's JSON.
+      - run: python3 -I scripts/safe-api.py
       # Every raw value taken out of a branded result and bound to a name
       # says why it is safe (`// take:`): the borrow checker can't see it.
       - run: python3 -I scripts/brand-takes.py

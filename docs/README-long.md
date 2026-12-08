@@ -313,6 +313,11 @@ Scripts that test and check, in `scripts/`:
   target directory.
 - `unsafe-count.py`: lines with `unsafe` per file against
   `scripts/unsafe-baseline.txt` (CI); `--update` writes the counts.
+- `safe-api.py`: every safe function code outside the crate can call
+  (through a public path, or a type a public field or signature names)
+  that has an `unsafe` block or takes a raw pointer is in
+  `scripts/safe-api-baseline.txt` with why it is sound for any input
+  (CI; from rustdoc's JSON); `--update` adds the new ones, reason TODO.
 - `brand-takes.py`: every raw value taken out of a branded result and
   bound to a name has its `// take:` reason (CI; see
   [gc-branding.md](gc-branding.md)).

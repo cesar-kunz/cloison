@@ -2943,22 +2943,35 @@ fn regexp_ctor(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
         pattern = units(vm.get_atom_b(p, a_source)?.take()).into_owned();
         flags = regexp_flags(re);
     } else if is_re {
-        let a_source = vm.a_source;
         // (A RegExp-like object: its `source`, and its `flags` unless
-        // given.)
-        pattern = units(vm.get_atom_b(p, a_source)?.take()).into_owned();
-        if arg(&a, 1).is_undefined() {
+        // given, both read before either is converted (22.2.4.1 step 5,
+        // then RegExpInitialize's steps 1-4); undefined, empty.)
+        let a_source = vm.a_source;
+        let sc = Scope::new(vm);
+        let source = vm.get_atom_b(p, a_source)?.root(&sc);
+        let read = if arg(&a, 1).is_undefined() {
             let a_flags = vm.intern_name("flags");
-            flags = String::from_utf16_lossy(&units(vm.get_atom_b(p, a_flags)?.take()));
+            Some(vm.get_atom_b(p, a_flags)?.root(&sc))
+        } else {
+            None
+        };
+        if !source.peek().is_undefined() {
+            pattern = vm.units_of(source.peek())?;
+        }
+        // (Read from its handle after the source's conversion ran code.)
+        let given = read.map_or_else(|| arg(&a, 1), |h| h.peek());
+        if !given.is_undefined() {
+            flags = String::from_utf16_lossy(&vm.units_of(given)?);
         }
     } else if !p.is_undefined() {
-        pattern = units(p).into_owned();
+        pattern = vm.units_of(p)?;
     }
     if pattern == EMPTY_SOURCE {
         pattern.clear();
     }
-    if !arg(&a, 1).is_undefined() {
-        flags = String::from_utf16_lossy(&units(arg(&a, 1)));
+    // (A RegExp-like object's given flags converted with its source.)
+    if !(is_re && regexp_of(p).is_none()) && !arg(&a, 1).is_undefined() {
+        flags = String::from_utf16_lossy(&vm.units_of(arg(&a, 1))?);
     }
     new_regexp(vm, &pattern, &flags).map(Fresh::take)
 }
@@ -4123,8 +4136,10 @@ fn regexp_split_raw(vm: &mut Vm, re: &crate::regexp::Regex, s: &[u16], limit: Op
 
 /// `new Error(message)` (or a call) for kind `K` of [`ERROR_KINDS`].
 fn error_ctor<const K: usize>(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
+    // (20.5.1.1 step 3.a: `? ToString(message)`, before the options are
+    // read.)
     let message = match a.first() {
-        Some(v) if !v.is_undefined() => Some(units(*v).into_owned()),
+        Some(v) if !v.is_undefined() => Some(vm.units_of(*v)?),
         _ => None,
     };
     let e = make_error(vm, K, message.as_deref());
@@ -4790,8 +4805,11 @@ fn rx_replace_raw(vm: &mut Vm, r: Value, s: Value, replace: Value) -> Result<Val
             let ncaps = (n - 1.0).max(0.0) as usize;
             let matched = get_units(vm, res, "0")?;
             let ai = vm.intern_name("index");
-            let pv = vm.get_atom_b(res, ai)?;
-            let p = to_number(pv.peek());
+            // take: converted at once.
+            let pv = vm.get_atom_b(res, ai)?.take();
+            // (22.2.6.11 step 14.i: `? ToIntegerOrInfinity`, before the
+            // captures are read.)
+            let p = vm.integer_of(pv)?;
             let position = if p.is_nan() { 0 } else { p.max(0.0).min(su.len() as f64) as usize };
             // (`length` is the result's, which user code sets: the
             // captures are read one by one, not room made for them all,

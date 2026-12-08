@@ -6123,12 +6123,14 @@ impl Vm {
                 shown(obj)
             )));
         }
+        // (ToPropertyKey's error thrown before any trap runs: 13.10.1
+        // step 6.)
+        let key = crate::intrinsics::to_property_key(self, key)?;
         let mut o = Obj::of(obj);
         if crate::proxy::chain_has_proxy(self, o) {
-            let k = self.property_key(key);
-            return crate::proxy::generic_has(self, obj, k);
+            return crate::proxy::generic_has(self, obj, key);
         }
-        match self.property_key(key) {
+        match key {
             Key::Name(a) if let Some(t) = self.typed_holder(o, a) => {
                 Ok(crate::typed::element_has(self, t, Key::Name(a)).unwrap_or(false))
             }
@@ -6163,10 +6165,13 @@ impl Vm {
             if obj.is_undefined() || obj.is_null() {
                 return Err(Error::type_error(format!("Cannot convert {} to object", shown(obj))));
             }
+            crate::intrinsics::to_property_key(self, key)?;
             return Ok(true);
         }
         let o = Obj::of(obj);
-        let key = self.property_key(key);
+        // (ToPropertyKey's error thrown before a trap runs or a property
+        // goes: 13.5.1.2.)
+        let key = crate::intrinsics::to_property_key(self, key)?;
         if self.proxies_exist {
             return crate::proxy::delete(self, o, key);
         }
@@ -8324,6 +8329,34 @@ impl Vm {
     pub(crate) fn take_conv_error(&mut self) -> Error {
         self.conv_thrown = false;
         self.conv_error.take().expect("a conversion's error")
+    }
+
+    /// What a conversion that just returned `v` gave, as the spec's `?`
+    /// takes it: `v`, or what the conversion threw (left in `conv_error`),
+    /// for the operation to stop there and run nothing more. A native
+    /// converting with the infallible `interp` conversions passes their
+    /// value through this before it reads, writes or calls anything.
+    #[inline(always)]
+    pub(crate) fn converted<T>(&mut self, v: T) -> Result<T> {
+        if self.conv_failed() { Err(self.take_conv_error()) } else { Ok(v) }
+    }
+
+    /// ToString of `v`, as code units, its conversion's error thrown.
+    pub(crate) fn units_of(&mut self, v: Value) -> Result<Vec<u16>> {
+        if let Some(u) = string_units(v) {
+            return Ok(u.to_vec());
+        }
+        let u = crate::interp::to_string_units(v);
+        self.converted(u)
+    }
+
+    /// ToIntegerOrInfinity of `v` (7.1.5), its conversion's error thrown:
+    /// never -0 (step 2 makes it +0, and a truncation to zero is
+    /// mathematical), which a value passed on would show.
+    #[inline]
+    pub(crate) fn integer_of(&mut self, v: Value) -> Result<f64> {
+        let d = if v.is_cell() { self.converted(crate::interp::to_number(v))? } else { v.to_number() };
+        Ok(if d.is_nan() { 0.0 } else { d.trunc() + 0.0 })
     }
 
     /// Call `f` when it isn't a bytecode function (those the interpreter
@@ -10508,8 +10541,7 @@ fn array_push_generic(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value>
 /// [`array_push_generic`] onto the object `this`.
 fn array_push_generic_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value> {
     let a_length = vm.a_length;
-    let n = crate::interp::to_number(vm.get_atom_b(this, a_length)?.take());
-    let mut n = if n.is_nan() || n < 0.0 { 0.0 } else { n.trunc().min(9007199254740991.0) };
+    let mut n = vm.length_of(this)?;
     if n + args.len() as f64 > 9007199254740991.0 {
         return Err(Error::type_error("Pushing past the largest array-like length"));
     }

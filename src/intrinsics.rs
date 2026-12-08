@@ -363,6 +363,11 @@ pub(crate) fn construct(vm: &mut Vm, f: Value, args: &[Value]) -> Result<Value> 
 /// `new f(…args)` with `new.target` `nt`: a bytecode function's `this`
 /// made from `nt.prototype` (a derived class's left to `super()`).
 pub(crate) fn construct_with(vm: &mut Vm, f: Value, args: &[Value], nt: Value) -> Result<Value> {
+    // (A conversion's pending error thrown, the constructor not run: see
+    // `interp::call_function`.)
+    if vm.conv_failed() && !vm.conv_redo {
+        return Err(vm.take_conv_error());
+    }
     // (Its arguments on the VM stack before `new.target`'s `prototype` is
     // read, which may run a getter: see `interp::with_args_on_stack`.)
     // (`f` and `nt`, which may be Rust's alone, read after code runs:

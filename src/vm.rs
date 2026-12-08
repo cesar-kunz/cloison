@@ -7317,7 +7317,8 @@ impl Vm {
         unsafe { Obj::from_ptr(o) }
     }
 
-    /// A new string of `len` code units, which `fill` writes.
+    /// A new string of `len` code units, which `fill` writes, every one:
+    /// they hold what the heap held before (dead cells' words), not zeros.
     ///
     /// For a string known to fit. Past [`MAX_STRING_LEN`] units (a
     /// builder of the runtime's that doesn't check first), `fill` isn't
@@ -11219,7 +11220,13 @@ impl Local {
     /// zero before), or a RangeError past [`MAX_STRING_LEN`] units (`fill`
     /// not called).
     pub fn try_string_with(vm: &mut Vm, len: usize, fill: impl FnOnce(&mut [u16])) -> Result<Local> {
-        let v = vm.try_new_string_with(len, fill)?;
+        // (Zeroed here, not in `Vm::new_string_with`: the runtime's own
+        // fills write every unit, and the heap hands back what dead cells
+        // left, which a host's fill writing some units only would leak.)
+        let v = vm.try_new_string_with(len, |units| {
+            units.fill(0);
+            fill(units)
+        })?;
         Ok(vm.local(v))
     }
 

@@ -105,6 +105,33 @@ fn trap_key(vm: &mut Vm, key: Key) -> Value {
     }
 }
 
+/// Run `f`, the rest of an internal method on `key` from the first proxy
+/// it meets, the key's atom held till it returns. Reached from an opcode
+/// (`k in p`, `delete p[k]`) and not from a native, an atom interned from
+/// a string no longer live (a `toString`'s result) is held by nothing
+/// else, and user code may collect from there on: the handler's getter of
+/// the trap, the trap, a proxy's further on the walk. What reads the key
+/// after it would read a freed atom, or a name that took its id since
+/// (see `Vm::held_atoms`).
+#[inline(always)]
+fn holding_key<R>(vm: &mut Vm, key: Key, f: impl FnOnce(&mut Vm) -> R) -> R {
+    match key {
+        Key::Name(a) => vm.holding_atom(a, f),
+        Key::Index(_) => f(vm),
+    }
+}
+
+/// [`holding_key`] for a walk up a prototype chain: hold `key` from here
+/// on (a proxy met), once (`held`), for the walk's caller to drop.
+#[inline(always)]
+fn hold_from_here(vm: &mut Vm, key: Key, held: &mut Option<usize>) {
+    if held.is_none()
+        && let Key::Name(a) = key
+    {
+        *held = Some(vm.hold_atom_now(a));
+    }
+}
+
 /// Handler `h`'s trap `name`, if it has one.
 /// Every internal method of a proxy looks its trap up first: a chain of
 /// proxies forwarding to their targets recurses through here, near the
@@ -473,14 +500,27 @@ fn trapped<T>(
 
 /// `o.[[Get]](key, receiver)`.
 pub(crate) fn generic_get(vm: &mut Vm, o: Value, key: Key, receiver: Value) -> Result<Value> {
+    let mut held = None;
+    let r = generic_get_walk(vm, o, key, receiver, &mut held);
+    if let Some(n) = held {
+        vm.unhold_atom(n);
+    }
+    r
+}
+
+/// [`generic_get`]'s walk, `key` held from the first proxy it meets on
+/// (`held`, its place in `Vm::held_atoms`: see [`holding_key`]).
+#[inline(always)]
+fn generic_get_walk(vm: &mut Vm, o: Value, key: Key, receiver: Value, held: &mut Option<usize>) -> Result<Value> {
     // (`receiver`, maybe a Rust caller's only, held across a trap's
     // getter: rooted.)
-    let held = Scope::new(vm);
-    let _rooted = held.roots([receiver]);
+    let sc = Scope::new(vm);
+    let _rooted = sc.roots([receiver]);
     let mut cur = Obj::of(o);
     let mut hops = 0;
     loop {
         if is_proxy(vm, cur) {
+            hold_from_here(vm, key, held);
             match forward(vm, cur, "get", &mut hops)? {
                 (t, h, Some(f)) => return get(vm, t, h, f, key, receiver).map(Fresh::take),
                 (t, _, None) => {
@@ -513,14 +553,34 @@ pub(crate) fn generic_get(vm: &mut Vm, o: Value, key: Key, receiver: Value) -> R
 
 /// `o.[[Set]](key, v, receiver)`: whether it was set.
 pub(crate) fn generic_set(vm: &mut Vm, o: Value, key: Key, v: Value, receiver: Value) -> Result<bool> {
+    let mut held = None;
+    let r = generic_set_walk(vm, o, key, v, receiver, &mut held);
+    if let Some(n) = held {
+        vm.unhold_atom(n);
+    }
+    r
+}
+
+/// [`generic_set`]'s walk, `key` held from the first proxy it meets on
+/// (`held`, its place in `Vm::held_atoms`: see [`holding_key`]).
+#[inline(always)]
+fn generic_set_walk(
+    vm: &mut Vm,
+    o: Value,
+    key: Key,
+    v: Value,
+    receiver: Value,
+    held: &mut Option<usize>,
+) -> Result<bool> {
     // (`v` and `receiver`, maybe a Rust caller's only, held across a
     // trap's getter and the receiver's own traps: rooted.)
-    let held = Scope::new(vm);
-    let _rooted = held.roots([v, receiver]);
+    let sc = Scope::new(vm);
+    let _rooted = sc.roots([v, receiver]);
     let mut cur = Obj::of(o);
     let mut hops = 0;
     let found = loop {
         if is_proxy(vm, cur) {
+            hold_from_here(vm, key, held);
             match forward(vm, cur, "set", &mut hops)? {
                 (t, h, Some(f)) => return set(vm, t, h, f, key, v, receiver),
                 (t, _, None) => {
@@ -568,10 +628,23 @@ pub(crate) fn generic_set(vm: &mut Vm, o: Value, key: Key, v: Value, receiver: V
 
 /// `o.[[HasProperty]](key)`.
 pub(crate) fn generic_has(vm: &mut Vm, o: Value, key: Key) -> Result<bool> {
+    let mut held = None;
+    let r = generic_has_walk(vm, o, key, &mut held);
+    if let Some(n) = held {
+        vm.unhold_atom(n);
+    }
+    r
+}
+
+/// [`generic_has`]'s walk, `key` held from the first proxy it meets on
+/// (`held`, its place in `Vm::held_atoms`: see [`holding_key`]).
+#[inline(always)]
+fn generic_has_walk(vm: &mut Vm, o: Value, key: Key, held: &mut Option<usize>) -> Result<bool> {
     let mut cur = Obj::of(o);
     let mut hops = 0;
     loop {
         if is_proxy(vm, cur) {
+            hold_from_here(vm, key, held);
             match forward(vm, cur, "has", &mut hops)? {
                 (t, h, Some(f)) => return has(vm, t, h, f, key),
                 (t, _, None) => {
@@ -601,9 +674,17 @@ pub(crate) fn delete(vm: &mut Vm, o: Obj, key: Key) -> Result<bool> {
     if !is_proxy(vm, o) {
         return Ok(vm.delete_own(o, key));
     }
+    holding_key(vm, key, |vm| proxy_delete(vm, o, key))
+}
+
+/// [`delete`] of proxy `o`, `key` held.
+fn proxy_delete(vm: &mut Vm, o: Obj, key: Key) -> Result<bool> {
     let (t, h, f) = trap_of(vm, o, "deleteProperty")?;
     let Some(f) = f else {
-        return delete(vm, Obj::of(t), key);
+        if !is_proxy(vm, Obj::of(t)) {
+            return Ok(vm.delete_own(Obj::of(t), key));
+        }
+        return proxy_delete(vm, Obj::of(t), key);
     };
     trapped(vm, t, h, f, |vm, t, h, f| {
         let k = trap_key(vm, key);
@@ -627,9 +708,17 @@ pub(crate) fn get_own_property(vm: &mut Vm, o: Obj, key: Key) -> Result<Option<D
     if !is_proxy(vm, o) {
         return Ok(vm.own_property(o, key));
     }
+    holding_key(vm, key, |vm| proxy_get_own_property(vm, o, key))
+}
+
+/// [`get_own_property`] of proxy `o`, `key` held.
+fn proxy_get_own_property(vm: &mut Vm, o: Obj, key: Key) -> Result<Option<Desc>> {
     let (t, h, f) = trap_of(vm, o, "getOwnPropertyDescriptor")?;
     let Some(f) = f else {
-        return get_own_property(vm, Obj::of(t), key);
+        if !is_proxy(vm, Obj::of(t)) {
+            return Ok(vm.own_property(Obj::of(t), key));
+        }
+        return proxy_get_own_property(vm, Obj::of(t), key);
     };
     trapped(vm, t, h, f, |vm, t, h, f| {
         let k = trap_key(vm, key);
@@ -730,12 +819,17 @@ fn define_on_target(vm: &mut Vm, t: Value, key: Key, d: &Desc) -> Result<bool> {
 
 /// A proxy's `[[DefineOwnProperty]]`.
 pub(crate) fn proxy_define(vm: &mut Vm, o: Obj, key: Key, d: &Desc) -> Result<bool> {
+    holding_key(vm, key, |vm| proxy_define_held(vm, o, key, d))
+}
+
+/// [`proxy_define`], `key` held.
+fn proxy_define_held(vm: &mut Vm, o: Obj, key: Key, d: &Desc) -> Result<bool> {
     let (t, h, f) = trap_of(vm, o, "defineProperty")?;
     let Some(f) = f else {
         if !is_proxy(vm, Obj::of(t)) {
             return define_on_target(vm, t, key, d);
         }
-        return proxy_define(vm, Obj::of(t), key, d);
+        return proxy_define_held(vm, Obj::of(t), key, d);
     };
     trapped(vm, t, h, f, |vm, t, h, f| {
         // (`d`'s values, maybe a Rust caller's only, rooted across the

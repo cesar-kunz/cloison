@@ -2512,6 +2512,38 @@ impl Vm {
         }
     }
 
+    /// Run `f`, atom `a` kept till it returns, whoever runs (see
+    /// `held_atoms`): for an atom the runtime holds across user code
+    /// outside a native, one an opcode interned. (Unwinding, the run's
+    /// `RunState` or the native's caller drops it.) Only `a` is dropped
+    /// after: what the running native took meanwhile (`hold_atom`, which
+    /// takes an atom once) it keeps till it returns.
+    #[inline(always)]
+    pub(crate) fn holding_atom<R>(&mut self, a: Atom, f: impl FnOnce(&mut Vm) -> R) -> R {
+        let n = self.hold_atom_now(a);
+        let r = f(self);
+        self.unhold_atom(n);
+        r
+    }
+
+    /// Keep atom `a` till [`Vm::unhold_atom`] is given the place returned
+    /// (see [`Vm::holding_atom`]).
+    #[inline(always)]
+    pub(crate) fn hold_atom_now(&mut self, a: Atom) -> usize {
+        self.held_atoms.push(a);
+        self.held_atoms.len() - 1
+    }
+
+    /// Drop the atom [`Vm::hold_atom_now`] kept at place `n`.
+    #[inline(always)]
+    pub(crate) fn unhold_atom(&mut self, n: usize) {
+        // (Those past `n` the running native's, which drops them all:
+        // their order doesn't matter.)
+        if n < self.held_atoms.len() {
+            self.held_atoms.swap_remove(n);
+        }
+    }
+
     /// Run a native (`f`): the atoms it takes are kept until it returns
     /// (see `held_atoms`).
     ///
@@ -7119,9 +7151,12 @@ impl Vm {
     /// conversion's error (see `conv_error`).
     #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
     pub(crate) fn for_in_key_array(&mut self, v: Value) -> Value {
-        // (Through a proxy's traps: what they throw, a conversion's error.)
+        // (Through a proxy's traps: what they throw, a conversion's error.
+        // As a native, it holds the atoms of the keys it lists across the
+        // traps, which may collect: the `ForInKeys` opcode isn't one, see
+        // `Vm::held_atoms`.)
         if v.is_cell() && crate::proxy::chain_has_proxy(self, Obj::of(v)) {
-            let names = match crate::proxy::for_in_names(self, Obj::of(v)) {
+            let names = match self.run_native(|vm| crate::proxy::for_in_names(vm, Obj::of(v))) {
                 Ok(n) => n,
                 Err(e) => {
                     self.conv_error.get_or_insert(e);

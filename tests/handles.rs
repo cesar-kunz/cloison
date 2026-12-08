@@ -393,3 +393,74 @@ fn joins_cost_nothing_more_under_a_deep_scope() {
         assert_eq!(s.display(r), "1,2 1,2 1,2,3,,");
     });
 }
+
+/// What the engine's own rooting module once let the host do with raw
+/// values (it is the crate's now: its doctests check that code outside
+/// can't reach it), done through the host's API, which does it soundly
+/// or refuses.
+mod host_instead_of_brand {
+    use super::*;
+
+    /// ToString of an array from the host, between runs: the conversion
+    /// enters the VM to run its `toString` (`join`), where the engine's
+    /// own entry once read a current VM that was null.
+    #[test]
+    fn to_string_of_an_object_between_runs() {
+        let mut vm = Vm::new();
+        let string = vm.run(&js("String")).unwrap();
+        let a = Local::array(&mut vm);
+        let s = string.call_other(&mut vm, Local::UNDEFINED, &[a]).unwrap();
+        assert_eq!(s.string_units(&vm).as_deref(), Some(&[][..]));
+        vm.with_handles(|s| {
+            let a = s.array();
+            let string = s.run(&js("String")).unwrap();
+            let r = s.call(string, a, &[a]).unwrap();
+            assert_eq!(s.string_of(r).as_deref(), Some(""));
+        });
+    }
+
+    /// A value kept past a run that freed its cell, given back: refused,
+    /// not read from the freed cell.
+    #[test]
+    #[should_panic(expected = "a Local of another VM, or kept past its VM's next run")]
+    fn a_stale_value_given_back_panics() {
+        let mut vm = Vm::new();
+        let o = vm.run(&js("({k: 'v'.repeat(3)})")).unwrap();
+        vm.run(&js("var a = []; for (var i = 0; i < 3e5; i++) a[i & 1023] = {i: [i]};")).unwrap();
+        let k = vm.intern("k");
+        let _ = o.get(&mut vm, k);
+    }
+
+    /// Another VM's cell rooted in a scope: refused, not marked by this
+    /// VM's collector in the other's metadata.
+    #[test]
+    #[should_panic(expected = "a Local of another VM")]
+    fn another_vms_value_rooted_panics() {
+        let mut a = Vm::new();
+        let mut b = Vm::new();
+        let x = a.run(&js("[1, 2, 3]")).unwrap();
+        b.with_handles(|s| {
+            let _ = s.root(x);
+        });
+    }
+
+    /// A value of an inner scope's kept by the outer one: the inner one
+    /// can't root in the outer (it is lifted in, not open), nor can the
+    /// VM be replaced under a scope (it gives no `&mut Vm`), both refused
+    /// by types (see `cloison::handles`' doctests). The value escapes
+    /// instead, and keeps its slot as the inner scope ends and the outer
+    /// one roots more.
+    #[test]
+    fn an_inner_scopes_value_escapes_to_the_outer_one() {
+        let mut vm = Vm::new();
+        vm.with_handles(|outer| {
+            let h = outer.escape_scope(|inner, _| Ok(inner.array())).unwrap();
+            let s = outer.string("AB").unwrap();
+            outer.run(&js(CHURN)).unwrap();
+            let length = outer.intern("length");
+            let n = outer.get(h, length).unwrap();
+            assert_eq!(outer.to_number(n).unwrap(), 0.0);
+            assert_eq!(outer.string_of(s).as_deref(), Some("AB"));
+        });
+    }
+}

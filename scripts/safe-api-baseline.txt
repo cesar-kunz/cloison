@@ -2,21 +2,9 @@
 # block, take a raw pointer or a value, or are made by a macro, each
 # with why it is sound for any input safe code can give
 # (scripts/safe-api.py checks the list). Format: <path> -- <reason>
-<(bool, value::Value) as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-<(value::Value, f64) as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-<(value::Value, value::Value) as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-<(vm::Key, props::Desc) as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-<brand::Scope as Drop>::drop -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-<props::Desc as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
 <value::Value as Debug>::fmt -- prints the bits and the number tag: no cell is read
-<value::Value as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
 <vm::Error as Display>::fmt -- prints the message (field 0) only
 <vm::Error as PartialEq>::eq -- compares the messages and the values' bits: no cell is read
-brand::Fresh<'a, (value::Value, value::Value)>::split -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-brand::Handle<'_>::set -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-brand::Handle<'_>::v -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-brand::Scope::root -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-brand::Scope::roots -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
 bytecode::Op::name -- made by `define_ops!` (src/bytecode.rs): a `match` giving a string, no `unsafe` in the macro
 bytecode::Op::operands -- made by `define_ops!` (src/bytecode.rs): a `match` giving a static slice, no `unsafe` in the macro
 interp::Frame::new -- copies the values into a `Vec`; only the `unsafe` `interp::run_frame` reads them as cells
@@ -48,14 +36,8 @@ value::Value::is_undefined -- bit tests and arithmetic on the value's bits: no c
 value::Value::to_bits -- bit tests and arithmetic on the value's bits: no cell is read
 vm::Code::constructor -- no `Code` reaches safe code outside but through a raw pointer: some of its fields are crate-private and no safe function gives one
 vm::Code::text_units -- no `Code` reaches safe code outside but through a raw pointer: some of its fields are crate-private and no safe function gives one
-vm::Local::inline_capacity -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-vm::Vm::call_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-vm::Vm::get_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-vm::Vm::get_keyed_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-vm::Vm::length_of_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+vm::Local::inline_capacity -- `host_value` checks the `Local`'s stamp (refuses a stale one, or another VM's) before the shape is read
 vm::Vm::thrown -- a cell value becomes a `Local` only if it is the VM's last error, tagged as the VM handed it out (`host_error`)
-vm::Vm::to_object_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
-vm::Vm::to_string_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
 vm::Vm::uncaught_message -- a cell value is read only if it is the VM's last error, tagged as the VM handed it out (`host_error`)
 vm::Vm::weak_entry_count -- reads the VM's own weak tables, live cells the VM alone keeps the list of
 vm::release_freed -- `malloc_trim(0)` has no precondition

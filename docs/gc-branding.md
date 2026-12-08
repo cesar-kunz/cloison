@@ -60,9 +60,9 @@ vm.get_keyed_b(raw.v(), 0)?;              // fine: still alive, and moved if it 
 ```
 
 A `Scope` doesn't borrow the VM, so nothing stops it outliving it:
-`Scope::new` is the crate's own. Code outside the crate gets a scope
-for a call, `Scope::with(vm, |vm, s| …)`, which neither the scope nor
-its handles can leave.
+all of this is the crate's own, out of reach of code outside it (see
+[Only the crate's](#only-the-crates)). The host roots its values in
+`vm.with_handles(|s| …)` scopes instead (`src/handles.rs`).
 
 This is the same trick as [gc-arena]'s `Gc<'gc>`, used differently.
 gc-arena collects only *between* calls into the heap, so its brand
@@ -112,8 +112,8 @@ pub struct Fresh<'a, T = Value> {
 }
 
 impl Vm {
-    pub fn get_b(&mut self, o: Value, name: &str) -> Result<Fresh<'_>> { … }
-    pub fn call_b(&mut self, f: Value, this: Value, args: &[Value]) -> Result<Fresh<'_>> { … }
+    pub(crate) fn get_b(&mut self, o: Value, name: &str) -> Result<Fresh<'_>> { … }
+    pub(crate) fn call_b(&mut self, f: Value, this: Value, args: &[Value]) -> Result<Fresh<'_>> { … }
 }
 ```
 
@@ -160,20 +160,13 @@ locals.
 A `Scope` holds a raw pointer, not `&mut Vm`. If it borrowed the VM,
 no call could be made while it lives, which is the whole point of
 rooting. The cost is that the compiler doesn't stop a `Scope`
-outliving its VM. So `Scope::new` is `pub(crate)`, and code outside
-the crate gets one from a closure:
-
-```rust
-pub fn with<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm, &Scope) -> T) -> T {
-    let s = Scope::new(vm);
-    f(vm, &s)
-}
-```
-
-`T` is chosen by the caller, outside the closure, so it can't name the
-`&Scope`'s lifetime: returning the scope or a `Handle` from the closure
-fails with "lifetime may not live long enough". `Scope::new` outside
-the crate is E0624, which a doctest checks.
+outliving its VM, nor an outer scope rooting a value while an inner
+one is open (the inner one's drop then cuts that root, and its slot
+goes to the next value rooted), nor the VM being replaced under it (its
+handles then read the other VM's slots). The crate's code keeps from
+all three by its discipline (a scope is a local of the block that roots
+in it, the VM a native's `&mut Vm` left in place); code outside the
+crate can't reach `Scope` at all.
 
 **`Rootable`: rooting a whole record.** A generic associated type maps
 each shape of result to its rooted form:
@@ -207,7 +200,7 @@ pub struct Gc<'a> {
 }
 
 impl Vm {
-    pub fn mu(&mut self) -> Mu<'_> { … }
+    pub(crate) fn mu(&mut self) -> Mu<'_> { … }
 }
 impl<'a> Mu<'a> {
     pub fn new_array(&self) -> Gc<'a> { … }
@@ -263,8 +256,7 @@ the calls in between are the VM's own and not `Mu`'s.
 - a `Handle` isn't used after its `Scope`'s roots are popped (E0597);
 - a native's arguments are rooted (E0308 otherwise; `Args::rooted` is
   `unsafe`, with its contract);
-- outside the crate, a `Scope` doesn't outlive its call (E0624, and
-  the closure's lifetime).
+- code outside the crate reaches none of it (E0603, E0624: see below).
 
 It can't see why a `take()` or `.raw()` is safe, nor values that never
 came out of a branded call. Those are what the rest of this page, the
@@ -528,6 +520,41 @@ The element is rooted across the callback now, not counting on that.
 A value taken and then rooted later ("rooted below") stays a `take()`:
 after its root, its raw uses are safe for another reason, which `Raw`
 can't see.
+
+## Only the crate's
+
+The module is private, and the VM's branded entries (`vm.mu()`,
+`get_b`, `get_keyed_b`, `to_object_b`, `to_string_b`, `length_of_b`,
+`call_b`, …) are `pub(crate)`. They take raw `Value`s, and only the
+crate's code can vouch for one: that it is a cell of this VM, still
+alive. Until 2026-12-08 the module was public, as was a
+`Scope::with(vm, |vm, s| …)` for code outside the crate, and safe code
+there could:
+
+- give back a value kept past a collection that freed its cell
+  (`vm.get_b(local.value(), "k")` read freed memory), or root another
+  VM's cell in a scope (that VM's collector then marked it in the
+  other's metadata): what the host API's stamped `Local`s refuse
+  (`Vm::host_value`, `Vm::check_own`);
+- root in an outer scope while an inner one was open: the inner one's
+  drop cut that root, and the next value rooted took its slot, the
+  first handle then reading the second's value, or past the end of
+  `vm.handles`;
+- replace `*vm` in the closure, the scope's handles then reading the new
+  VM's slots;
+- run `vm.to_string_b(object)` between runs, where `ToPrimitive` went
+  through `interp::current_vm`, null there.
+
+The host's API is `Local` (checked at each entry) and `vm.with_handles`
+(`src/handles.rs`), whose scopes carry an invariant lifetime each, so a
+value of one scope isn't of another's type, and give no `&mut Vm`. The
+doctests of `src/brand.rs` check that each of the entries above is out
+of reach.
+
+The borrow errors this page shows (E0499, E0597, E0308, a handle
+leaving its scope) were doctests of `src/brand.rs` while it was
+public. A doctest is code outside the crate, so it can no longer reach
+the types: the examples here are what is left of those tests.
 
 ## What the compiler doesn't check
 

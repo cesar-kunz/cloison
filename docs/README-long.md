@@ -247,6 +247,11 @@ Which to use:
 A thrown value is a `ScopedLocal` too (`e.thrown()`). The host can't
 register native callbacks yet.
 
+The engine's own rooting types, its natives' (`Fresh`, `Scope`,
+`Handle`: [gc-branding.md](gc-branding.md)), aren't the host's: they
+take raw values, which only the engine's code can vouch for (a cell of
+this VM, still alive), so they are private to the crate.
+
 ## Testing
 
 The differential tests run each program in four engine configurations

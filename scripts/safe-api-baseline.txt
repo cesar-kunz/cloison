@@ -1,0 +1,61 @@
+# Safe functions code outside the crate can reach that have an `unsafe`
+# block, take a raw pointer or a value, or are made by a macro, each
+# with why it is sound for any input safe code can give
+# (scripts/safe-api.py checks the list). Format: <path> -- <reason>
+<(bool, value::Value) as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+<(value::Value, f64) as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+<(value::Value, value::Value) as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+<(vm::Key, props::Desc) as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+<brand::Scope as Drop>::drop -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+<props::Desc as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+<value::Value as Debug>::fmt -- prints the bits and the number tag: no cell is read
+<value::Value as brand::Rootable>::root_in -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+<vm::Error as Display>::fmt -- prints the message (field 0) only
+<vm::Error as PartialEq>::eq -- compares the messages and the values' bits: no cell is read
+brand::Fresh<'a, (value::Value, value::Value)>::split -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+brand::Handle<'_>::set -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+brand::Handle<'_>::v -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+brand::Scope::root -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+brand::Scope::roots -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+bytecode::Op::name -- made by `define_ops!` (src/bytecode.rs): a `match` giving a string, no `unsafe` in the macro
+bytecode::Op::operands -- made by `define_ops!` (src/bytecode.rs): a `match` giving a static slice, no `unsafe` in the macro
+interp::Frame::new -- copies the values into a `Vec`; only the `unsafe` `interp::run_frame` reads them as cells
+jit::JitFunction::bound_direct_calls -- reads its own call sites' cells: the function is !Sync and nothing else writes them while it is borrowed
+js::ast::Arena<T>::alloc -- the reference is into a chunk never grown past its capacity nor dropped before the arena, and borrows the arena
+layout::Published<T>::acquire -- an atomic load of its own word
+layout::Published<T>::get -- a plain read of its own word: !Sync, its stores are crate-private, and the crate's marker reads it atomically
+layout::Published<T>::load -- an atomic load of its own word
+layout::Racy<T>::acquire -- an atomic load of its own word
+layout::Racy<T>::get -- a plain read of its own word: !Sync, its stores are crate-private, and the crate's marker reads it atomically
+layout::Racy<T>::load -- an atomic load of its own word
+object::as_object -- casts the bits to a pointer; dereferencing it takes `unsafe`
+value::NumberTag::both_int32 -- bit tests and arithmetic on the value's bits: no cell is read
+value::NumberTag::decode_f64 -- bit tests and arithmetic on the value's bits: no cell is read
+value::NumberTag::is_double -- bit tests and arithmetic on the value's bits: no cell is read
+value::NumberTag::is_int32 -- bit tests and arithmetic on the value's bits: no cell is read
+value::NumberTag::rebox -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::as_f64_unchecked -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::as_i32_unchecked -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::as_number -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::both_int32 -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::is_bool -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::is_cell -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::is_double -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::is_int32 -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::is_null -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::is_number -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::is_undefined -- bit tests and arithmetic on the value's bits: no cell is read
+value::Value::to_bits -- bit tests and arithmetic on the value's bits: no cell is read
+vm::Code::constructor -- no `Code` reaches safe code outside but through a raw pointer: some of its fields are crate-private and no safe function gives one
+vm::Code::text_units -- no `Code` reaches safe code outside but through a raw pointer: some of its fields are crate-private and no safe function gives one
+vm::Local::inline_capacity -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+vm::Vm::call_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+vm::Vm::get_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+vm::Vm::get_keyed_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+vm::Vm::length_of_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+vm::Vm::thrown -- a cell value becomes a `Local` only if it is the VM's last error, tagged as the VM handed it out (`host_error`)
+vm::Vm::to_object_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+vm::Vm::to_string_b -- handled separately: the branded host API's own review (brand::Scope, Handle, the *_b methods)
+vm::Vm::uncaught_message -- a cell value is read only if it is the VM's last error, tagged as the VM handed it out (`host_error`)
+vm::Vm::weak_entry_count -- reads the VM's own weak tables, live cells the VM alone keeps the list of
+vm::release_freed -- `malloc_trim(0)` has no precondition

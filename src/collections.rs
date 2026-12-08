@@ -213,6 +213,10 @@ fn to_index(vm: &mut Vm, v: Value) -> Result<usize> {
 
 /// SameValueZero: SameValue, but the zeros are equal.
 pub(crate) fn same_value_zero(a: Value, b: Value) -> bool {
+    // (The same bits: the same value. A lookup's usual find.)
+    if a == b {
+        return true;
+    }
     if let (Some(x), Some(y)) = (a.as_number(), b.as_number()) {
         return x == y || x.is_nan() && y.is_nan();
     }
@@ -244,7 +248,9 @@ const NONE: i32 = -1;
 /// address: evacuation pins the cells collections hash so, see
 /// [`address_keys`], and no other collection moves a cell).
 fn hash(k: Value) -> u32 {
-    let bits = if let Some(f) = k.as_number() {
+    let bits = if k.is_int32() {
+        k.as_i32_unchecked() as u32 as u64
+    } else if let Some(f) = k.as_number() {
         if f.is_nan() {
             f64::NAN.to_bits()
         } else if f == f as i32 as f64 {
@@ -253,13 +259,32 @@ fn hash(k: Value) -> u32 {
             f.to_bits()
         }
     } else if let Some(u) = string_units(k) {
-        u.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
+        hash_units(u)
     } else if crate::bigint::is_bigint(k) {
         crate::bigint::hash(k) as u64
     } else {
         k.to_bits()
     };
     (bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32
+}
+
+/// A string's hash, by its units read four at a time (a unit at a time,
+/// FNV-1a, was half of a `has` of a 17-unit string: 3 instructions a
+/// unit), its length mixed in (for units of 0 past the last four), the
+/// result mixed so that every bit of it counts in the bucket [`hash`]
+/// takes from its high half.
+fn hash_units(u: &[u16]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let word = |w: &[u16]| w.iter().rev().fold(0u64, |x, &c| x << 16 | c as u64);
+    let mut h = u.len() as u64;
+    let (chunks, rest) = u.as_chunks::<4>();
+    for w in chunks {
+        h = (h.rotate_left(23) ^ word(w)).wrapping_mul(K);
+    }
+    if !rest.is_empty() {
+        h = (h.rotate_left(23) ^ word(rest)).wrapping_mul(K);
+    }
+    h ^ h >> 32
 }
 
 /// Whether `k` is hashed by its address (see [`hash`]): a cell that isn't
@@ -380,20 +405,49 @@ fn new_index_raw(vm: &mut Vm, e: Obj, s: usize, n: usize) -> Result<Value> {
 }
 
 /// The position of `key`'s entry in collection `o`, if it has one.
+///
+/// (Over the entries' and the index's elements as slices, each checked
+/// to be an array once, not at each of `slot`'s reads: a `has` of an
+/// int32 key took 240 instructions, half of them here.)
 fn find(o: Obj, key: Value) -> Option<usize> {
-    let (e, s) = (entries(o), stride(o));
-    let ix = Obj::of(slot(e, INDEX));
-    let n = int(ix, 0) as usize;
-    let mut j = int(ix, 1 + (hash(key) as usize & (n - 1)));
+    // SAFETY: what follows only reads the arrays and hashes the key: it
+    // changes no array, allocates nothing and runs no JS.
+    let (e, ix) = unsafe {
+        let e = values(entries(o));
+        (e, values(Obj::of(e[INDEX])))
+    };
+    let s = stride(o);
+    let n = ix[0].as_i32_unchecked() as usize;
+    let mut j = ix[1 + (hash(key) as usize & (n - 1))].as_i32_unchecked();
     while j != NONE {
         let at = BASE + j as usize * s;
-        let k = slot(e, at);
-        if k != Value::EMPTY && same_value_zero(k, key) {
+        let k = e[at];
+        if k == key || k != Value::EMPTY && same_value_zero(k, key) {
             return Some(at);
         }
-        j = int(ix, 1 + n + j as usize);
+        j = ix[1 + n + j as usize].as_i32_unchecked();
     }
     None
+}
+
+/// The elements of entries array (or index) `e`, which must be an array
+/// (it panics otherwise, as [`slot`]).
+///
+/// # Safety
+///
+/// The slice is bound to no borrow: while it is used, no array may be
+/// changed (`set_elems_len`, a store, growth), nothing may allocate or
+/// collect, and no JS may run.
+unsafe fn values<'a>(e: Obj) -> &'a [Value] {
+    assert!(e.class() == Class::Array, "entries not an array");
+    let n = e.elems_len() as usize;
+    if n == 0 {
+        return &[];
+    }
+    debug_assert!(n <= crate::raw::values_cap(e.elems()).unwrap_or(0), "entries past the elements");
+    // SAFETY: an array's elements are values, `elems_len` of them within
+    // its capacity (`set_elems_len` asks it).
+    unsafe { std::slice::from_raw_parts(e.elems(), n) }
 }
 
 /// The entries collection `o` has.

@@ -3994,6 +3994,39 @@ fn exact_transition(s: u64, name: Atom) -> Option<Prop> {
     })
 }
 
+/// Whether a load of `name` by objects of shape `s`, cached under an
+/// older prototype epoch as found in prototype `holder` at slot location
+/// `loc` (or nowhere: `Vm::missing_holder`), still finds it there: what
+/// the interpreter would cache now (`Vm::get_named_miss`). No prototype
+/// a proxy, nor the receivers' shape a dictionary's (whose properties
+/// change in place), nor an object on the way, the holder included, one
+/// that may answer for `name` without a slot (an array's `length`, a
+/// function's `name`, a typed array's `NaN`: `Vm::may_answer_slotless`),
+/// which the interpreter never caches: one may have been put on the
+/// chain since.
+fn proto_load_holds(s: u64, name: Atom, holder: *mut Object, loc: i32) -> bool {
+    use crate::object::ACCESSOR;
+    let vm = unsafe { &*crate::interp::current_vm() };
+    let shape = (s as *const Shape).live();
+    if shape.dictionary || vm.proxy_protos || shape.lookup(name).is_some() || vm.may_answer_slotless(shape.class, name)
+    {
+        return false;
+    }
+    let mut p = shape.proto;
+    while p.is_cell() {
+        let o = Obj::of(p);
+        let ps = o.shape().live();
+        if vm.may_answer_slotless(ps.class, name) {
+            return false;
+        }
+        if let Some(k) = ps.lookup(name) {
+            return o.ptr() == holder && ps.attrs()[k as usize] & ACCESSOR == 0 && ps.location(k) == loc;
+        }
+        p = ps.proto;
+    }
+    holder == vm.missing_holder && loc == crate::object::HEADER_BYTES as i32
+}
+
 /// A slot location (`Shape::location`) as `(out of line, byte offset)`.
 fn split_location(loc: i32) -> (bool, i32) {
     if loc >= 0 { (false, loc) } else { (true, !loc * 8) }
@@ -4011,9 +4044,10 @@ impl Feedback {
     }
 
     /// What instruction `insn`'s inline cache says, for the stencil, under
-    /// prototype epoch `epoch`. A prototype load cached under another epoch
-    /// says nothing: its holder may be shadowed now, and the interpreter
-    /// hasn't re-run the access to find out.
+    /// prototype epoch `epoch`. A prototype load or a transition cached
+    /// under another epoch is looked up again: its holder may be shadowed
+    /// now, a setter added on the way, and the interpreter hasn't re-run
+    /// the access to find out (see [`Feedback::way`]).
     fn prop(&self, insn: &Insn, epoch: u32, polys: &mut Vec<Cases>) -> Prop {
         if insn.bail
             || !matches!(
@@ -4127,8 +4161,22 @@ impl Feedback {
         };
         // For loads, `holder` is a prototype; for stores, the field's type.
         let holder = ic.holder;
+        // A way cached under an older prototype epoch: unless what it
+        // says still holds, looked up again now. MathJax sets attributes
+        // into objects other objects inherit from, which moves the epoch
+        // at nearly every call of its base class constructors: their
+        // prototype loads and transitions, each cached a moment before,
+        // compiled to exits, each costing a compilation.
+        let stale = || {
+            ic.epoch != epoch
+                && match insn.op {
+                    Op::GetNamed => !proto_load_holds(shape, name, holder, ic.loc),
+                    _ => !matches!(exact_transition(shape, name),
+                        Some(Prop::Transition { new_shape, .. }) if new_shape == ic.new_shape as u64),
+                }
+        };
         match insn.op {
-            Op::GetNamed if !holder.is_null() && ic.epoch != epoch => Prop::None,
+            Op::GetNamed if !holder.is_null() && stale() => Prop::None,
             Op::GetNamed if !holder.is_null() => {
                 rely_on_protos_of(shape);
                 Prop::Proto {
@@ -4139,7 +4187,7 @@ impl Feedback {
             }
             // (A setter or a read-only property may be on the prototype
             // chain since: see `Ic`.)
-            Op::SetNamed if !ic.new_shape.is_null() && ic.epoch != epoch => Prop::None,
+            Op::SetNamed if !ic.new_shape.is_null() && stale() => Prop::None,
             // (No setter nor read-only property on the way.)
             Op::SetNamed if !ic.new_shape.is_null() => {
                 rely_on_protos_of(shape);

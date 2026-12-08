@@ -43,6 +43,21 @@
 //! Compiled code allocates too, bumping `ptr` while it stays within `end`
 //! and writing the metadata byte of the new cell: they come first, in that
 //! order (see [`Heap::bump`]).
+//!
+//! Code outside the crate gets the sizes and the side tables' addresses,
+//! not what writes there: a card mark stores at the card of any address
+//! it is given, which safe code could point at memory it doesn't own.
+//!
+//! ```compile_fail,E0603
+//! let text = vec![b'a'; 8];
+//! cloison::heap::card_mark(&text[5] as *const u8);
+//! ```
+//!
+//! Nor a heap to scan or verify alone: a VM's is its own.
+//!
+//! ```compile_fail,E0603
+//! let heap = cloison::heap::Heap::new();
+//! ```
 
 use crate::object::{Class, HEADER_BYTES, Object, Shape, object_header};
 use crate::value::Value;
@@ -50,10 +65,11 @@ use crate::value::Value;
 // What compiled code knows of the heap is defined with the other layouts
 // it shares: the granule, card and large-cell sizes, the metadata bytes,
 // the side tables' place, the address space of a heap.
-pub use crate::layout::{
-    CARD, COLOR, EVAC, GRANULE, LARGE, SIDE, SLICE, VALUES, YOUNG, card, card_mark, color_byte, meta,
-};
-pub(crate) use crate::layout::{meta_clear, meta_load, meta_store, meta_word};
+pub use crate::layout::{CARD, COLOR, EVAC, GRANULE, LARGE, SIDE, SLICE, VALUES, YOUNG, card, color_byte, meta};
+// (A card mark stores at the address it computes: crate-private, as the
+// barriers that call it, so that safe code outside can't make it write
+// anywhere: see the module's doctests.)
+pub(crate) use crate::layout::{card_mark, meta_clear, meta_load, meta_store, meta_word};
 /// Block size: allocation's unit of memory.
 pub const BLOCK: usize = 32 << 10;
 const GRANULES_PER_BLOCK: usize = BLOCK / GRANULE;
@@ -294,7 +310,7 @@ pub(crate) unsafe fn publish_young<T: crate::layout::Word>(host: *const u8, a: &
 crate::layout::same_layout!(Heap, crate::layout::HeapPtrs: ptr, end);
 
 #[repr(C)]
-pub struct Heap {
+pub(crate) struct Heap {
     // Read by compiled code (`Heap::bump`, `layout::HeapPtrs`): keep first,
     // in this order.
     // gc: rust (the allocation buffer's bounds)
@@ -398,7 +414,7 @@ impl Drop for Heap {
 /// A slice of the space reserved for a heap ([`Heap::with_slice`]):
 /// one taken where a failure can be thrown, the heap made elsewhere (an
 /// agent's, on its thread). Dropped unused, it is free again.
-pub struct Slice(usize);
+pub(crate) struct Slice(usize);
 
 impl Drop for Slice {
     fn drop(&mut self) {
@@ -407,7 +423,7 @@ impl Drop for Slice {
 }
 
 /// A slice for a heap, or `None` if [`HEAPS`] are alive.
-pub fn reserve() -> Option<Slice> {
+pub(crate) fn reserve() -> Option<Slice> {
     space().free.lock().unwrap().pop().map(Slice)
 }
 

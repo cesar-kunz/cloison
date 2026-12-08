@@ -40,6 +40,39 @@
 //!
 //! Every object has the external bit set: the internal heap of
 //! `docs/object-model.md` is not there. The heap is `crate::heap`.
+//!
+//! Shapes, their slots and their fields' cells are the VM's own, and
+//! crate-private: their constructors take the cells' addresses on trust
+//! (a VM's `CellSlab`'s), which safe code outside could make up.
+//!
+//! ```compile_fail,E0603
+//! use cloison::object::{Atom, FieldCell, Slots};
+//! let s = Slots::new(&[Atom(1)], &[0], &[std::ptr::null::<FieldCell>()]);
+//! ```
+//!
+//! ```compile_fail,E0603
+//! let t = cloison::object::Slots::empty().with(cloison::object::Atom(1), 0, std::ptr::null());
+//! ```
+//!
+//! ```compile_fail,E0603
+//! let mut cells = cloison::object::CellSlab::default();
+//! let c = cells.alloc();
+//! ```
+//!
+//! An object's header words are read outside, not written: the
+//! collector follows them.
+//!
+//! ```compile_fail,E0624
+//! fn repoint(o: &cloison::object::Object) {
+//!     o.props.set(std::ptr::null_mut());
+//! }
+//! ```
+//!
+//! ```compile_fail,E0624
+//! fn repoint(o: &cloison::object::Object) {
+//!     o.code.publish(std::ptr::null());
+//! }
+//! ```
 
 use crate::raw::{Live, ObjectPtr};
 use std::cell::{Cell, RefCell};
@@ -324,7 +357,7 @@ pub(crate) fn is_error(o: *mut Object) -> bool {
 pub struct Object {
     /// Read concurrently by the marker thread: changed only through
     /// [`set_shape`] (see "The header word" at `layout::Header`).
-    pub shape: crate::layout::Racy<*const Shape>,
+    pub(crate) shape: crate::layout::Racy<*const Shape>,
     pub class: Class,
     pub flags: u8,
     /// A typed array's element type (see [`TypedKind`]); for any other
@@ -356,7 +389,7 @@ crate::layout::same_layout!(Object, crate::layout::Header:
 /// A new object's header, as words: `shape`, external, its in-object
 /// capacity the shape's, no elements, nothing out of line. (A class's
 /// words after it, `code` and `aux`, are the allocator's to zero.)
-pub fn object_header(shape: &Shape) -> [u64; crate::layout::HEADER_WORDS] {
+pub(crate) fn object_header(shape: &Shape) -> [u64; crate::layout::HEADER_WORDS] {
     let cap = shape.capacity.get();
     let cap = u16::try_from(cap).expect("in-object capacity above 65535");
     assert!(cap == 0 || shape.class != Class::TypedArray, "a typed array with in-object slots");
@@ -533,7 +566,7 @@ impl Object {
 /// through `Vm::store_field`: inline caches cache stores to the global
 /// object's and functions' constant fields only once they are mutable, and
 /// caching any other store makes the field mutable first.
-pub struct FieldCell {
+pub(crate) struct FieldCell {
     ty: Cell<FieldType>,
     mutable: Cell<bool>,
     folded: Cell<bool>,
@@ -639,7 +672,7 @@ impl Default for FieldCell {
 /// (`jit::Ty::Ext`): transitions only append slots, so `s`'s own
 /// properties are where `s` has them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FieldType {
+pub(crate) enum FieldType {
     /// Nothing stored yet.
     None,
     Int,
@@ -754,7 +787,7 @@ impl<T> Transitions<T> {
 /// A hidden class. `repr(C)`: compiled code reads its first fields
 /// (`layout::ShapeHead`, checked against them below).
 #[repr(C)]
-pub struct Shape {
+pub(crate) struct Shape {
     /// [`Shape::elems`] encoded for store checks ([`FieldType::encode`]);
     /// an array that has no elements' type yet has `NO_ELEMENTS`, which no
     /// value fits, so its first store moves it to a typed shape.
@@ -867,7 +900,7 @@ const SLAB_CELLS: usize = 512;
 /// on its own, and found unused by a walk of them all: del.js's million a
 /// collection took 4.8 s of its 7.5 s of pauses.)
 #[derive(Default)]
-pub struct CellSlab {
+pub(crate) struct CellSlab {
     chunks: Vec<*mut FieldCell>,
     free: Vec<*mut FieldCell>,
     /// The latest chunk's cells not used yet.
@@ -913,11 +946,6 @@ impl CellSlab {
     pub fn len(&self) -> usize {
         self.live
     }
-
-    /// No cell in use.
-    pub fn is_empty(&self) -> bool {
-        self.live == 0
-    }
 }
 
 impl Drop for CellSlab {
@@ -947,7 +975,7 @@ pub(crate) fn cells_left_unused(drop: impl FnOnce()) -> Vec<*const FieldCell> {
 /// made, rather than to the allocator. (Sass's 4.4M shapes that die, each
 /// freed to `malloc` on its own, cost its collections' pauses twice as
 /// long: cold memory, and `malloc_consolidate`.)
-pub struct ShapeBox(std::ptr::NonNull<Shape>);
+pub(crate) struct ShapeBox(std::ptr::NonNull<Shape>);
 
 /// Shapes per chunk of [`SHAPE_SLAB`].
 const SLAB_SHAPES: usize = 256;
@@ -963,7 +991,7 @@ struct ShapeSlot {
 /// Each thread's chunks of shapes (never returned to the allocator till
 /// the thread ends) and their free slots.
 #[derive(Default)]
-pub struct ShapeSlab {
+pub(crate) struct ShapeSlab {
     chunks: Vec<*mut ShapeSlot>,
     /// Their addresses, in order.
     sorted: Vec<usize>,
@@ -1192,7 +1220,7 @@ crate::layout::same_layout!(Shape, crate::layout::ShapeHead: elems_code, family,
 /// Append-only and within a capacity fixed when made: what a prefix holds
 /// never moves or changes, so its slices stay valid while the table grows
 /// past them; a full table is copied, twice as large.
-pub struct SlotTable {
+pub(crate) struct SlotTable {
     /// The property in each slot.
     keys: *mut Atom,
     /// Each slot's attributes ([`READ_ONLY`], [`DONT_ENUM`], [`DONT_DELETE`],
@@ -1300,9 +1328,11 @@ impl Drop for SlotTable {
     }
 }
 
-/// A shape's slots: the first `len` of a [`SlotTable`].
+/// A shape's slots: the first `len` of a [`SlotTable`]. The field cells
+/// they are made with must be live cells of the VM's `CellSlab`: each
+/// counts the tables that have it, through its pointer.
 #[derive(Clone)]
-pub struct Slots {
+pub(crate) struct Slots {
     table: std::rc::Rc<SlotTable>,
     len: u32,
     /// The slots buried, of a dictionary shape's (see `bury`): none of any
@@ -1426,10 +1456,6 @@ impl Slots {
         t.index.borrow_mut().clear();
         t.indexed.set(0);
         t.scanned.set(0);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     pub fn keys(&self) -> &[Atom] {

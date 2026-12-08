@@ -145,7 +145,7 @@ pub type NativeFn = fn(&mut Vm, Value, crate::brand::Args<'_>) -> Result<Value>;
 /// [`Code::ic_names`], as only misses need it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct Ic {
+pub(crate) struct Ic {
     pub shape: *const Shape,
     pub holder: *mut Object,
     pub new_shape: *const Shape,
@@ -554,7 +554,7 @@ pub struct Code {
     /// constructed object outgrows it, with a new root.
     pub ctor_capacity: Cell<u32>,
     // gc: kept free_zombies
-    pub ctor_shape: Cell<*const Shape>,
+    pub(crate) ctor_shape: Cell<*const Shape>,
     pub ctor_settled: Cell<bool>,
     /// The shape of the objects `new` has given, once constructed: null if
     /// none yet, [`MANY_SHAPES`] if not always the same. Compiled code
@@ -643,7 +643,7 @@ impl Code {
 
     /// The inline-cache slot `i` (its way 0, the others following), and
     /// the name it looks up.
-    pub fn ic(&self, i: u32) -> (*mut Ic, Atom) {
+    pub(crate) fn ic(&self, i: u32) -> (*mut Ic, Atom) {
         (self.ics()[i as usize].get().cast(), self.ic_names[i as usize])
     }
 
@@ -655,7 +655,7 @@ impl Code {
     }
 
     /// Its inline caches, made (empty) the first time.
-    pub fn ics(&self) -> &[UnsafeCell<[Ic; IC_WAYS]>] {
+    pub(crate) fn ics(&self) -> &[UnsafeCell<[Ic; IC_WAYS]>] {
         self.ics_cell().get_or_init(|| {
             crate::gc::code_bytes(self.ic_names.len() * size_of::<[Ic; IC_WAYS]>());
             (0..self.ic_names.len()).map(|_| UnsafeCell::new([Ic::EMPTY; IC_WAYS])).collect()
@@ -1950,7 +1950,7 @@ impl Vm {
 
     /// A VM on `heap`.
     #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
-    pub fn with_heap(heap: Heap) -> Vm {
+    pub(crate) fn with_heap(heap: Heap) -> Vm {
         // Zeroed, so fresh pages from the kernel, touched only as frames
         // reach them (a frame sets its registers when pushed); filling it
         // faulted in all 2 MiB at startup.

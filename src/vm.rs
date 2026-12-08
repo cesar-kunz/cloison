@@ -1136,7 +1136,7 @@ pub struct Vm {
     /// An object whose one slot always holds `undefined`: a cached miss
     /// (a property found nowhere on the chain) is a prototype load from it.
     // gc: root named_roots, named_root_slots
-    missing_holder: *mut Object,
+    pub(crate) missing_holder: *mut Object,
     // gc: kept fixed_shapes
     pub(crate) string_shape: *const Shape,
     /// String constants by contents, so equal literals are one string,
@@ -4792,6 +4792,19 @@ impl Vm {
             self.typed_length_unusual = true;
             self.bump_code_epoch();
         }
+    }
+
+    /// Whether an object of class `class` on a chain may answer for
+    /// `name` without a slot its shape has, which `get_named_miss` never
+    /// caches: a slotless `length` or `name` ([`Vm::virtual_own`]), or a
+    /// typed array's canonical numeric name ([`Vm::typed_holder`]). By
+    /// class alone, so a superset of what those answer (a function whose
+    /// `name` was deleted, a name only looking numeric).
+    pub(crate) fn may_answer_slotless(&self, class: Class, name: Atom) -> bool {
+        (name == self.a_length && matches!(class, Class::Array | Class::String))
+            || (name == self.a_length || name == self.a_name)
+                && matches!(class, Class::Function | Class::Native | Class::Wrapper)
+            || class == Class::TypedArray && self.maybe_numeric(name)
     }
 
     /// `o`'s own slotless `length` or `name` (see `virtual_get`).

@@ -4666,6 +4666,41 @@ s;";
 }
 
 #[test]
+fn caches_from_before_a_prototype_epoch_still_compile() {
+    // `init` makes an object another inherits from and gives it a
+    // property, as MathJax's attributes do: the prototype epoch moves at
+    // each call, after `init`'s prototype loads and transitions were
+    // cached. Looked up again when lowering, they still hold: compiled,
+    // not exits (each access left twice before it was given up, each
+    // exit a compilation).
+    let src = "function Node() {}
+Node.prototype.scale = 3;
+Node.prototype.tag = 'node';
+var defaults = {};
+function init(o, i) {
+  o.f = i & 15;
+  o.g = o.scale * o.f;
+  o.h = o.tag.length;
+  var inherited = Object.create(defaults);
+  var attrs = Object.create(inherited);
+  inherited['a' + (i & 7)] = i;
+  o.a = attrs;
+}
+var nodes = [];
+for (var i = 0; i < 20000; i++) nodes.push(new Node());
+nodes.forEach(init);
+var s = 0;
+for (var i = 0; i < nodes.length; i++) s = (s + nodes[i].g + nodes[i].h + nodes[i].a['a' + (i & 7)]) | 0;
+s;";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), "200520000");
+    let st = vm.jit_stats("init").expect("init compiled");
+    // (2 here; 9 when its loads and stores each left twice.)
+    assert!(st.compiles <= 4, "{st:?}");
+}
+
+#[test]
 fn a_call_that_had_not_run_is_compiled_once_it_has() {
     // `f`'s loop compiles before its call has run: the call is left to the
     // interpreter, and then compiled, not left at every call of `f`.

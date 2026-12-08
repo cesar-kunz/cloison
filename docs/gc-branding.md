@@ -253,7 +253,8 @@ the calls in between are the VM's own and not `Mu`'s.
 
 - a `Fresh` or `Gc` isn't held across a call on the VM, because two
   live borrows of `vm` don't compile (E0499);
-- a `Handle` isn't used after its `Scope`'s roots are popped (E0597);
+- a `Handle` isn't used after its `Scope`'s roots are popped (E0521:
+  it can't leave the call that opened its scope);
 - a native's arguments are rooted (E0308 otherwise; `Args::rooted` is
   `unsafe`, with its contract);
 - code outside the crate reaches none of it (E0603, E0624: see below).
@@ -551,10 +552,18 @@ value of one scope isn't of another's type, and give no `&mut Vm`. The
 doctests of `src/brand.rs` check that each of the entries above is out
 of reach.
 
-The borrow errors this page shows (E0499, E0597, E0308, a handle
-leaving its scope) were doctests of `src/brand.rs` while it was
-public. A doctest is code outside the crate, so it can no longer reach
-the types: the examples here are what is left of those tests.
+The borrow errors this page shows (E0499, E0308, a handle leaving its
+scope) are doctests of `src/brand.rs`, which are code outside the
+crate: they are compiled with the `__unsound-brand-doctests` cargo
+feature, which makes the module and those entries public again (with a
+`Scope::with(vm, |vm, s| …)` for a scope), for the tests only. The
+feature is unsound for any other use, and since any crate in the graph
+could enable it (cargo unifies features), the build also wants
+`CLOISON_BRAND_DOCTESTS=1` in its environment, and fails without it
+(build.rs). CI runs them with both
+(`CLOISON_BRAND_DOCTESTS=1 cargo test --release --doc --features
+__unsound-brand-doctests`). Without them, the doctests check that the
+module is out of reach instead.
 
 ## What the compiler doesn't check
 

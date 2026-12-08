@@ -18,6 +18,13 @@ intl = ["dep:icu_collator", "dep:icu_locale_core", "dep:icu_provider", "dep:icu_
 # point that may collect passed since it was taken; a `brand::Mu`, that
 # none passes in its work. Off by default: it deepens recursive frames.
 gc-check = []
+# For the tests only: `brand` public, for its doctests of the borrow
+# rules (code outside the crate breaking them must not compile). Unsound
+# for any other use: its entries take raw values none of its checks see.
+# Enabling it is not enough, since any crate in the graph could (cargo
+# unifies features): the build also wants `CLOISON_BRAND_DOCTESTS=1` in
+# its environment, and fails without it (see build.rs).
+__unsound-brand-doctests = []
 
 [dependencies]
 libc = "0.2"

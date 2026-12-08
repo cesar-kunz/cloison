@@ -41,6 +41,10 @@ const STORES_BEFORE_EXIT: &[(&str, &str)] = &[
     // every native call sets it, the interpreter's redo too.
     ("call_leaf2_m", "stores the VM's callee, which every native call sets"),
     ("call_leaf_this_m", "stores the VM's callee, which every native call sets"),
+    // Its runtime call may also have run the native before leaving (the
+    // code's epoch moved): the interpreter's redo changes nothing more
+    // (`Code::alloc_this`).
+    ("call_alloc_this_m", "stores the VM's callee, which every native call sets"),
 ];
 
 /// Whether stencil `name` may store before an exit: one of

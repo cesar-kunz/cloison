@@ -1789,6 +1789,7 @@ fn runtime_function(name: &str) -> usize {
         "cloison_rt_leaf" => cloison_rt_leaf as *const () as usize,
         "cloison_rt_leaf2" => cloison_rt_leaf2 as *const () as usize,
         "cloison_rt_leaf_this" => cloison_rt_leaf_this as *const () as usize,
+        "cloison_rt_alloc_this" => cloison_rt_alloc_this as *const () as usize,
         "cloison_rt_mod" => cloison_rt_mod as *const () as usize,
         "cloison_rt_instance_of" => cloison_rt_instance_of as *const () as usize,
         "cloison_rt_get_keyed" => cloison_rt_get_keyed as *const () as usize,
@@ -3015,7 +3016,9 @@ struct Insn {
     /// argument (13), called directly (see `Prop::Leaf`), a `Call` or a
     /// `CallUndefined` (`isNaN(x)`); of two (14: `Math.atan2`); one of a
     /// receiver and an argument (15, `Code::leaf_this`: `Map.prototype.
-    /// has`, `codePointAt`); `Math.imul` (16).
+    /// has`, `codePointAt`); `Math.imul` (16); one of a receiver and at
+    /// most one argument that may allocate (17, `Code::alloc_this`:
+    /// `Set.prototype.add`, `trim`), its argument `undefined` if none.
     native: u8,
     /// For a `push` (`native` 1): onto an array this code made, not a
     /// call in the program. An array literal's element (`PushLiteral`,
@@ -3106,7 +3109,7 @@ impl Insn {
     /// frame's `arguments`
     /// made from an array.
     fn takes_acc(&self) -> bool {
-        matches!(self.native, 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12..=16) || self.store_check
+        matches!(self.native, 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12..=17) || self.store_check
     }
 
     fn reads_reg(&self) -> bool {
@@ -4976,7 +4979,7 @@ struct Soft {
 /// for `push` and `pop`).
 fn slot_reg(insn: &Insn, sel: &Sel, homes: &[Home]) -> u8 {
     let own = match insn.native {
-        1 | 2 | 4 | 15 => insn.reg2,
+        1 | 2 | 4 | 15 | 17 => insn.reg2,
         // `Math.pow`'s base, `Math.max`'s and `min`'s first.
         7..=9 | 14 | 16 => insn.reg2 + 1,
         _ => insn.reg,
@@ -5417,11 +5420,16 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
         // A leaf native of two arguments, or of a receiver and one: the
         // first (or the receiver) in memory, the other boxed in `acc`; the
         // function stored as the VM's callee (`call_leaf2`).
-        _ if insn.native == 14 || insn.native == 15 => {
+        // (Or of a receiver and at most one, allocating: `call_alloc_this`.)
+        _ if matches!(insn.native, 14 | 15 | 17) => {
             out.acc = Any;
             let Some(&Prop::Leaf { func }) = spec.props.get(i) else { unreachable!("a leaf call without its native") };
             let callee = unsafe { &raw mut (*crate::interp::current_vm()).callee } as u64;
-            let base = if insn.native == 14 { "call_leaf2" } else { "call_leaf_this" };
+            let base = match insn.native {
+                14 => "call_leaf2",
+                15 => "call_leaf_this",
+                _ => "call_alloc_this",
+            };
             return Sel { ops: Some((0, func, callee)), ..Sel::new(base, "", out) };
         }
         // `Math.imul`: the first in memory, the second boxed in `acc`; an
@@ -8747,7 +8755,7 @@ fn stencil_for(
             }
         }
         // The first (or the receiver), from memory; the second boxed.
-        ("call_leaf2" | "call_leaf_this" | "math_imul", _) => {
+        ("call_leaf2" | "call_leaf_this" | "call_alloc_this" | "math_imul", _) => {
             let x = slot_reg(insn, sel, homes);
             pre.extend(spill_piece(homes.get(x as usize).copied().unwrap_or(Home::Mem), x));
             box_acc(&mut pre);
@@ -16305,6 +16313,9 @@ impl Lowering<'_> {
                     // `codePointAt`).
                     (f, 2) if leaf_native(f, realm) => 14,
                     (f, 1) if leaf_this_native(f, realm) => 15,
+                    // A receiver and at most one argument, allocating
+                    // (`Set.prototype.add`, `trim`, `toLowerCase`).
+                    (f, n @ (0 | 1)) if alloc_this_native(f, realm, n) => 17,
                     _ => 0,
                 };
                 let exits = self.state.callee_exits.get(&origin).copied().unwrap_or(0);
@@ -16331,12 +16342,14 @@ impl Lowering<'_> {
                     } else if self.dead_after(f.code, k, callee_reg) && self.drop_callee_load(frame, i.reg) {
                         i.exit_const = crate::object::object_value(fo).to_bits();
                     }
-                    if native != 2 && !stored {
+                    if native == 17 && i.imm == 0 {
+                        self.push(synth(Op::LdaUndefined, 0, frame, i.pc), Prop::None);
+                    } else if native != 2 && !stored {
                         self.push(synth(Op::Ldar, last_arg, frame, i.pc), Prop::None);
                     }
                     i.native = native;
                     let prop = match native {
-                        13..=15 => Prop::Leaf { func: crate::object::object_value(fo).to_bits() },
+                        13..=15 | 17 => Prop::Leaf { func: crate::object::object_value(fo).to_bits() },
                         _ => Prop::None,
                     };
                     self.push(i, prop);
@@ -21340,6 +21353,65 @@ extern "C" fn cloison_rt_leaf_this(this: Value, x: Value) -> u64 {
         // `Code::leaf_this`), so `x`, even a cell, stays where it is.
         let args = unsafe { crate::brand::Args::rooted(&args) };
         native(vm, this, args).map_or(0, |v| v.to_bits())
+    })
+}
+
+/// Whether function object `f` is a native of realm `realm` with a
+/// receiver and at most one argument that compiled code may call
+/// directly with `argc` arguments, allocating (`Code::alloc_this`,
+/// `call_alloc_this`).
+fn alloc_this_native(f: *mut crate::object::Object, realm: u32, argc: i32) -> bool {
+    if f.is_null() {
+        return false;
+    }
+    let o = Obj::of(crate::object::object_value(f));
+    if o.class() != crate::object::Class::Native {
+        return false;
+    }
+    let code = o.code().live();
+    let kind = code.alloc_this;
+    kind != 0 && (argc == 1 || kind != crate::vm::ALLOC_THIS_ARG) && code.native.is_some() && code.realm == realm
+}
+
+/// Native `vm.callee` (stored there by `call_alloc_this` stencils, its
+/// `Code::alloc_this` not 0) called with receiver `this` and argument `x`
+/// (`undefined` for none) from compiled frame `regs`, after a safepoint
+/// (it may allocate: a loop of `set.add(k)` collects as one through
+/// `cloison_rt_call` did): its result, boxed, or 0 to leave before the
+/// call where its kind doesn't admit them (converting them may run
+/// code), it fails (the interpreter throws the error), or it changed
+/// something compiled code may rely on (`Vm::code_epoch`: an elements
+/// transition of a collection's entries, say), which the call made
+/// again by the interpreter, doing nothing more (see `Code::alloc_this`),
+/// finds.
+extern "C" fn cloison_rt_alloc_this(this: Value, x: Value, regs: *mut Value) -> u64 {
+    unwinding(0, || {
+        let vm = unsafe { &mut *crate::interp::current_vm() };
+        let code = Obj::of(crate::object::object_value(vm.callee)).code().live();
+        let admitted = match code.alloc_this {
+            crate::vm::ALLOC_THIS_ANY => true,
+            crate::vm::ALLOC_THIS_STRING => crate::vm::is_string(this) && (!x.is_cell() || crate::vm::is_string(x)),
+            crate::vm::ALLOC_THIS_ARG => !x.is_cell() || crate::vm::is_string(x),
+            _ => false,
+        };
+        if !admitted {
+            return 0;
+        }
+        let native = code.native.unwrap();
+        // (`this` and `x` held in this frame, newer than the compiled
+        // code's: the collection keeps and pins them, as `rt_array_push`'s.)
+        vm.safepoint(regs);
+        let epoch = vm.code_epoch;
+        vm.constructing = false;
+        let args = [x];
+        // SAFETY: nothing collects while the native runs (it runs no JS
+        // and has no safepoint: allocation never collects), so `x` stays
+        // where it is.
+        let args = unsafe { crate::brand::Args::rooted(&args) };
+        let r = native(vm, this, args).map_or(0, |v| v.to_bits());
+        // (`code_epoch` alone: every move of `field_epoch` and of the
+        // prototypes, which `rt_set_keyed` also compares, moves it too.)
+        if vm.code_epoch != epoch { 0 } else { r }
     })
 }
 

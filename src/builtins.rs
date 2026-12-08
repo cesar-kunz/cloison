@@ -477,7 +477,7 @@ fn string_char_code_at(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     })
 }
 
-fn string_char_at(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn string_char_at(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let i = int_arg(&a, 0);
     Ok(if i >= 0.0 && (i as usize) < u.len() { vm.single_char(u[i as usize]) } else { vm.mu().new_string(&[]).v() })
@@ -490,14 +490,14 @@ fn find(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     crate::regexp::find(hay, needle, from)
 }
 
-fn string_index_of(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn string_index_of(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let needle = units(arg(&a, 0));
     let from = int_arg(&a, 1).clamp(0.0, u.len() as f64) as usize;
     Ok(Value::from_i32(find(&u, &needle, from).map_or(-1, |i| i as i32)))
 }
 
-fn string_last_index_of(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn string_last_index_of(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let needle = units(arg(&a, 0));
     let pos = match a.get(1).map(|&v| to_number(v)) {
@@ -512,7 +512,7 @@ fn string_last_index_of(_: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     Ok(Value::from_i32(r.map_or(-1, |i| i as i32)))
 }
 
-fn string_substring(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn string_substring(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let len = u.len() as f64;
     let s = int_arg(&a, 0).clamp(0.0, len) as usize;
@@ -534,7 +534,7 @@ fn string_substr(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     Ok(part(vm, this, &u, s, s + n))
 }
 
-fn string_slice(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn string_slice(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let s = relative(int_arg(&a, 0), u.len());
     let e = match a.get(1) {
@@ -544,7 +544,7 @@ fn string_slice(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     Ok(part(vm, this, &u, s, e.max(s)))
 }
 
-fn string_to_lower_case(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
+pub(crate) fn string_to_lower_case(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     if let Some(v) = ascii_case(vm, this, &u, b'A', b'a') {
         return Ok(v);
@@ -553,7 +553,7 @@ fn string_to_lower_case(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> 
     vm.try_new_string(&u)
 }
 
-fn string_to_upper_case(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
+pub(crate) fn string_to_upper_case(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     if let Some(v) = ascii_case(vm, this, &u, b'a', b'A') {
         return Ok(v);
@@ -622,20 +622,20 @@ pub(crate) fn is_space(c: u16) -> bool {
     )
 }
 
-fn string_trim(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
+pub(crate) fn string_trim(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let s = u.iter().position(|&c| !is_space(c)).unwrap_or(u.len());
     let e = u.iter().rposition(|&c| !is_space(c)).map_or(s, |e| e + 1);
     Ok(part(vm, this, &u, s, e))
 }
 
-fn string_trim_start(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
+pub(crate) fn string_trim_start(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let s = u.iter().position(|&c| !is_space(c)).unwrap_or(u.len());
     Ok(string(vm, &u[s..]))
 }
 
-fn string_trim_end(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
+pub(crate) fn string_trim_end(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let e = u.iter().rposition(|&c| !is_space(c)).map_or(0, |e| e + 1);
     Ok(string(vm, &u[..e]))
@@ -693,14 +693,14 @@ fn search_string<'a>(vm: &mut Vm, v: Value, what: &str) -> Result<Cow<'a, [u16]>
     Ok(units(v))
 }
 
-fn string_starts_with(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn string_starts_with(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let s = search_string(vm, arg(&a, 0), "startsWith")?;
     let at = int_arg(&a, 1).clamp(0.0, u.len() as f64) as usize;
     Ok(Value::from_bool(u[at..].starts_with(&s)))
 }
 
-fn string_ends_with(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn string_ends_with(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let s = search_string(vm, arg(&a, 0), "endsWith")?;
     let end = match a.get(1) {
@@ -710,7 +710,7 @@ fn string_ends_with(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     Ok(Value::from_bool(u[..end].ends_with(&s)))
 }
 
-fn string_includes(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn string_includes(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     let u = this_units(this)?;
     let s = search_string(vm, arg(&a, 0), "includes")?;
     let at = int_arg(&a, 1).clamp(0.0, u.len() as f64) as usize;
@@ -872,7 +872,7 @@ fn string_normalize(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
 }
 
 /// `String.fromCodePoint(…points)`.
-fn string_from_code_point(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
+pub(crate) fn string_from_code_point(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let mut out = Vec::with_capacity(a.len());
     for &v in a {
         let d = to_number(v);

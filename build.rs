@@ -435,8 +435,11 @@ fn emit(entries: &[Entry], arch: &str) -> String {
         for r in &e.relocs {
             let symbol = match r.symbol.as_str() {
                 "cloison_hole_imm" => "Sym::HoleImm".to_string(),
+                "cloison_hole_imm64_u32" => "Sym::HoleImm64U32".to_string(),
                 "cloison_hole_imm64" => "Sym::HoleImm64".to_string(),
                 "cloison_hole_imm64b" => "Sym::HoleImm64b".to_string(),
+                "cloison_hole_imm64_full" => "Sym::HoleImm64Full".to_string(),
+                "cloison_hole_imm64b_full" => "Sym::HoleImm64bFull".to_string(),
                 "cloison_hole_reg" => "Sym::HoleReg".to_string(),
                 "cloison_continue" => "Sym::Continue".to_string(),
                 "cloison_jump_target" => "Sym::JumpTarget".to_string(),
@@ -841,18 +844,29 @@ const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
 /// `MOVW_UABS_G*`), so on macOS the stencils write each hole as a magic
 /// immediate `0xB0<hole><part>` (`hole16!` in `stencils/stencils.rs`):
 /// hole 1 `cloison_hole_imm`, 2 `cloison_hole_reg`, 3 `cloison_hole_imm64`, 4
-/// `cloison_hole_imm64b`; part 0–3 the 16 bits at `16 * part`. Record each as
-/// the relocation it stands for and zero the field, so the code is what
-/// the ELF build extracts.
+/// `cloison_hole_imm64b`, 5 and 6 those last two read in full
+/// (`imm64_full`), 7 `cloison_hole_imm64_u32`, the one read as 32 bits;
+/// part 0–3 the 16 bits at `16 * part`. Record each as the relocation it
+/// stands for and zero the field, so the code is what the ELF build
+/// extracts. Every hole `hole16!` can spell needs an entry here, or the
+/// macOS build fails to find the symbol the stencil names.
 fn macho_holes(name: &str, code: &mut [u8], relocs: &mut Vec<Reloc>) {
-    const HOLES: [&str; 4] = ["cloison_hole_imm", "cloison_hole_reg", "cloison_hole_imm64", "cloison_hole_imm64b"];
+    const HOLES: [&str; 7] = [
+        "cloison_hole_imm",
+        "cloison_hole_reg",
+        "cloison_hole_imm64",
+        "cloison_hole_imm64b",
+        "cloison_hole_imm64_full",
+        "cloison_hole_imm64b_full",
+        "cloison_hole_imm64_u32",
+    ];
     const MOVW: [u32; 4] =
         [R_AARCH64_MOVW_UABS_G0_NC, R_AARCH64_MOVW_UABS_G1_NC, R_AARCH64_MOVW_UABS_G2_NC, R_AARCH64_MOVW_UABS_G3];
     for off in (0..code.len()).step_by(4) {
         let i = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
         let imm = (i >> 5) & 0xFFFF;
         let (hole, part) = ((imm >> 4) & 0xF, imm & 0xF);
-        if imm & 0xFF00 != 0xB000 || !(1..=4).contains(&hole) || part > 3 {
+        if imm & 0xFF00 != 0xB000 || !(1..=HOLES.len() as u32).contains(&hole) || part > 3 {
             continue;
         }
         // `movz` or `movk`, 32- or 64-bit, shifted by the part. (Another

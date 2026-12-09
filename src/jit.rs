@@ -673,10 +673,28 @@ const MAX_SLOT_OFF: i32 = if cfg!(target_arch = "aarch64") { 0x7FF8 } else { 0xF
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Sym {
     HoleImm,
-    /// A 64-bit immediate (`mod_smi_i`'s magic multiplier, a shape).
+    /// The first 64-bit immediate where the stencil reads only the low 32
+    /// bits (`imm64_u32`): a modulo's magic multiplier, a comparison's
+    /// int32. Patched with the same `imm64` as [`Sym::HoleImm64`]; what
+    /// differs is the width the code reads, which the stencil declares by
+    /// the hole symbol it uses, and which [`Jit::write`] holds the value
+    /// to.
+    HoleImm64U32,
+    /// A 64-bit immediate the stencil reads as an address, so of at most
+    /// 48 bits: a shape, a slot's address, a call site. [`Jit::write`]
+    /// asserts the value fits, on every target.
     HoleImm64,
     /// A second one (an address, a transition's new shape).
     HoleImm64b,
+    /// The first 64-bit immediate where the stencil reads all 64 bits
+    /// (`imm64_full`): a `Value`, `mod_smi_i`'s multiplier, an iterator
+    /// descriptor. Patched with the same `imm64` as [`Sym::HoleImm64`];
+    /// the two differ only in the width the code reads, which the stencil
+    /// declares by the hole symbol it uses.
+    HoleImm64Full,
+    /// The second one read in full (`imm64b_full`): the word `guard_word`
+    /// expects, a regular expression's class bitmap.
+    HoleImm64bFull,
     HoleReg,
     Continue,
     JumpTarget,
@@ -11920,8 +11938,32 @@ impl JitCode {
                     // A shape it gives objects is pinned (see `Shape::pinned`),
                     // as a zombie it compares with is (never freed: see
                     // `Vm::free_zombies`).
-                    Sym::HoleImm64 | Sym::HoleImm64b => {
-                        let v = if r.2 == Sym::HoleImm64 { p.imm64 } else { p.imm64b };
+                    Sym::HoleImm64U32 | Sym::HoleImm64 | Sym::HoleImm64b | Sym::HoleImm64Full | Sym::HoleImm64bFull => {
+                        let v = match r.2 {
+                            Sym::HoleImm64U32 | Sym::HoleImm64 | Sym::HoleImm64Full => p.imm64,
+                            _ => p.imm64b,
+                        };
+                        // The stencil declares by its hole symbol how wide
+                        // it reads this immediate: `imm64` takes an
+                        // address, at most 48 bits (on arm64 its three
+                        // `movk`s hold no more), `imm64_full` any 64 bits.
+                        // Checked on every target, so that a value past 48
+                        // bits handed to a 48-bit read is caught where the
+                        // code runs, and not only by an arm64 test that
+                        // happens to compile that stencil (the bug "Read
+                        // iterator descriptors in full on arm64",
+                        // 2026-12-05); `build.rs` checks on arm64 that each
+                        // read is as wide as its symbol says.
+                        let bits = match r.2 {
+                            Sym::HoleImm64U32 => 32,
+                            Sym::HoleImm64 | Sym::HoleImm64b => 48,
+                            _ => 64,
+                        };
+                        assert!(
+                            bits == 64 || v >> bits == 0,
+                            "{}: {v:#x} past the {bits} bits of the hole the stencil reads it through",
+                            s.stencil().name
+                        );
                         let vm = crate::interp::current_vm();
                         if !vm.is_null() {
                             unsafe {
@@ -11942,13 +11984,6 @@ impl JitCode {
                     }
                 };
                 let field = at + r.0 as usize;
-                // arm64: a 64-bit hole without a fourth part (`imm64_of!`)
-                // holds an address, 48 bits; `imm64_full_of!` has the part.
-                if cfg!(target_arch = "aarch64") && r.1 == 268 {
-                    let relocs = s.stencil().relocs;
-                    let has_g3 = relocs.iter().any(|q| q.0 == r.0 + 4 && q.1 == 269 && q.2 == r.2);
-                    assert!(has_g3 || value >> 48 == 0, "64-bit hole {value:#x} past 48 bits");
-                }
                 // A short branch to a veneer: there, with no addend.
                 let (value, addend) = match islands.veneer(field) {
                     Some(v) => (base + v as u64, 0),
@@ -22232,10 +22267,18 @@ mod tests {
     }
 
     /// The stencils given an iterator descriptor read all its 64 bits (its
-    /// first register and `top` are above bit 47): on arm64, each part
-    /// `imm64`'s hole has in them is followed by its fourth (`imm64_full`),
-    /// else patching them fails, the first time a loop over an array is
-    /// compiled.
+    /// first register and `top` are above bit 47), so their holes are the
+    /// full-width ones: reading such a descriptor through `imm64` cut it to
+    /// 48 bits and failed every arm64 test the first time a loop over an
+    /// array was compiled ("Read iterator descriptors in full on arm64",
+    /// 2026-12-05).
+    ///
+    /// The width each read takes is now declared by the hole symbol
+    /// (`Sym::HoleImm64Full`), which both targets' builds see: `build.rs`
+    /// checks on arm64 that the code reads as wide as the symbol says, and
+    /// `Jit::write` checks on every target that the value fits where the
+    /// symbol says 48 bits. So this only has to hold the iterator
+    /// stencils to their declaration.
     #[test]
     fn iterator_descriptors_are_read_in_full() {
         let guard = crate::layout::IterGuard { fast: 1, family: 0 };
@@ -22245,14 +22288,42 @@ mod tests {
         let mut seen = 0;
         for s in STENCILS.iter().filter(|s| names.iter().any(|n| s.name.starts_with(n))) {
             seen += 1;
-            if cfg!(target_arch = "aarch64") {
-                for r in s.relocs.iter().filter(|r| r.1 == 268 && r.2 == Sym::HoleImm64) {
-                    let g3 = s.relocs.iter().any(|q| q.0 == r.0 + 4 && q.1 == 269 && q.2 == r.2);
-                    assert!(g3, "{}: the descriptor cut to 48 bits at {:#x}", s.name, r.0);
-                }
-            }
+            assert!(
+                s.relocs.iter().any(|r| r.2 == Sym::HoleImm64Full),
+                "{}: an iterator descriptor read through a hole declared an address",
+                s.name
+            );
+            assert!(
+                !s.relocs.iter().any(|r| r.2 == Sym::HoleImm64),
+                "{}: an iterator descriptor cut to 48 bits",
+                s.name
+            );
         }
         assert!(seen >= names.len(), "the iterator stencils");
+    }
+
+    /// No stencil reads one 64-bit immediate both ways: the JIT patches one
+    /// value into `imm64`'s hole and `imm64_full`'s, so a stencil taking
+    /// both would cut the value on one of the two paths. `build.rs` makes
+    /// the same check of the relocations it extracts; this one holds for
+    /// the table the JIT ends up with, families compacted.
+    #[test]
+    fn no_stencil_reads_an_immediate_at_two_widths() {
+        for s in STENCILS {
+            // Grouped by the operand they read: `imm64_u32`, `imm64` and
+            // `imm64_full` all take the piece's `imm64`, so any two of
+            // them in one stencil are one value read at two widths, and
+            // the narrower read would cut it. `build.rs` makes the same
+            // check from the relocations, where it can also count the
+            // parts an arm64 read takes.
+            for group in [
+                &[Sym::HoleImm64U32, Sym::HoleImm64, Sym::HoleImm64Full][..],
+                &[Sym::HoleImm64b, Sym::HoleImm64bFull][..],
+            ] {
+                let used: Vec<&Sym> = group.iter().filter(|&&k| s.relocs.iter().any(|r| r.2 == k)).collect();
+                assert!(used.len() < 2, "{}: {used:?} are one value read at different widths", s.name);
+            }
+        }
     }
 
     fn fnv1a(bytes: &[u8]) -> u64 {

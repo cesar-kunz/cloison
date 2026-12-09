@@ -115,14 +115,28 @@ impl Code {
             for r in s.stencil().relocs.iter().filter(|r| (r.0 as usize) < lens[i]) {
                 let value = match r.2 {
                     Sym::HoleImm => p.imm as u64,
-                    Sym::HoleImm64 => match p.imm64 {
+                    Sym::HoleImm64U32 | Sym::HoleImm64 | Sym::HoleImm64Full => match p.imm64 {
                         Imm64::Value(v) => v,
                         Imm64::Piece(k) => at[k] as u64,
                     },
-                    Sym::HoleImm64b => p.imm64b,
+                    Sym::HoleImm64b | Sym::HoleImm64bFull => p.imm64b,
                     sym @ (Sym::Continue | Sym::JumpTarget) => (base + islands.map(place(i, sym).unwrap())) as u64,
                     s => panic!("{}: relocation to {s:?}", p.name),
                 };
+                // As in `Jit::write`: the hole symbol declares how wide
+                // the stencil reads the immediate, and the value has to
+                // fit that. A class's bitmap is any 64 bits and reads
+                // through the full-width hole; a piece's address fits 48.
+                let bits = match r.2 {
+                    Sym::HoleImm64U32 => 32,
+                    Sym::HoleImm64 | Sym::HoleImm64b => 48,
+                    _ => 64,
+                };
+                assert!(
+                    bits == 64 || value >> bits == 0,
+                    "{}: {value:#x} past the {bits} bits of the hole the stencil reads it through",
+                    p.name
+                );
                 let field = o + r.0 as usize;
                 // A short branch to a veneer: there, with no addend.
                 let (value, addend) = match islands.veneer(field) {

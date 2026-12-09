@@ -141,6 +141,15 @@ unsafe extern "C" {
     static cloison_hole_imm: u8;
     static cloison_hole_imm64: u8;
     static cloison_hole_imm64b: u8;
+    // The same two holes at the other two widths each. A stencil's choice
+    // of symbol is its declaration of how wide its code reads the value,
+    // which `build.rs` sees on every target and the JIT checks the value
+    // it patches against: `imm64_u32` for one that fits 32 bits,
+    // `imm64_full` for one that may need all 64. One symbol read at two
+    // widths would leave the narrower read unchecked by either.
+    static cloison_hole_imm64_u32: u8;
+    static cloison_hole_imm64_full: u8;
+    static cloison_hole_imm64b_full: u8;
     static cloison_hole_reg: u8;
 
     // Runtime functions. Only ever reached through `rt_call!`, so only their
@@ -564,7 +573,7 @@ fn imm64_u32() -> u64 {
         core::arch::asm!(
             "mov {k:e}, offset {s}",
             k = out(reg) k,
-            s = sym cloison_hole_imm64,
+            s = sym cloison_hole_imm64_u32,
             options(pure, nomem, nostack),
         );
     }
@@ -582,7 +591,7 @@ fn imm64_u32() -> u64 {
             "movz {k:w}, #:abs_g0_nc:{s}",
             "movk {k:w}, #:abs_g1_nc:{s}",
             k = out(reg) k,
-            s = sym cloison_hole_imm64,
+            s = sym cloison_hole_imm64_u32,
             options(pure, nomem, nostack),
         );
     }
@@ -648,6 +657,9 @@ macro_rules! hole16 {
     ($part:literal, reg) => { concat!("#0xB02", $part) };
     ($part:literal, imm64) => { concat!("#0xB03", $part) };
     ($part:literal, imm64b) => { concat!("#0xB04", $part) };
+    ($part:literal, imm64_full) => { concat!("#0xB05", $part) };
+    ($part:literal, imm64b_full) => { concat!("#0xB06", $part) };
+    ($part:literal, imm64_u32) => { concat!("#0xB07", $part) };
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -687,10 +699,10 @@ fn imm64_u32() -> u64 {
     let k: u64;
     unsafe {
         core::arch::asm!(
-            concat!("movz {k:w}, ", hole16!(0, imm64), " // {s}"),
-            concat!("movk {k:w}, ", hole16!(1, imm64), ", lsl #16"),
+            concat!("movz {k:w}, ", hole16!(0, imm64_u32), " // {s}"),
+            concat!("movk {k:w}, ", hole16!(1, imm64_u32), ", lsl #16"),
             k = out(reg) k,
-            s = sym cloison_hole_imm64,
+            s = sym cloison_hole_imm64_u32,
             options(pure, nomem, nostack),
         );
     }
@@ -728,15 +740,25 @@ fn imm64() -> u64 {
 /// constant, the word `guard_word` expects, a constant stored at an exit),
 /// `mod_smi_i`'s multiplier or an iterator descriptor (`iter_desc_imm`).
 /// On arm64 a fourth `movk`.
+///
+/// These read their own hole symbols, `cloison_hole_imm64_full` and
+/// `cloison_hole_imm64b_full`, which the JIT patches with the same values
+/// as `imm64`'s and `imm64b`'s. The symbol is the declaration of the
+/// width: a stencil reading `imm64` gets a value of at most 48 bits (on
+/// arm64 its three `movk`s hold no more, and the JIT asserts it), and one
+/// reading `imm64_full` any 64. Reading a full word with `imm64` cut an
+/// iterator descriptor's register fields and failed every arm64 test the
+/// first time a loop over an array was compiled ("Read iterator
+/// descriptors in full on arm64", 2026-12-05).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn imm64_full() -> u64 {
-    imm64()
+    imm64_of!(cloison_hole_imm64_full)
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn imm64b_full() -> u64 {
-    imm64b()
+    imm64_of!(cloison_hole_imm64b_full)
 }
 #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
 macro_rules! imm64_full_of {
@@ -758,8 +780,8 @@ macro_rules! imm64_full_of {
 }
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 macro_rules! imm64_full_of {
-    (cloison_hole_imm64) => { imm64_full_of!(@parts imm64, cloison_hole_imm64) };
-    (cloison_hole_imm64b) => { imm64_full_of!(@parts imm64b, cloison_hole_imm64b) };
+    (cloison_hole_imm64_full) => { imm64_full_of!(@parts imm64_full, cloison_hole_imm64_full) };
+    (cloison_hole_imm64b_full) => { imm64_full_of!(@parts imm64b_full, cloison_hole_imm64b_full) };
     (@parts $hole:ident, $sym:ident) => {{
         let k: u64;
         unsafe {
@@ -779,12 +801,12 @@ macro_rules! imm64_full_of {
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn imm64_full() -> u64 {
-    imm64_full_of!(cloison_hole_imm64)
+    imm64_full_of!(cloison_hole_imm64_full)
 }
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn imm64b_full() -> u64 {
-    imm64_full_of!(cloison_hole_imm64b)
+    imm64_full_of!(cloison_hole_imm64b_full)
 }
 
 /// The second 64-bit immediate: an address (a prototype's slot, the global

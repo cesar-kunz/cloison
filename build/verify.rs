@@ -33,6 +33,48 @@ pub struct Reloc<'a> {
     pub symbol: &'a str,
 }
 
+/// The hole symbols a 64-bit immediate is read through: which of the two
+/// values the JIT patches there (`p.imm64` or `p.imm64b`), and how many
+/// bits the reading code takes. A stencil declares both by the reader it
+/// uses in `stencils/stencils.rs` -- `imm64_u32`, `imm64` or `imm64_full`
+/// -- and the JIT asserts a value it patches fits the width declared.
+///
+/// Three widths, so three symbols: one symbol read at two widths would
+/// put the narrower read beyond what either check can see, which is how
+/// the bug of 2026-12-05 escaped x86-64.
+/// `imm64b` has no 32-bit reader yet; one would add the symbol here, the
+/// `static` in `stencils/stencils.rs` and the `Sym` `build.rs` maps it to,
+/// and `build.rs` fails loudly on a hole symbol it does not know.
+const IMM64_HOLES: [(&str, &str, u32); 5] = [
+    ("cloison_hole_imm64_u32", "imm64", 32),
+    ("cloison_hole_imm64", "imm64", 48),
+    ("cloison_hole_imm64b", "imm64b", 48),
+    ("cloison_hole_imm64_full", "imm64", 64),
+    ("cloison_hole_imm64b_full", "imm64b", 64),
+];
+
+/// The reader a hole symbol belongs to, for a message.
+fn imm64_reader(width: u32) -> &'static str {
+    match width {
+        32 => "imm64_u32",
+        48 => "imm64",
+        _ => "imm64_full",
+    }
+}
+
+/// arm64 relocations of a `movz`/`movk` immediate, one per 16-bit part of
+/// the value, so how many of them a read carries is how wide it reads.
+/// Each part has a checking and a non-checking form (`_NC`); what LLVM
+/// emits for these reads is the non-checking one, but a build that saw the
+/// other must not conclude the part is missing, so both count.
+const MOVW_UABS: [[u32; 2]; 4] = [[263, 264], [265, 266], [267, 268], [269, 269]];
+
+/// Which part of a value a `movz`/`movk` relocation carries, counted from
+/// the low 16 bits.
+fn movw_part(r_type: u32) -> Option<usize> {
+    MOVW_UABS.iter().position(|forms| forms.contains(&r_type))
+}
+
 /// Byte offsets from a cell's address of the header words the concurrent
 /// marker reads while the mutator may be writing them: an object's
 /// `shape`, `props`, `elems` and `code` (`layout::Header`; docs/gc.md,
@@ -206,6 +248,127 @@ fn stores_before_exit(name: &str) -> bool {
     loc == "m" || loc.strip_prefix('g').is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// One place a stencil materializes a 64-bit hole: the hole's symbol,
+/// where the first of its `movz`/`movk` parts is, and the parts it takes
+/// with the register each lands in.
+struct Site<'a> {
+    sym: &'a str,
+    base: i64,
+    parts: Vec<(usize, Option<u8>)>,
+}
+
+/// Whether the code reads each 64-bit immediate to the width its hole
+/// symbol declares, and reads each hole at one width only.
+///
+/// On arm64 a 64-bit immediate is `movz` and up to three `movk`s, and how
+/// many parts the code took is in the relocations, so the declared width
+/// and the code's own can be compared directly: two parts for 32 bits,
+/// three for 48, four for a whole word. x86-64 reads every width with one
+/// instruction, so there only the mixing check applies -- but the
+/// declaration is the same on both targets, so x86-64 keeps the JIT's
+/// check of the values it patches honest.
+fn imm64_widths(arch: &str, code: &[u8], relocs: &[Reloc]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let declared = |s: &str| IMM64_HOLES.iter().find(|&&(n, _, _)| n == s).map(|&(_, _, w)| w);
+    // The three readers patch one value each way, so a stencil reading one
+    // value at two widths would truncate it on one of the paths. Reported
+    // once, from the narrowest symbol present.
+    for value in ["imm64", "imm64b"] {
+        let widths: Vec<u32> = IMM64_HOLES
+            .iter()
+            .filter(|&&(sym, v, _)| v == value && relocs.iter().any(|r| r.symbol == sym))
+            .map(|&(_, _, w)| w)
+            .collect();
+        if let (Some(&narrow), Some(&wide)) = (widths.first(), widths.last())
+            && narrow != wide
+        {
+            errors.push(format!(
+                "reads the same 64-bit immediate through `{}` and `{}`: the first cuts it to {narrow} bits",
+                imm64_reader(narrow),
+                imm64_reader(wide),
+            ));
+        }
+    }
+    if arch != "aarch64" {
+        return errors;
+    }
+    // How wide the code reads a hole, at each place it materializes one.
+    // A `movz` and its `movk`s are four bytes apart, with one relocation
+    // per 16-bit part, so the parts of one materialization all share
+    // `offset - 4 * part`: group by that and judge each group alone.
+    // Taking the highest part over the whole stencil instead would let a
+    // complete read at one site cover a short one at another, and would
+    // accept a sequence with a part missing from the middle. The JIT's
+    // assertion sees neither, because the value does fit the width the
+    // symbol declares. (Parts that do not group this way land in sites of
+    // their own and are reported, so an encoding this does not expect
+    // fails the build rather than passing it.)
+    // Which register a part lands in, if it is a move-wide immediate at
+    // all (`movz`, `movk`, `movn`: bits 28 to 23).
+    let movw_into = |off: usize| -> Option<u8> {
+        let w = u32::from_le_bytes(code.get(off..off + 4)?.try_into().ok()?);
+        (w >> 23 & 0x3F == 0b100101).then_some((w & 31) as u8)
+    };
+    let mut sites: Vec<Site> = Vec::new();
+    for r in relocs {
+        let (Some(part), Some(_)) = (movw_part(r.r_type), declared(r.symbol)) else {
+            continue;
+        };
+        let base = r.offset as i64 - 4 * part as i64;
+        let into = movw_into(r.offset);
+        match sites.iter_mut().find(|s| s.sym == r.symbol && s.base == base) {
+            Some(s) => s.parts.push((part, into)),
+            None => sites.push(Site { sym: r.symbol, base, parts: vec![(part, into)] }),
+        }
+    }
+    for Site { sym, base, mut parts } in sites {
+        let want = declared(sym).unwrap_or(64);
+        let at = base.max(0) as usize;
+        parts.sort_unstable();
+        // The relocation names which 16 bits a part carries, not where it
+        // lands, so parts going to different registers would group as one
+        // whole read while each register holds only a piece of the value.
+        let into = parts[0].1;
+        if into.is_none() || parts.iter().any(|&(_, rd)| rd != into) {
+            let lands: Vec<_> = parts.iter().map(|&(p, rd)| (p, rd)).collect();
+            errors.push(format!(
+                "the read of `{sym}` at {at:#x} is not one `movz`/`movk` sequence into one register: its parts \
+                 land in {lands:?}"
+            ));
+            continue;
+        }
+        let parts: Vec<usize> = parts.into_iter().map(|(p, _)| p).collect();
+        // `movz` takes the low 16 bits and each `movk` the next 16, so the
+        // parts of a read are the low ones, in order and with none
+        // missing.
+        if parts.iter().enumerate().any(|(k, &p)| p != k) {
+            errors.push(format!(
+                "the read of `{sym}` at {at:#x} takes the parts {parts:?}: a `movz`/`movk` sequence with one \
+                 missing leaves those 16 bits of the value behind"
+            ));
+            continue;
+        }
+        let read = 16 * parts.len() as u32;
+        if read == want {
+            continue;
+        }
+        if read < want {
+            errors.push(format!(
+                "the read of `{sym}` at {at:#x} takes {read} bits, so it cuts to {read} what its symbol declares \
+                 a value of {want} (`{}`)",
+                imm64_reader(want),
+            ));
+        } else {
+            errors.push(format!(
+                "the read of `{sym}` at {at:#x} takes {read} bits, but its symbol declares a value of at most \
+                 {want} bits: read it through `{}`",
+                imm64_reader(read),
+            ));
+        }
+    }
+    errors
+}
+
 /// The violations in stencil `name` (code and relocations), on `arch`.
 pub fn check(name: &str, arch: &str, code: &[u8], relocs: &[Reloc]) -> Vec<String> {
     let mut errors = Vec::new();
@@ -230,6 +393,8 @@ pub fn check(name: &str, arch: &str, code: &[u8], relocs: &[Reloc]) -> Vec<Strin
     if !last.ends_flow {
         errors.push(format!("falls off its end after {:#x}", last.at));
     }
+
+    errors.extend(imm64_widths(arch, code, relocs));
 
     // Relocations, and which instructions branch to a symbol.
     let mut sym_branch: Vec<Option<&str>> = vec![None; insns.len()];
@@ -1635,5 +1800,135 @@ mod tests {
         // holds is not the base plus a constant and must not be followed:
         // `add edi, 40` then `mov [rdi], eax` stays reported.
         fails(run(&[0x83, 0xC7, 0x28, 0x89, 0x07]), "the word at 0");
+    }
+
+    /// A 64-bit immediate is read as wide as its hole symbol declares.
+    /// arm64 reads one in three `movk`s (48 bits, an address) or four, and
+    /// which the code took is in the relocations.
+    #[test]
+    fn arm64_immediates_are_read_as_wide_as_declared() {
+        // `movz x0, #0; movk x0, #0, lsl 16; movk x0, #0, lsl 32; movk x0,
+        // #0, lsl 48` then `b`: the four parts of a 64-bit immediate.
+        const PARTS: [u32; 4] = [0xD280_0000, 0xF2A0_0000, 0xF2C0_0000, 0xF2E0_0000];
+        const G0: u32 = 264;
+        const G1: u32 = 266;
+        const G2: u32 = 268;
+        const G3: u32 = 269;
+        let read = |sym: &str, parts: usize| {
+            let code: Vec<u32> = PARTS[..parts].iter().copied().chain([B]).collect();
+            let mut relocs: Vec<Reloc> = [G0, G1, G2, G3][..parts]
+                .iter()
+                .enumerate()
+                .map(|(k, &t)| Reloc { offset: 4 * k, r_type: t, symbol: sym })
+                .collect();
+            relocs.push(Reloc { offset: 4 * parts, r_type: JUMP26, symbol: "cloison_continue" });
+            let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+            check("t", "aarch64", &bytes, &relocs)
+        };
+        // Each width read in as many parts as it declares.
+        assert!(read("cloison_hole_imm64_u32", 2).is_empty());
+        assert!(read("cloison_hole_imm64", 3).is_empty());
+        assert!(read("cloison_hole_imm64b", 3).is_empty());
+        assert!(read("cloison_hole_imm64_full", 4).is_empty());
+        assert!(read("cloison_hole_imm64b_full", 4).is_empty());
+        // A full word cut to 48 bits: the bug of 2026-12-05.
+        fails(read("cloison_hole_imm64_full", 3), "cuts to 48");
+        fails(read("cloison_hole_imm64b_full", 3), "cuts to 48");
+        // The same bug one width down, which the branch's first version of
+        // this check could not see: the 32-bit reader shared the 48-bit
+        // reader's symbol, so a value between the two was truncated with
+        // nothing to compare the read against.
+        fails(read("cloison_hole_imm64", 2), "cuts to 32");
+        fails(read("cloison_hole_imm64_full", 2), "cuts to 32");
+        // More parts than the declaration: the JIT asserts the value fits
+        // the declared width, so the extra part would be dead and the
+        // declaration wrong.
+        fails(read("cloison_hole_imm64", 4), "at most 48 bits");
+        fails(read("cloison_hole_imm64_u32", 3), "at most 32 bits");
+    }
+
+    /// The parts of one read must land in one register: the relocation
+    /// says which 16 bits a part carries, not where it goes, so a final
+    /// `movk` into another register would leave the value short while
+    /// the parts still counted to the width declared. Found by a review
+    /// of 2026-12-10.
+    #[test]
+    fn arm64_the_parts_of_one_read_land_in_one_register() {
+        const FULL: &str = "cloison_hole_imm64";
+        // `movz x0, #0`, `movk x0, #0, lsl 16`, `movk x0, #0, lsl 32`:
+        // the whole 48 bits of an address, into one register.
+        let whole = [0xD280_0000u32, 0xF2A0_0000, 0xF2C0_0000];
+        let run = |words: [u32; 3]| {
+            let relocs = [r(0, 264, FULL), r(4, 266, FULL), r(8, 268, FULL), r(12, JUMP26, "cloison_continue")];
+            arm64(&[&words[..], &[B]].concat(), &relocs)
+        };
+        assert!(run(whole).is_empty());
+        // The same relocations with only the last instruction's
+        // destination changed, to `x1`: `x0` is left without its top 16
+        // bits, and a 48-bit value still fits what the symbol declares.
+        let split = [whole[0], whole[1], whole[2] | 1];
+        fails(run(split), "into one register");
+    }
+
+    /// Each place a stencil materializes a hole is judged on its own. The
+    /// highest part taken anywhere in the stencil would let a whole read
+    /// at one site cover a short one at another, and would accept a
+    /// sequence with a part missing from the middle; the JIT's assertion
+    /// catches neither, since the value fits the width declared. Found by
+    /// a review of 2026-12-10.
+    #[test]
+    fn arm64_every_read_of_an_immediate_is_judged_alone() {
+        const PARTS: [u32; 4] = [0xD280_0000, 0xF2A0_0000, 0xF2C0_0000, 0xF2E0_0000];
+        const G: [u32; 4] = [264, 266, 268, 269];
+        const FULL: &str = "cloison_hole_imm64_full";
+        // The parts of each site in turn, laid out one after the other.
+        let read = |sites: &[&[usize]]| {
+            let mut words: Vec<u32> = Vec::new();
+            let mut relocs: Vec<Reloc> = Vec::new();
+            for parts in sites {
+                for &part in *parts {
+                    relocs.push(r(4 * words.len(), G[part], FULL));
+                    words.push(PARTS[part]);
+                }
+            }
+            relocs.push(r(4 * words.len(), JUMP26, "cloison_continue"));
+            words.push(B);
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            check("t", "aarch64", &bytes, &relocs)
+        };
+        // One whole 64-bit read passes.
+        assert!(read(&[&[0, 1, 2, 3]]).is_empty());
+        // A whole read, then a second read of the same hole stopping at
+        // 48 bits: the first must not cover the second.
+        fails(read(&[&[0, 1, 2, 3], &[0, 1, 2]]), "cuts to 48");
+        // And the other way round, the short read first.
+        fails(read(&[&[0, 1, 2], &[0, 1, 2, 3]]), "cuts to 48");
+        // One sequence whose second part is missing: it reaches the
+        // fourth part, so the highest-part rule saw 64 bits, but bits 16
+        // to 31 of the value are left behind.
+        fails(read(&[&[0, 2, 3]]), FULL);
+    }
+
+    /// One value goes into every width's hole of its own name, so no
+    /// stencil may read it at two widths. Checked on both targets.
+    #[test]
+    fn reading_one_immediate_at_two_widths_is_found() {
+        for arch in ["x86_64", "aarch64"] {
+            let (code, at): (Vec<u8>, usize) = if arch == "x86_64" {
+                // `movabs rax, imm64` twice, then `jmp`.
+                let movabs = [0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0];
+                ([&movabs[..], &movabs, &JMP].concat(), 21)
+            } else {
+                let words: Vec<u32> = vec![0xD280_0000, 0xD280_0000, B];
+                (words.iter().flat_map(|w| w.to_le_bytes()).collect(), 8)
+            };
+            let (t, cont) = if arch == "x86_64" { (1, PC32) } else { (264, JUMP26) };
+            let relocs = [
+                r(if arch == "x86_64" { 2 } else { 0 }, t, "cloison_hole_imm64"),
+                r(if arch == "x86_64" { 12 } else { 4 }, t, "cloison_hole_imm64_full"),
+                r(at, cont, "cloison_continue"),
+            ];
+            fails(check("t", arch, &code, &relocs), "the first cuts it to 48 bits");
+        }
     }
 }

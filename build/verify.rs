@@ -24,6 +24,11 @@
 //!   is in [`StoreAt`]: a store at a computed index, one through a
 //!   register that never holds a cell, and a narrow one whose base
 //!   register's value this doesn't follow.
+//! - A 64-bit hole is read at the width its symbol declares
+//!   ([`IMM64_HOLES`]): one of 32, 48 or 64 bits, never two widths of one
+//!   value in a stencil, and on arm64 with as many `movz`/`movk` parts as
+//!   the declaration says. The JIT asserts a patched value fits the
+//!   declared width.
 
 /// A relocation as the checks see it: where its field is, its ELF type,
 /// what it refers to (`@slow` for the stencil's helper).

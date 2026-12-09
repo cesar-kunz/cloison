@@ -684,10 +684,16 @@ Of the rules above:
   `Arc<AtomicBool>` (not its address, which moves with the VM), and the
   threads scanning cards in a pause get a `Cards` view of the heap's
   blocks, `Sync` by its fields.
+- **Compiled code's stores** to those four words are checked as the
+  stencils compile, where no type reaches: `build/verify.rs` proves that
+  a store touching one of them is a single naturally-aligned 64-bit
+  store, on both targets, and `layout.rs` asserts the offsets it assumes
+  (see [README-long.md](README-long.md), "What the build checks"). The
+  JIT's own emitted stores are not: only the stencils are decoded.
 
 Not checked: the slots and elements written through `*mut Value`
-(`heap::store`, `layout::store_word`), the metadata, and compiled code's
-stores, which follow the same rules by hand.
+(`heap::store`, `layout::store_word`) and the metadata, which follow the
+same rules by hand.
 
 ### Pacing
 

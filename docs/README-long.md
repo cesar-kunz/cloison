@@ -330,6 +330,190 @@ Scripts that test and check, in `scripts/`:
   stays valid, on a `// gc:` line (CI; see [gc.md](gc.md)); `--list`
   prints them.
 
+### What the build checks
+
+Some rules are checked by compiling, so there is nothing to run and no
+way to forget: a violation fails the build on every machine. The
+stencils' checks run for whichever target is being built, so a rule only
+one target's code can break is checked when that target is built:
+x86-64 on every pull request, arm64 nightly.
+
+Of the stencils, as `build.rs` compiles them:
+
+- **Their machine code**, decoded and checked by `build/verify.rs`
+  (`iced-x86` on x86-64, a small decoder of the forms LLVM emits on
+  arm64) for what the JIT assumes when it copies and patches it: the code
+  decodes exactly to its end -- on x86-64, where a byte string may fail
+  to decode at all; on arm64 every 32-bit word is some instruction, so
+  there only the length is in question; each relocation patches one
+  instruction's field; local branches land on an instruction; no PC-relative reference
+  without a relocation, because the JIT copies code and not data; no call
+  through a register, so a stencil reaches Rust only through a
+  `cloison_rt_*` symbol (the regexp stencils, which call no runtime
+  function, are exempt by name); and an exit leaves before the stencil has
+  changed anything, with the stores that may precede one named in
+  `STORES_BEFORE_EXIT`, by stencil and offset or, for the `array_push`
+  family, by a pattern over the name.
+- **The words the concurrent marker follows.** A store that can be shown
+  to write an object's `shape`, `props`, `elems` or `code`
+  (`MARKER_WORDS`) writes it with one naturally-aligned 64-bit store,
+  never in pieces nor as part of a wider one: the marker reads such a
+  word once and follows it, so half of an old value and half of a new
+  one is a pointer to nothing. (Those four are what it follows as
+  pointers. It reads the class byte and the in-object capacity beside
+  them too, which never change once a cell is allocated.) Two families
+  fill the header of a cell they have just bump-allocated, before
+  anything names it, and say so in `PARTIAL_MARKER_WORDS`.
+  `src/layout.rs` asserts the four offsets the check assumes, so moving
+  a field without moving the check fails too.
+
+  What it can be shown of is worth stating plainly, because the
+  exclusions are not a corner. The check decodes each store's width and
+  its displacement from a base register, and follows what that register
+  holds -- `add`, `sub` and `lea` of a constant, forwards over the
+  stencil's flow to a fixed point -- so that a pointer held as
+  `cell + 40` is seen at 40 rather than at 0. It says nothing about
+  three kinds: a store at a computed index, which addresses elements,
+  slots, string units or the heap's side tables rather than a header
+  word; a store through a register that never holds a cell (the native
+  stack, `regs`, `ctx`); and a narrow store through a register two paths
+  disagree about, which is what a pointer walked along a loop is. Nor is
+  "can be shown" a proof in the strong sense: a register the analysis
+  does not follow is read as holding the cell itself, so what is shown of
+  a narrow store is that the displacement its instruction carries misses
+  the four words.
+
+  What that leaves, measured, each store counted once and in the order
+  `StoreAt::torn_word` asks the questions -- indexed, then stack-relative,
+  then whole and aligned, then whether the base was followed at all:
+
+  | | x86-64 | arm64 |
+  | --- | --- | --- |
+  | indexed, so excluded | 1555 | 2445 |
+  | stack-relative, so excluded | 1363 | 1004 |
+  | whole aligned 64-bit, so sound | 629 | 1361 |
+  | base not followed, left alone | 0 | 26 |
+  | narrow, judged and cleared | 119 | 299 |
+  | reported | 0 | 0 |
+
+  The whole aligned ones are the positive result: break one into halves
+  and the build fails (154 violations when `set_shape`'s store is made
+  two 32-bit ones). The indexed exclusion is the largest by far, and it
+  is an assumption -- that an indexed address is an element, a slot or a
+  side table and never a header word -- not a proof. The order matters to
+  the figures: a stack-relative store that is also whole and aligned
+  counts here as stack-relative, so these numbers are not comparable with
+  ones taken in another order. What the analysis follows is
+  every way a stencil derives a pointer from another by a constant:
+  `lea`, `add` and `sub` of an immediate, a full-width register copy
+  (`mov r64, r64`, and on arm64 `mov xD, xS`, which is `orr xD, xzr,
+  xS`), and arm64's pre- and post-indexed writeback, which leaves
+  `base + imm` in the base. The following carries its weight: turn it off
+  on arm64 and the build fails with 26 reports, two in each of
+  `add_g0__slow` through `add_g11__slow` and `add_m__slow` -- the inlined
+  `concat_short`, which walks a cell to an offset past the header. The
+  copies and the writebacks cost no report today; they are followed so
+  that a register allocator's choice cannot quietly turn one of those 26
+  into a miss.
+
+  What happens where the decoder does not know is the other half, and it
+  is what keeps the list above from having to be complete. A register
+  stands for itself at displacement 0 only where an instruction was
+  positively decoded as writing it, which is sound for a register given a
+  cell's own address. Where the decoder cannot say -- the low five bits
+  of an instruction outside the two data-processing groups and the loads
+  and stores, which are `Rd` in those and an FP register, an immediate or
+  a register being read in the others -- the register is left with no
+  value at all, and a narrow store through it is counted rather than
+  judged. A mistake there is then no answer instead of a wrong one. On
+  x86-64 the question does not arise: iced-x86 reports which registers an
+  instruction writes, so the decoder asks rather than assumes.
+
+  Those counted stores are the check's reach, so `build.rs` pins them,
+  per stencil and not as one total: two in each of `add_g0__slow`
+  through `add_g11__slow` and `add_m__slow` on arm64, none on x86-64. A
+  change fails the build naming the stencil that moved, and counting
+  them per stencil is what keeps one store entering the set and another
+  leaving it from cancelling out. Keeping the figure in the build rather
+  than in this file is the point -- the table above is hand-copied and
+  the pin is not.
+
+  Two more families are exempt by name in `PARTIAL_MARKER_WORDS`: the 19
+  stores on x86-64 where `create_object` and `create_array` fill a header
+  with one 16-byte `movups`, which is sound only because the cell was
+  just bump-allocated and nothing names it yet. The slots and elements
+  past the header, which the marker follows just as it does these, are
+  not covered at all; neither are the JIT's own emitted stores, nor the
+  arm64 store forms the decoder doesn't cover (the exclusive and ordered
+  stores, and vector-structure stores): only the stencils are decoded,
+  and only the forms listed in `Insn::store_at`.
+- **How wide a 64-bit hole is read.** A stencil declares what the value
+  may be by the hole it uses: `imm64_u32` for one that fits in 32 bits,
+  `imm64`/`imm64b` for one that fits in 48, which is what an address
+  does, and `imm64_full`/`imm64b_full` for one that may need all 64. On
+  arm64 the declaration is also what the code does -- a `movz` and one,
+  two or three `movk`s -- so the check counts the parts the code takes
+  and compares them with the width declared; on x86-64 every width is
+  one `movabs` reading all 64 bits, so there the declaration constrains
+  the value alone. Either way the check rejects one immediate read at
+  two widths, which is what hid the 2026-12-05 bug: a 32-bit read
+  through the 48-bit hole's own symbol left nothing to compare it
+  against. The JIT then asserts a patched value fits the width declared,
+  which is what catches a value too wide for a narrow hole -- the
+  build-time half proves the declaration and the code agree, and cannot
+  know what a value will be. Before this, the width was visible only in
+  the machine code and the assertion was arm64-only, so a value cut to
+  48 bits was a bug no x86-64 build could see ("Read iterator
+  descriptors in full on arm64", 2026-12-05).
+- **Each runtime call's contract with its callee**, as two `const`
+  assertions in the call's own macro, so the caller and the callee are
+  checked against one declaration:
+  - the frame: a function that may collect takes the running frame's
+    registers as its third argument, is in `layout::TAKES_FRAME`, and is
+    called through `rt_call_at!`, which holds `regs` in its register --
+    if and only if, both ways. Given no frame, the collector may scan the
+    VM stack short of live compiled frames.
+  - the result: a function that may answer `RT_REDO` instead of a value
+    (a conversion needed a `valueOf` or `toString` written in
+    JavaScript, so the interpreter redoes the instruction) is in
+    `layout::RETURNS_REDO` and is called through `rt_call_redo!`, which
+    branches on the sentinel; every other call is through `rt_call!`,
+    which doesn't. The wrapper end is checked where it answers the
+    sentinel itself, through `unwinding_redo!`, which asserts the
+    function is listed. Where `converting` answers it for the wrapper
+    the check doesn't reach, and that is a hole: a function not in the
+    list reaching `converting` would hand `u64::MAX` to a caller that
+    reads it as a value. Today every `converting` call sits inside a
+    listed wrapper by inspection, not by a check.
+
+A debug build checks two things more, which cost nothing in a release
+build -- so `cargo test --release`, this project's usual test command,
+does not run them, and what covers them in CI is the separate
+debug-assertions job:
+
+- **The front end's bytecode.** `asm::verify` proves a module safe for
+  the interpreter to run, and the embedding API runs it on anything
+  handed in from outside (`asm::Checked`); `js::compile`'s own output is
+  trusted to be right by construction. `asm::verify_generated` makes the
+  same structural checks over that output, on every function loaded and
+  on every stub as it is compiled (`Vm::load_functions`), including the
+  instructions `verify` refuses to see at all -- a generator's,
+  `PushLiteral`, `Intrinsic`, `IteratorOpen`, the hole. The interpreter
+  indexes registers and upvalues without a check, so a capture-layout
+  bug in the front end would otherwise read out of bounds instead of
+  failing cleanly.
+- **The interpreter's own indices**, as `debug_assert!`s in
+  `interp::reg` and the upvalue instructions: they catch an operand
+  damaged after the load, by quickening or a rewrite, which the check
+  above cannot see.
+
+What this leaves is dataflow. Both checks prove a register, upvalue,
+constant or cache-slot operand indexes inside its table; neither proves
+that a register read is defined on every path that reaches it. (An
+`Intrinsic`'s id is not among them: nothing checks it, and
+`INTRINSICS[id]` panics on a bad one rather than reading out of
+bounds.)
+
 ### Measuring
 
 The scripts are in `scripts/` unless a path says otherwise. `octane.sh`

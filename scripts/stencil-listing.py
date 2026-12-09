@@ -22,7 +22,8 @@ path = max(paths, key=os.path.getmtime)
 arch = "aarch64" if ("aarch64" in target or (not target and os.uname().machine in ("arm64", "aarch64"))) else "x86_64"
 src = open(path).read()
 
-SYM = {"HoleImm": "imm", "HoleImm64": "imm64", "HoleImm64b": "imm64b", "HoleReg": "reg",
+SYM = {"HoleImm": "imm", "HoleImm64U32": "imm64_u32", "HoleImm64": "imm64", "HoleImm64b": "imm64b",
+       "HoleImm64Full": "imm64_full", "HoleImm64bFull": "imm64b_full", "HoleReg": "reg",
        "Continue": "continue", "JumpTarget": "target", "Exit": "exit", "Slow": "slow"}
 entries = []
 for m in re.finditer(r'Stencil \{ name: "([^"]*)", code: &\[([^\]]*)\], relocs: &\[(.*?)\], template: (None|Some\(&Template \{ fields: &\[(.*?)\] \}\))', src):

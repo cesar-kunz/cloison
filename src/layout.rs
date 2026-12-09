@@ -1049,8 +1049,12 @@ pub const MEGAS: usize = 2048;
 /// `get_named_rt` stencils, at sites given up on as megamorphic): in the
 /// receiver at `off` bytes (`!off` bytes into its out-of-line slots if
 /// negative) if `addr` is 0, else at `addr`, a prototype's slot, while
-/// the prototype epoch is still `epoch`. Entry 0 holds, in `addr`, the
-/// address of `Vm::proto_epoch` instead.
+/// the prototype epoch is still `epoch`. An entry whose `name` has
+/// [`MEGA_GETTER`] set is a prototype's accessor's slot instead, at
+/// `addr`, whose getter (a bytecode function when noted) the loads made
+/// calls call (`get_named_rt_j` stencils); the other loads miss it (by its
+/// name). Entry 0 holds, in `addr`, the address of `Vm::proto_epoch`
+/// instead.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct MegaEntry {
@@ -1060,6 +1064,23 @@ pub struct MegaEntry {
     pub off: i32,
     pub _pad: u32,
     pub addr: u64,
+}
+
+/// Set in the name of a [`MegaEntry`] of a prototype's getter (no atom's
+/// number has it).
+pub const MEGA_GETTER: u32 = 1 << 31;
+
+/// What the runtime returns to a load made a call for a function to call
+/// (`jit::cloison_rt_get_named_call`, for `get_named_rt_j` stencils): its
+/// bits with this one set, the top 16 bits 1, which no value's are (a
+/// cell's are 0, a double's 2 and up).
+pub const CALL_TAG: u64 = 1 << 48;
+
+/// Whether `bits`, returned for a load made a call, are a function to call
+/// (tagged with [`CALL_TAG`]), not a value.
+#[inline(always)]
+pub const fn is_call_tagged(bits: u64) -> bool {
+    bits >> 48 == 1
 }
 
 impl MegaEntry {

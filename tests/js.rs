@@ -4699,11 +4699,31 @@ s + ',' + e;";
 }
 
 #[test]
+fn a_load_site_given_up_on_calls_its_getters_from_the_table() {
+    // `k`'s load is given up on (40 shapes), and a class's getter there,
+    // once in 10 loads, made it a call: the megamorphic table answers the
+    // getter, not the runtime. (Called through the native that loads,
+    // all 20,000 getter loads went through the runtime.)
+    let src = "var objs = [];
+for (var i = 0; i < 40; i++) { var o = {}; o['p' + i] = i; o.kind = 1; objs.push(o); }
+class G { get kind() { return 2; } }
+var g = new G();
+function k(n) { return n.kind; }
+var s = 0;
+for (var i = 0; i < 200000; i++) s += k(i % 10 == 9 ? g : objs[i % 40]);
+s;";
+    let m = cloison::js::compile(src).unwrap();
+    let mut vm = Vm::new();
+    assert_eq!(display(vm.run(&m).unwrap(), &vm), "220000");
+    assert!(vm.via_loads() <= 200, "{}", vm.via_loads());
+}
+
+#[test]
 fn a_load_site_meeting_a_getter_rarely_loads_through_the_runtime() {
     // `k`'s load is given up on (40 shapes), and a class's getter there,
     // once in 2,000 loads, leaves through the runtime until the site
-    // calls a native for it: for the getter only. (Made a call at every
-    // load, a site whose getter is rare took 3 times the instructions.)
+    // calls it: for the getter only. (Made a call at every load, a site
+    // whose getter is rare took 3 times the instructions.)
     let src = "var objs = [];
 for (var i = 0; i < 40; i++) { var o = {}; o['p' + i] = i; o.kind = 1; objs.push(o); }
 class G { get kind() { return 2; } }
@@ -4715,10 +4735,12 @@ s;";
     let m = cloison::js::compile(src).unwrap();
     let mut vm = Vm::new();
     assert_eq!(display(vm.run(&m).unwrap(), &vm), "400200");
-    // (200 getter loads, some of them before the site calls the native.)
+    // (200 getter loads, some of them before the site calls the getter;
+    // the runtime's path finds it at the first, which notes it in the
+    // megamorphic table the others find it in.)
     assert!(vm.via_loads() <= 200, "{}", vm.via_loads());
     // (The site does call it, once the runtime's path kept leaving.)
-    assert!(vm.via_loads() > 100, "{}", vm.via_loads());
+    assert!(vm.via_loads() >= 1, "{}", vm.via_loads());
 }
 
 #[test]

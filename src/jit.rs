@@ -1622,6 +1622,36 @@ fn rt_get_named(o: Value, name: Value) -> u64 {
     v
 }
 
+/// `o.name` (`name` an `Atom`) at a load made a call (`get_named_rt_j`
+/// stencils; see `Lowering::via_call`): its value, or a function for the
+/// site to call with `o` as `this` and no argument, its bits tagged with
+/// `layout::CALL_TAG`: the bytecode getter `Vm::get` would call
+/// (`Vm::getter_of`), else, where the runtime's path would leave, the
+/// native that loads (`vm::get_named_via`), given the name in
+/// `Vm::via_name`.
+extern "C" fn cloison_rt_get_named_call(a: Value, b: Value) -> u64 {
+    unwinding(0, || rt_get_named_call(a, b))
+}
+
+fn rt_get_named_call(o: Value, name: Value) -> u64 {
+    let vm = unsafe { &mut *crate::interp::current_vm() };
+    let name = crate::object::Atom(name.to_bits() as u32);
+    let f = if let Some(g) = vm.getter_of(o, name) {
+        vm.mega_note(o, name);
+        g
+    } else {
+        let v = reading(vm, |vm| vm.get_named_rt(o, name).map_or(0, |v| v.to_bits()));
+        if v != 0 {
+            vm.mega_note(o, name);
+            return v;
+        }
+        vm.via_name = name;
+        crate::object::object_value(vm.get_named_via_fn)
+    };
+    vm.via_loads += 1;
+    f.to_bits() | crate::layout::CALL_TAG
+}
+
 /// `o.name = v` (`args`: `o`, `name` an `Atom`, `v`): 1, or 0 to leave
 /// (`set_named_rt` stencils). As `cloison_rt_set_keyed`'s named stores: if
 /// the store changed what compiled code relies on (an epoch moved), leave;
@@ -1794,6 +1824,7 @@ fn runtime_function(name: &str) -> usize {
         "cloison_rt_instance_of" => cloison_rt_instance_of as *const () as usize,
         "cloison_rt_get_keyed" => cloison_rt_get_keyed as *const () as usize,
         "cloison_rt_get_named" => cloison_rt_get_named as *const () as usize,
+        "cloison_rt_get_named_call" => cloison_rt_get_named_call as *const () as usize,
         "cloison_rt_set_named" => cloison_rt_set_named as *const () as usize,
         "cloison_rt_create_regexp" => cloison_rt_create_regexp as *const () as usize,
         "cloison_rt_type_of" => cloison_rt_type_of as *const () as usize,
@@ -16827,16 +16858,20 @@ impl Lowering<'_> {
                 }
                 // A load the runtime's path kept leaving at (a bytecode
                 // getter: MathJax's `node.kind`, `isEmbellished`, …, a
-                // getter in each of dozens of classes, 2 M exits a run):
-                // through the runtime still, which jumps where it would
-                // leave (`get_named_rt_j`) to a call of a native that loads
-                // (`vm::get_named_via`), as a getter not inlined is called
-                // (see `accessor`), the name's atom its argument, from the
-                // root's registers past its own (an exit leaves none of
-                // them live: only the frames' own). Compiled code goes on
-                // after. (Not the call at every load: a site whose
-                // receivers' getter is rare, once in 200,000 loads, took 3
-                // times the instructions so.)
+                // getter in each of dozens of classes, 2 M exits a run;
+                // Univer's `nodeType`, 90 M loads): through the runtime
+                // still, which jumps where it would leave (`get_named_rt_j`)
+                // with the getter to call (from its megamorphic table, or
+                // `Vm::getter_of`), or else a native that loads
+                // (`vm::get_named_via`), in `acc`. It is called with the
+                // receiver as `this` and no argument, as a getter not
+                // inlined is (see `accessor`), from the root's registers
+                // past its own (an exit leaves none of them live: only the
+                // frames' own): directly, the site bound to a getter its
+                // cache saw and dispatching to the others (Univer's 13
+                // classes). Compiled code goes on after. (Not the call at
+                // every load: a site whose receivers' getter is rare, once
+                // in 200,000 loads, took 3 times the instructions so.)
                 Op::GetNamed if self.out.frames[0].extra as usize >= ACCESSOR_EXTRA && self.via_call(origin) => {
                     let mut load = i;
                     (load.next_case, load.soft) = (true, false);
@@ -16847,24 +16882,12 @@ impl Lowering<'_> {
                     self.out.insns[at].target = self.out.insns.len();
                     let root = self.out.frames[0];
                     let w = (root.base + root.code.live().nregs as usize) as u8;
-                    self.mov(frame, i.pc, Some(i.reg), w + 1);
-                    let mut name = synth(Op::LdaSmi, 0, frame, i.pc);
-                    name.imm = self.out.fbs[frame].name(&i).0 as i32;
-                    self.push(name, Prop::None);
-                    self.push(synth(Op::Star, w + 2, frame, i.pc), Prop::None);
-                    let fo = unsafe { (*self.state.vm).get_named_via_fn };
-                    let prop = Prop::Const {
-                        value: crate::object::object_value(fo).to_bits(),
-                        at: 0,
-                        expect: 0,
-                        ft: FieldType::Any,
-                        obj: 0,
-                    };
-                    self.push(synth(Op::LdaConstant, 0, frame, i.pc), prop);
                     self.push(synth(Op::Star, w, frame, i.pc), Prop::None);
+                    self.mov(frame, i.pc, Some(i.reg), w + 1);
                     let mut call = synth(Op::Call, w, frame, i.pc);
-                    (call.reg2, call.imm) = (w + 1, 1);
-                    self.emit_call(frame, call, fo, true);
+                    (call.reg2, call.imm) = (w + 1, 0);
+                    let fo = self.cached_getter(frame, &i);
+                    self.emit_call(frame, call, fo, false);
                     self.out.insns[skip].target = self.out.insns.len();
                 }
                 _ => {
@@ -18498,6 +18521,35 @@ impl Lowering<'_> {
     /// root's [`ACCESSOR_EXTRA`] registers.)
     fn via_call_sites(&self) -> bool {
         !self.state.via_calls.is_empty()
+    }
+
+    /// For load `i` of frame `frame`, made a call (see `via_call`): a
+    /// bytecode getter its cache found in a prototype, which the call's
+    /// site binds to (the others are dispatched to, see [`Dispatch`]);
+    /// null if none.
+    fn cached_getter(&self, frame: usize, i: &Insn) -> *mut Object {
+        use crate::object::{ACCESSOR, Class, as_object};
+        let fb = self.out.fbs[frame];
+        let name = fb.name(i);
+        // SAFETY: the cache's ways, and their holders, live objects.
+        unsafe {
+            for k in 0..crate::vm::IC_WAYS {
+                let w = *fb.ic(i.imm as usize).add(k);
+                if w.loc != crate::vm::ACCESSOR_LOC || w.holder.is_null() {
+                    continue;
+                }
+                let s = Obj::from_ptr(w.holder).shape().live();
+                let Some(slot) = s.lookup(name) else { continue };
+                if s.attrs()[slot as usize] & ACCESSOR == 0 {
+                    continue;
+                }
+                let g = Obj::of(*Object::slot(w.holder, s.location(slot))).elem(0);
+                if g.is_cell() && Obj::of(g).class() == Class::Function {
+                    return as_object(g);
+                }
+            }
+        }
+        std::ptr::null_mut()
     }
 
     /// Whether load `origin` (code, offset) is made a call: given up on,

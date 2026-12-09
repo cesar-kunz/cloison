@@ -1818,9 +1818,13 @@ pub struct Vm {
     /// leaving at (see [`get_named_via`]).
     // gc: realm
     pub(crate) get_named_via_fn: *mut Object,
-    /// Its calls (see [`Vm::via_loads`]).
+    /// Loads made calls that the runtime's path answered (see
+    /// [`Vm::via_loads`]).
     // gc: none (a count)
-    via_loads: u64,
+    pub(crate) via_loads: u64,
+    /// The name it loads (see [`get_named_via`]).
+    // gc: none (an atom's number)
+    pub(crate) via_name: Atom,
     /// `String.prototype.charCodeAt` and `String.fromCharCode`, which
     /// compiled code inlines (see `jit::Insn::native`).
     // gc: realm
@@ -2191,6 +2195,7 @@ impl Vm {
             array_pop_fn: std::ptr::null_mut(),
             get_named_via_fn: std::ptr::null_mut(),
             via_loads: 0,
+            via_name: Atom(0),
             char_code_at_fn: std::ptr::null_mut(),
             from_char_code_fn: std::ptr::null_mut(),
             math_sqrt_fn: std::ptr::null_mut(),
@@ -4332,21 +4337,42 @@ impl Vm {
         };
         // (Nor where a typed array before the holder answers a numeric
         // name: `get_named_miss` doesn't cache it either.)
-        if self.is_accessor(h, slot)
-            || name == self.a_name && self.virtual_before(o, h, name).is_some()
-            || self.typed_holder(o, name).is_some()
-        {
+        if name == self.a_name && self.virtual_before(o, h, name).is_some() || self.typed_holder(o, name).is_some() {
             return;
         }
         let loc = h.shape().live().location(slot);
+        // An accessor: a prototype's bytecode getter, for a plain object
+        // but a mapped `arguments` (plain too: its getter's call
+        // `Vm::may_keep` notes; the bit is `RAW_JSON`'s as well, whose
+        // objects are left out with it), its name tagged (`MEGA_GETTER`,
+        // see `MegaEntry`), for the loads made calls only (`get_named_rt_j`
+        // stencils); the others miss it and leave at it (as
+        // `Vm::get_named_rt` does). (The flag is checked here, the entry
+        // keyed by shape: an unmapped `arguments` of the same shape may
+        // note one a mapped one then hits. Sound: a named load of a
+        // mapped `arguments`, or passing it on, sets its code's
+        // `arguments_escape`, which makes its record escape from the
+        // start, as `may_keep` would.)
+        let getter = self.is_accessor(h, slot);
+        if getter
+            && (h == o
+                || o.class() != Class::Plain
+                || o.flags() & crate::object::MAPPED != 0
+                || !Obj::of(h.field(slot)).elem(0).is_cell()
+                || Obj::of(Obj::of(h.field(slot)).elem(0)).class() != Class::Function)
+        {
+            return;
+        }
         let (off, addr) = if h == o {
             (if loc >= 0 { loc } else { !(!loc * 8) }, 0)
         } else {
             (0, unsafe { Object::slot(h.ptr(), loc) } as u64)
         };
+        debug_assert!(name.0 & crate::layout::MEGA_GETTER == 0);
+        let tagged = if getter { name.0 | crate::layout::MEGA_GETTER } else { name.0 };
         self.megas[0].addr = &raw const self.proto_epoch as u64;
         self.megas[mega_index(shape, name.0)] =
-            MegaEntry { shape, name: name.0, epoch: self.proto_epoch, off, _pad: 0, addr };
+            MegaEntry { shape, name: tagged, epoch: self.proto_epoch, off, _pad: 0, addr };
     }
 
     /// [`Vm::mega_note`] for a runtime's keyed load of `o[name]` (`o` a
@@ -6802,6 +6828,39 @@ impl Vm {
             }
         }
         self.get(obj, name).ok()
+    }
+
+    /// The bytecode getter `obj.name` would call (`Vm::get`, with `obj`
+    /// as `this`), for compiled code to call itself (a load made a call:
+    /// `jit::Lowering::via_call`); `None` for any other load, or one that
+    /// [`Vm::get`] makes another way (a proxy's, a realm's primitive's, a
+    /// `length` or `name`, a typed array's element). The getter's call
+    /// is as `Vm::call_getter`'s (its `may_keep` done here).
+    pub(crate) fn getter_of(&mut self, obj: Value, name: Atom) -> Option<Value> {
+        if name == self.a_length || name == self.a_name {
+            return None;
+        }
+        let o = if obj.is_cell() {
+            let o = Obj::of(obj);
+            if !self.realms.is_empty() && self.realm_proto(o).is_some()
+                || crate::proxy::chain_has_proxy(self, o)
+                || self.typed_holder(o, name).is_some()
+            {
+                return None;
+            }
+            o
+        } else if obj.is_number() {
+            self.number_prototype_obj()
+        } else {
+            // (A boolean's too, through `get_named_via`.)
+            return None;
+        };
+        let g = Obj::of(self.accessor(o, name)?).elem(0);
+        if !g.is_cell() || Obj::of(g).class() != Class::Function {
+            return None;
+        }
+        self.may_keep(obj);
+        Some(g)
     }
 
     pub(crate) fn set_keyed(&mut self, obj: Value, key: Value, value: Value) -> Result<()> {
@@ -9647,9 +9706,11 @@ impl Vm {
         jit.as_ref().map_or(0, |f| f.bound_direct_calls())
     }
 
-    /// The loads compiled code made by calling a native, where the
-    /// runtime's path would have left at a bytecode getter (for tests: only
-    /// those, not every load of such a site).
+    /// The loads of sites compiled code made calls (where the runtime's
+    /// path kept leaving at a bytecode getter) that the runtime's path
+    /// answered with a function to call: the getter, or the native that
+    /// loads (for tests: not a load the site's probe of `Vm::megas`
+    /// answered, nor one of a data property).
     pub fn via_loads(&self) -> u64 {
         self.via_loads
     }
@@ -10574,10 +10635,12 @@ fn function_call(vm: &mut Vm, this: Value, args: Args<'_>) -> Result<Value> {
 /// to the interpreter, at a bytecode getter (see `jit::Lowering::via_call`).
 /// As a native, it may call the getter, after which compiled code goes on
 /// as after any call.
-fn get_named_via(vm: &mut Vm, this: Value, args: Args<'_>) -> Result<Value> {
-    vm.via_loads += 1;
-    let name = args.first().filter(|a| a.is_int32()).map_or(vm.a_length, |a| Atom(a.as_i32_unchecked() as u32));
-    vm.get(this, name)
+///
+/// Its name is [`Vm::via_name`], which the runtime's path set as it
+/// returned this function for the site to call (`jit::rt_get_named_call`),
+/// as it returns a bytecode getter to call: the same call, of no argument.
+fn get_named_via(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<Value> {
+    vm.get(this, vm.via_name)
 }
 
 /// `this[length++] = v` for each argument (a failed store throws), as

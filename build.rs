@@ -110,6 +110,27 @@ fn main() {
         .collect();
     assert!(violations.is_empty(), "stencils the JIT can't copy as they are:\n{}", violations.join("\n"));
 
+    // The narrow stores the marker-word check says nothing about,
+    // pinned per stencil: they are the reach it does not have, and the
+    // figures in docs/README-long.md are hand-copied, so a change here
+    // is a change worth noticing. Per stencil rather than as one total,
+    // so one store entering the set and another leaving it cannot
+    // cancel out. All 26 on arm64 are the inlined `concat_short` of the
+    // `add_g*__slow` family, where two paths disagree about a pointer
+    // walked along a loop; update the list with whatever moved it.
+    let mut not_judged = verify::STORES_NOT_JUDGED.lock().unwrap().clone();
+    not_judged.sort();
+    let mut expected: Vec<(String, usize)> = match arch.as_str() {
+        "aarch64" => (0..12).map(|k| (format!("add_g{k}__slow"), 2)).chain([("add_m__slow".to_string(), 2)]).collect(),
+        _ => Vec::new(),
+    };
+    expected.sort();
+    assert_eq!(
+        not_judged, expected,
+        "{arch}: the stencils with narrow stores this check declines to judge have changed; if that is \
+         meant, update this list and the table in docs/README-long.md"
+    );
+
     let mut entries = match arch.as_str() {
         "aarch64" => compact_arm64(extracted),
         "x86_64" => compact_x86(extracted),
@@ -1121,7 +1142,10 @@ const R_X86_64_PLT32: u32 = 4;
 /// targets the final `jmp`.
 fn swap_x86_final_branch(code: &mut [u8], relocs: &mut [Reloc]) {
     use verify::x86::{decode, is_rel32_jump};
-    let Ok(insns) = decode(code) else { return };
+    // No retargeted branches to declare: this wants where the
+    // instructions are and what the last two branch on, not what the
+    // registers hold.
+    let Ok(insns) = decode(code, &[]) else { return };
     let [.., jcc, jmp] = &insns[..] else { return };
     if !(is_rel32_jump(code, jcc) && code[jcc.at] == 0x0F && is_rel32_jump(code, jmp) && code[jmp.at] == 0xE9) {
         return;
@@ -1161,7 +1185,7 @@ fn fold_x86_stubs(code: &mut Vec<u8>, relocs: &mut Vec<Reloc>) {
     use verify::x86::{decode, is_rel32_jump};
     let pc32 = |r: &Reloc| matches!(r.r_type, R_X86_64_PC32 | R_X86_64_PLT32);
     loop {
-        let Ok(insns) = decode(code) else { return };
+        let Ok(insns) = decode(code, &[]) else { return };
         let [.., before, stub] = &insns[..] else { return };
         if !(is_rel32_jump(code, stub) && code[stub.at] == 0xE9) {
             return;

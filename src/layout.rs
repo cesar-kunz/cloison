@@ -297,6 +297,16 @@ pub struct Header {
 /// in-object slots start.
 pub const HEADER_BYTES: usize = core::mem::offset_of!(Header, code);
 const _: () = assert!(HEADER_BYTES == 32);
+
+// The four words the concurrent marker loads once and follows, at the
+// offsets `build/verify.rs`'s `MARKER_WORDS` checks the stencils' stores
+// against: moving one without moving those fails here.
+const _: () = {
+    assert!(core::mem::offset_of!(Header, shape) == 0);
+    assert!(core::mem::offset_of!(Header, props) == 16);
+    assert!(core::mem::offset_of!(Header, elems) == 24);
+    assert!(core::mem::offset_of!(Header, code) == 32);
+};
 /// An object's header in words: a cell for a plain object or an array has
 /// this many and its in-object slots.
 pub const HEADER_WORDS: usize = HEADER_BYTES / 8;

@@ -8800,6 +8800,16 @@ impl Vm {
     /// Load `module`'s functions, the first into `into` if given (a stub
     /// compiled: see [`Vm::compile_lazy`]).
     fn load_functions(&mut self, module: Module, into: Option<*const Code>) -> Vec<*const Code> {
+        // The front end's bytecode is right by construction, and the
+        // interpreter indexes registers and upvalues without checking
+        // (`interp::reg`, `op_lda_upvalue`): a code generator bug would
+        // read or write out of bounds instead of failing cleanly. Debug
+        // builds check the structure here, where every function loaded
+        // passes, a stub as it is compiled included.
+        #[cfg(debug_assertions)]
+        if let Err(e) = crate::asm::verify_generated(&module) {
+            panic!("the code generator produced bytecode that isn't safe to run: {e}");
+        }
         let recursive = recursive_functions(&module);
         static QUICKEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let quicken = *QUICKEN.get_or_init(|| std::env::var_os("CLOISON_NO_QUICKEN").is_none());

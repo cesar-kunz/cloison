@@ -1265,6 +1265,8 @@ fn global_eval_raw(vm: &mut Vm, source: &[u16], strict: bool) -> Result<Value> {
                 lexical: Vec::new(),
                 constants: Vec::new(),
                 annex_b: module.annex_b.clone(),
+                // Only the declarations are read from this one.
+                eval_upvalues: 0,
             };
             let code = vm.load(module);
             let e = crate::vm::EvalCode {

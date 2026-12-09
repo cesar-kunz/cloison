@@ -346,8 +346,9 @@ Of the stencils, as `build.rs` compiles them:
   decodes exactly to its end -- on x86-64, where a byte string may fail
   to decode at all; on arm64 every 32-bit word is some instruction, so
   there only the length is in question; each relocation patches one
-  instruction's field; local branches land on an instruction; no PC-relative reference
-  without a relocation, because the JIT copies code and not data; no call
+  instruction's field; local branches land on an instruction; no
+  PC-relative reference without a relocation, because the JIT copies code
+  and not data; no call
   through a register, so a stencil reaches Rust only through a
   `cloison_rt_*` symbol (the regexp stencils, which call no runtime
   function, are exempt by name); and an exit leaves before the stencil has
@@ -513,6 +514,87 @@ that a register read is defined on every path that reaches it. (An
 `Intrinsic`'s id is not among them: nothing checks it, and
 `INTRINSICS[id]` panics on a bad one rather than reading out of
 bounds.)
+
+### Undefined behaviour and data races
+
+Three surfaces carry the engine's concurrency, and each is verified
+differently:
+
+- **The embedding API.** A `Vm` and its values stay on the thread that
+  made them, and nothing but auto traits enforces it: there is no
+  `unsafe impl Send` or `Sync` in `src/`, and `compile_fail,E0277`
+  doctests (`src/vm.rs`, the "Threads" doc) prove `Vm` and `Value` are
+  neither, and that a `Local`, a `Global`, an `Error` and a scoped local
+  are not `Send`. This half is checked by the compiler, on every build.
+- **The mutator against the marker thread.** The contract is
+  `layout::Header`'s: a word the marker reads — an object's `shape`,
+  `props`, `elems` or `code` — is written with one naturally-aligned
+  64-bit atomic store, never split or merged, because the marker loads
+  such a word once and follows it. The ordering differs by word. The
+  `shape` is the one with a fence on each side: a shape is published by
+  the `fence(Release)` in `Vm::add_shape`, which comes after the shape's
+  initialization and before any store of its address, and the marker
+  reads the word with a single Acquire load in `drain_to_in` and passes
+  it down without reading it again, so the shape it follows is the one
+  it acquired. The other three are Relaxed both ways, Release where the
+  marker follows the word into what was written before it (`code`: a
+  function's `Code`, a `Regex`; a flat string's `elems`); Relaxed is
+  enough there because the marker never follows a pointer to a young
+  cell, so every cell it traces was initialized before a pause handed
+  the marking over under a mutex. `layout::Racy` and `layout::Published`
+  make the rule a type: `get` for the mutator or a pause, `load` for
+  another thread, `acquire`/`publish` where an ordering is needed, `init`
+  for a young cell. Where no type reaches, compiled code's stores to
+  those four words are checked as the stencils compile ("What the build
+  checks" above); the slots and elements through `*mut Value` and the
+  metadata follow the rules by hand (see [gc.md](gc.md), "What the
+  compiler checks of the concurrent marking").
+- **Agents.** Each has its own VM and heap on its own thread. All that
+  JavaScript can reach across them is a `SharedArrayBuffer`'s block, the
+  one waiter list for the process that `Atomics.wait`, `waitAsync` and
+  `notify` share (`shared::WAITERS`)
+  and the agent's mailbox (`agent.rs`). Below that, any two VMs in one
+  process share process-wide state whatever they run:
+  `heap::space().free`, the slices no heap has; `jit::EXEC_RANGE`, where
+  executable pages were last placed; and `gc::CODE_EPOCH`.
+
+The review process, when the question is whether a word may be read or
+written concurrently:
+
+1. **Read the contract, then every access against it.** For each word
+   the marker reads, which accessor the reader uses and whether the
+   writer can be concurrent at all. A plain `get()` on a path the marker
+   runs is a defect even where no writer races it today, because the
+   types exist to keep the next writer from being added silently.
+2. **Check the locking before believing a race.** For a suspected race
+   between two sites, whether both hold the same lock, and for two locks,
+   in which order; a report whose two stacks both hold one mutex is a
+   property of the tool, not of the code.
+3. **Run ThreadSanitizer at several scales, with controls** — one test,
+   a few tests on few threads, one target, the whole suite — and compare.
+   A report that doesn't reproduce in a short run says nothing: TSan
+   recycles thread slots, and this engine churns a marker thread per VM
+   plus a helper pool per pause, so a long run can report races between
+   two accesses that provably hold one lock.
+4. **Bound the engine's own churn as a second control**:
+   `CLOISON_GC_THREADS=1` leaves a pause no helper threads (the marker
+   thread stays), and `CLOISON_GC_STW=1` drops the marker thread too,
+   which separates a real ordering gap from the tool's bookkeeping.
+5. **Fault injection where the window is too narrow to hit.** The GC's
+   check modes are the oracles (`CLOISON_GC_VERIFY`,
+   `CLOISON_GC_CHECK_BARRIER`), and `CLOISON_GC_STW` the differential: a
+   concurrent marking that disagrees with a stop-the-world one is a bug
+   whichever way it falls.
+
+As of 2026-12-09 the static half of this holds and the dynamic half does
+not: `scripts/tsan.sh` exits before it reaches `tests/heaps.rs`,
+`tests/js.rs` or `tests/scripts/` (a test-only regexp matcher recurses
+once per input unit and overflows its thread's stack under TSan's frames,
+which `RUST_MIN_STACK` works around), its own `CLOISON_NO_JIT=1` fails
+the tests that make a `Vm` of their own and assert that something was
+compiled, and a whole-suite run reports thousands of races that are not
+real. Until those are fixed, treat a TSan report from a long run as
+unverified until it reproduces in a single-test process.
 
 ### Measuring
 

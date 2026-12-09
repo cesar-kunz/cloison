@@ -308,15 +308,27 @@ macro_rules! rt_call_raw {
 /// its end.
 #[cfg(target_arch = "x86_64")]
 macro_rules! rt_call_at {
+    (@redo $s:ident, $f:ident, $a:expr, $b:expr) => {{
+        frame_check!($f, true);
+        redo_check!($f, true);
+        rt_call_raw!($s, $f, $a, $b; in("r13") $s.regs)
+    }};
     ($s:ident, $f:ident, $a:expr, $b:expr) => {{
         frame_check!($f, true);
+        redo_check!($f, false);
         rt_call_raw!($s, $f, $a, $b; in("r13") $s.regs)
     }};
 }
 #[cfg(target_arch = "aarch64")]
 macro_rules! rt_call_at {
+    (@redo $s:ident, $f:ident, $a:expr, $b:expr) => {{
+        frame_check!($f, true);
+        redo_check!($f, true);
+        rt_call_raw!($s, $f, $a, $b; in("x21") $s.regs)
+    }};
     ($s:ident, $f:ident, $a:expr, $b:expr) => {{
         frame_check!($f, true);
+        redo_check!($f, false);
         rt_call_raw!($s, $f, $a, $b; in("x21") $s.regs)
     }};
 }
@@ -325,8 +337,14 @@ macro_rules! rt_call_at {
 /// (`layout::takes_frame`): the arguments in, the result out, as the
 /// register contract above says.
 macro_rules! rt_call {
+    (@redo $s:ident, $f:ident, $a:expr, $b:expr $(; $($extra:tt)*)?) => {{
+        frame_check!($f, false);
+        redo_check!($f, true);
+        rt_call_raw!($s, $f, $a, $b $(; $($extra)*)?)
+    }};
     ($s:ident, $f:ident, $a:expr, $b:expr $(; $($extra:tt)*)?) => {{
         frame_check!($f, false);
+        redo_check!($f, false);
         rt_call_raw!($s, $f, $a, $b $(; $($extra)*)?)
     }};
 }
@@ -352,13 +370,51 @@ macro_rules! frame_check {
     };
 }
 
+/// That runtime function `$f` may answer `RT_REDO`
+/// (`layout::returns_redo`) if and only if it is called through
+/// `rt_call_redo!` (`$redo`), checked as the stencil compiles: one that
+/// may must have the sentinel branched on, or `u64::MAX` would be taken
+/// for a result, and one that may not must not pay for the branch nor
+/// leave where a result happens to be `u64::MAX`.
+macro_rules! redo_check {
+    ($f:ident, $redo:literal) => {
+        const {
+            assert!(
+                layout::returns_redo(stringify!($f)) == $redo,
+                concat!(
+                    "`",
+                    stringify!($f),
+                    "`: call it with rt_call_redo! if and only if it is in layout::RETURNS_REDO"
+                )
+            )
+        }
+    };
+}
+
 /// `jit::RT_REDO`: a runtime call's operation left to the interpreter (a
 /// conversion needed a bytecode `valueOf` or `toString`).
 const RT_REDO: u64 = u64::MAX;
 
-/// A converting runtime call's result `$r`, or leave before the instruction
-/// for the interpreter to make it (see `RT_REDO`).
-macro_rules! rt_redo {
+/// A converting runtime call's result, or leave before the instruction
+/// for the interpreter to make it (see `RT_REDO`). `$at`: the callee
+/// takes the frame, so `rt_call_at!`'s contract (`frame_check!`).
+macro_rules! rt_call_redo {
+    (at $s:ident, $f:ident, $a:expr, $b:expr) => {
+        rt_redo_of!($s, rt_call_at!(@redo $s, $f, $a, $b))
+    };
+    ($s:ident, $f:ident, $a:expr, $b:expr $(; $($extra:tt)*)?) => {
+        rt_redo_of!($s, rt_call!(@redo $s, $f, $a, $b $(; $($extra)*)?))
+    };
+}
+
+/// The sentinel branch of [`rt_call_redo`]: its own macro only because
+/// the call it wraps has to be expanded in the same body.
+///
+/// The arm it calls is spelled `@redo` so that it reads as internal to
+/// [`rt_call_redo`]: writing `rt_call!(redo ...)` by hand would satisfy
+/// `redo_check!` -- declaring the callee one that may answer `RT_REDO`
+/// -- while leaving out the branch below that acts on the answer.
+macro_rules! rt_redo_of {
     ($s:ident, $r:expr) => {{
         let r: u64 = $r;
         if r == RT_REDO {
@@ -383,26 +439,26 @@ macro_rules! leave_if_panicked {
 /// `cloison_rt_add(a, b)`.
 macro_rules! rt_add {
     ($s:ident, $a:expr, $b:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call_at!($s, cloison_rt_add, $a, $b)))
+        Value::from_bits(rt_call_redo!(at $s, cloison_rt_add, $a, $b))
     };
 }
 /// `cloison_rt_inc(a)`.
 macro_rules! rt_inc {
     ($s:ident, $a:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call!($s, cloison_rt_inc, $a, Value::UNDEFINED)))
+        Value::from_bits(rt_call_redo!($s, cloison_rt_inc, $a, Value::UNDEFINED))
     };
 }
 /// `cloison_rt_less_than(a, b)`.
 macro_rules! rt_less_than {
     ($s:ident, $a:expr, $b:expr) => {
-        rt_redo!($s, rt_call!($s, cloison_rt_less_than, $a, $b)) & 1 != 0
+        rt_call_redo!($s, cloison_rt_less_than, $a, $b) & 1 != 0
     };
 }
 
 /// `cloison_rt_mod(a, b)`: `a % b` for any `a` and a number `b`.
 macro_rules! rt_mod {
     ($s:ident, $a:expr, $b:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call!($s, cloison_rt_mod, $a, $b)))
+        Value::from_bits(rt_call_redo!($s, cloison_rt_mod, $a, $b))
     };
 }
 /// `cloison_rt_to_int32(a)`: ToInt32(ToNumber(a)). A number or a boolean
@@ -420,14 +476,14 @@ macro_rules! rt_to_int32 {
         } else if let Some(i) = (is_number($s.tag, a)).then(|| f64_to_int32($s.tag.decode_f64(a))).flatten() {
             i
         } else {
-            rt_redo!($s, rt_call!($s, cloison_rt_to_int32, a, Value::UNDEFINED)) as u32 as i32
+            rt_call_redo!($s, cloison_rt_to_int32, a, Value::UNDEFINED) as u32 as i32
         }
     }};
 }
 /// `cloison_rt_loose_eq(a, b)`: `a == b`.
 macro_rules! rt_loose_eq {
     ($s:ident, $a:expr, $b:expr) => {
-        rt_redo!($s, rt_call!($s, cloison_rt_loose_eq, $a, $b)) & 1 != 0
+        rt_call_redo!($s, cloison_rt_loose_eq, $a, $b) & 1 != 0
     };
 }
 /// `cloison_rt_to_boolean(a)`. (No way out after it: it can't panic, see
@@ -3718,30 +3774,30 @@ with_gprs!(gpr_pairs! slot_cmp_pair);
 /// `r - acc` etc. through the runtime, for any values.
 macro_rules! rt_sub {
     ($s:ident, $acc:expr, $r:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call!($s, cloison_rt_sub, $acc, $r)))
+        Value::from_bits(rt_call_redo!($s, cloison_rt_sub, $acc, $r))
     };
 }
 macro_rules! rt_mul {
     ($s:ident, $acc:expr, $r:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call!($s, cloison_rt_mul, $acc, $r)))
+        Value::from_bits(rt_call_redo!($s, cloison_rt_mul, $acc, $r))
     };
 }
 macro_rules! rt_div {
     ($s:ident, $acc:expr, $r:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call!($s, cloison_rt_div, $acc, $r)))
+        Value::from_bits(rt_call_redo!($s, cloison_rt_div, $acc, $r))
     };
 }
 /// `cloison_rt_compare(a, b)`: how `a` compares with `b` (see `order`).
 macro_rules! rt_compare {
     ($s:ident, $a:expr, $b:expr) => {
-        rt_redo!($s, rt_call!($s, cloison_rt_compare, $a, $b)) as u32 & 3
+        rt_call_redo!($s, cloison_rt_compare, $a, $b) as u32 & 3
     };
 }
 /// `cloison_rt_strict_eq(a, b)`: `a === b`. (It converts nothing: it
 /// leaves, as `RT_REDO`, only on a panic, see `jit::unwinding`.)
 macro_rules! rt_strict_eq {
     ($s:ident, $a:expr, $b:expr) => {
-        rt_redo!($s, rt_call!($s, cloison_rt_strict_eq, $a, $b)) & 1 != 0
+        rt_call_redo!($s, cloison_rt_strict_eq, $a, $b) & 1 != 0
     };
 }
 

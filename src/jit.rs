@@ -799,6 +799,20 @@ fn has_stencil(name: &str) -> bool {
     Instance::find(name).is_some()
 }
 
+/// [`unwinding`] of a runtime function `$f` whose answer may be
+/// [`RT_REDO`], asserting as it compiles that `layout::RETURNS_REDO`
+/// says so. That list is what the stencils read to decide whether to
+/// branch on the sentinel (`redo_check!`), so a wrapper answering it
+/// without being in the list would have its `u64::MAX` taken for a
+/// value. The converse, a listed function whose wrapper never answers a
+/// redo, costs a dead branch and nothing else, and is not checked.
+macro_rules! unwinding_redo {
+    ($f:ident, $body:expr) => {{
+        const { assert!(crate::layout::returns_redo(stringify!($f))) };
+        unwinding(RT_REDO, $body)
+    }};
+}
+
 // ---- Runtime functions called from stencil slow paths (C ABI) ----
 //
 // A panic in one (the heap limit's, `Heap::fresh_blocks`) can't unwind
@@ -815,7 +829,7 @@ fn has_stencil(name: &str) -> bool {
 /// shares it, which is fine while `+` is only numeric; strings will need a
 /// helper per order.
 extern "C" fn cloison_rt_add(a: Value, b: Value, regs: *mut Value) -> u64 {
-    unwinding(RT_REDO, || rt_add(a, b, regs))
+    unwinding_redo!(cloison_rt_add, || rt_add(a, b, regs))
 }
 
 fn rt_add(acc: Value, r: Value, regs: *mut Value) -> u64 {
@@ -1029,7 +1043,7 @@ fn converting(f: impl FnOnce() -> u64) -> u64 {
 }
 
 extern "C" fn cloison_rt_inc(a: Value) -> u64 {
-    unwinding(RT_REDO, || rt_inc(a))
+    unwinding_redo!(cloison_rt_inc, || rt_inc(a))
 }
 
 fn rt_inc(a: Value) -> u64 {
@@ -1040,7 +1054,7 @@ fn rt_inc(a: Value) -> u64 {
 }
 
 extern "C" fn cloison_rt_less_than(a: Value, b: Value) -> u64 {
-    unwinding(RT_REDO, || rt_less_than(a, b))
+    unwinding_redo!(cloison_rt_less_than, || rt_less_than(a, b))
 }
 
 fn rt_less_than(a: Value, b: Value) -> u64 {
@@ -1197,7 +1211,7 @@ fn rt_create_object(shape: Value, _: Value, regs: *mut Value) -> u64 {
 
 /// How `a` compares with `b`: 0 less, 1 equal, 2 greater, 3 unordered.
 extern "C" fn cloison_rt_compare(a: Value, b: Value) -> u64 {
-    unwinding(RT_REDO, || rt_compare(a, b))
+    unwinding_redo!(cloison_rt_compare, || rt_compare(a, b))
 }
 
 fn rt_compare(a: Value, b: Value) -> u64 {
@@ -1225,7 +1239,7 @@ fn compare(a: Value, b: Value) -> u64 {
 /// Stencils call these as `(acc, r)` for `r - acc` (and `DivSmi`'s as
 /// `(k, acc)` for `acc / k`).
 extern "C" fn cloison_rt_sub(a: Value, b: Value) -> u64 {
-    unwinding(RT_REDO, || rt_sub(a, b))
+    unwinding_redo!(cloison_rt_sub, || rt_sub(a, b))
 }
 
 fn rt_sub(acc: Value, r: Value) -> u64 {
@@ -1233,7 +1247,7 @@ fn rt_sub(acc: Value, r: Value) -> u64 {
 }
 
 extern "C" fn cloison_rt_mul(a: Value, b: Value) -> u64 {
-    unwinding(RT_REDO, || rt_mul(a, b))
+    unwinding_redo!(cloison_rt_mul, || rt_mul(a, b))
 }
 
 fn rt_mul(acc: Value, r: Value) -> u64 {
@@ -1241,7 +1255,7 @@ fn rt_mul(acc: Value, r: Value) -> u64 {
 }
 
 extern "C" fn cloison_rt_div(a: Value, b: Value) -> u64 {
-    unwinding(RT_REDO, || rt_div(a, b))
+    unwinding_redo!(cloison_rt_div, || rt_div(a, b))
 }
 
 fn rt_div(acc: Value, r: Value) -> u64 {
@@ -1262,7 +1276,7 @@ fn arith(op: Op, a: Value, b: Value) -> u64 {
 /// BigInts): a boolean, or [`RT_REDO`] to leave (a panic: flattening a
 /// cons string to compare its units allocates).
 extern "C" fn cloison_rt_strict_eq(a: Value, b: Value) -> u64 {
-    unwinding(RT_REDO, || {
+    unwinding_redo!(cloison_rt_strict_eq, || {
         failpoint!(StrictEq);
         crate::interp::strict_equals(a, b) as u64
     })
@@ -1270,7 +1284,7 @@ extern "C" fn cloison_rt_strict_eq(a: Value, b: Value) -> u64 {
 
 /// `a % b` (`ModSmi`'s slow path; `b` is the immediate).
 extern "C" fn cloison_rt_mod(a: Value, b: Value) -> u64 {
-    unwinding(RT_REDO, || rt_mod(a, b))
+    unwinding_redo!(cloison_rt_mod, || rt_mod(a, b))
 }
 
 fn rt_mod(a: Value, b: Value) -> u64 {
@@ -1280,7 +1294,7 @@ fn rt_mod(a: Value, b: Value) -> u64 {
 
 /// ToInt32(ToNumber(a)), in the low 32 bits.
 extern "C" fn cloison_rt_to_int32(a: Value, b: Value) -> u64 {
-    unwinding(RT_REDO, || rt_to_int32(a, b))
+    unwinding_redo!(cloison_rt_to_int32, || rt_to_int32(a, b))
 }
 
 fn rt_to_int32(a: Value, _: Value) -> u64 {
@@ -1290,7 +1304,7 @@ fn rt_to_int32(a: Value, _: Value) -> u64 {
 
 /// `a == b`.
 extern "C" fn cloison_rt_loose_eq(a: Value, b: Value) -> u64 {
-    unwinding(RT_REDO, || rt_loose_eq(a, b))
+    unwinding_redo!(cloison_rt_loose_eq, || rt_loose_eq(a, b))
 }
 
 fn rt_loose_eq(a: Value, b: Value) -> u64 {

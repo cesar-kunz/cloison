@@ -225,7 +225,53 @@ unsafe fn index_at(pc: *const u8, off: usize) -> u32 {
 /// Read a register operand at `pc + off` and return a pointer to that register.
 #[inline(always)]
 unsafe fn reg(pc: *const u8, off: usize, regs: *mut Value) -> *mut Value {
-    unsafe { regs.add(*pc.add(off) as usize) }
+    unsafe {
+        let r = *pc.add(off) as usize;
+        // The operand is the front end's, checked when the function was
+        // loaded (`asm::verify_generated`); this catches one damaged
+        // after that, by quickening or a rewrite. A frame compiled code
+        // made has no `Code` (as `op_return` reads it).
+        #[cfg(debug_assertions)]
+        {
+            let code = frame_code(regs);
+            if !code.is_null() {
+                let nregs = code.live().nregs as usize;
+                debug_assert!(r < nregs, "register {r} past the frame's {nregs}");
+            }
+        }
+        regs.add(r)
+    }
+}
+
+/// Check that upvalue index `k`, the operand of an upvalue instruction,
+/// is one of those of the closure the frame runs: the interpreter reads
+/// it without a check, so a capture-layout bug in the front end would
+/// read or write out of bounds (`asm::verify_generated` checks the
+/// operands at load).
+///
+/// The bound is the closure's code's, not the frame's: a direct eval's
+/// code runs in the frame of the function that called it and reads that
+/// function's upvalues (`js::compile_direct_eval_source`'s `bound`),
+/// which its own code declares none of.
+#[cfg(debug_assertions)]
+#[inline(always)]
+unsafe fn check_upvalue(regs: *mut Value, k: usize) {
+    unsafe {
+        let f: *const crate::object::Object = header(regs, FUNC);
+        if f.is_null() {
+            return;
+        }
+        // `code_or_null` answers for any class with a code word (a
+        // `RegExp`'s is a `Regex`), so ask for a function's: only one
+        // lands in `FUNC`, which is the invariant this is checking
+        // against, not one to assume here.
+        let o = Obj::from_ptr(f.cast_mut());
+        let code = if o.class() == crate::object::Class::Function { o.code_or_null() } else { return };
+        if !code.is_null() {
+            let n = code.live().upvalues.len();
+            debug_assert!(k < n, "upvalue {k} of a function with {n}");
+        }
+    }
 }
 
 /// Both operands as `f64` if both are numbers (int32 or double).
@@ -1580,12 +1626,16 @@ handlers! {
 
     fn op_lda_upvalue(pc, acc, regs, tag) {
         let f: *const crate::object::Object = header(regs, FUNC);
+        #[cfg(debug_assertions)]
+        check_upvalue(regs, index_at(pc, 1) as usize);
         let u = *Vm::upvalues(Obj::from_ptr(f.cast_mut())).add(index_at(pc, 1) as usize);
         next!(any, Op::LdaUpvalue.size(), *(*u).at)
     }
 
     fn op_sta_upvalue(pc, acc, regs, tag) {
         let f: *const crate::object::Object = header(regs, FUNC);
+        #[cfg(debug_assertions)]
+        check_upvalue(regs, index_at(pc, 1) as usize);
         let u = *Vm::upvalues(Obj::from_ptr(f.cast_mut())).add(index_at(pc, 1) as usize);
         crate::layout::store_word((*u).at, acc);
         // (A closed upvalue's variable is its own `closed`, in the heap.)
@@ -3324,6 +3374,8 @@ handlers! {
 
     fn op_lda_upvalue_star(pc, acc, regs, tag) {
         let f: *const crate::object::Object = header(regs, FUNC);
+        #[cfg(debug_assertions)]
+        check_upvalue(regs, index_at(pc, 1) as usize);
         let u = *Vm::upvalues(Obj::from_ptr(f.cast_mut())).add(index_at(pc, 1) as usize);
         star!(Op::LdaUpvalue.size(), *(*u).at)
     }

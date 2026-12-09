@@ -771,7 +771,16 @@ fn generate_with<'p>(
     } else {
         Vec::new()
     };
-    let module = Module { lexical, constants, annex_b, functions, script: 0, declared, function_names };
+    let module = Module {
+        lexical,
+        constants,
+        annex_b,
+        functions,
+        script: 0,
+        declared,
+        function_names,
+        eval_upvalues: p.eval_upvalues.len(),
+    };
     Ok((module, std::mem::take(&mut scopes.upvalues[root])))
 }
 
@@ -849,7 +858,7 @@ const SPARE_REGS: usize = 16;
 
 /// Inline-cache slots past which instructions share them (see `Gen::ic`),
 /// which bounds the caches of a huge function (a big generated script's).
-const SHARED_ICS: usize = 60000;
+pub(crate) const SHARED_ICS: usize = 60000;
 
 /// An index into one of a function's tables (inline caches, constants,
 /// nested functions) as its 4-byte operand. The JIT keeps them in `i32`s;

@@ -269,7 +269,7 @@ path.
 | `set_own`, `set_tr` (guard, store, barrier) | 24, 26 | 26–29: the barrier's layout |
 | `set_own_nc`, `set_tr_nc`, `set_oop_nc`, `set_tro_nc` | 17–26 | gap or `path`: the barrier's layout |
 | `get_named_rt` (megamorphic: a probe of the shape's table) | 23 | 25 (`_m` 28: a `push rbp`) |
-| `get_named_rt_j` (the same, at a site given up on, calling getters) | 23 | 25, as `get_named_rt` |
+| `get_named_rt_j` (the same, at a site given up on, calling getters) | 23 | 28: `get_named_rt`'s and a `push rbp` and a copy for the getter's probe (`_m` 30); a getter's hit 37 |
 | `set_named_rt` | 42 for an any-value field | `path` (25); `_m` 54 |
 | `set_named_rt_i` | 27 (no barrier for an int) | 28 |
 | `test_instanceof_m` | 21 | 27 for a plain function (30 for a function of the cache's third entry): the function's entry picked by its offset; spills for the walk on a miss |

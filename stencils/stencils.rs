@@ -90,9 +90,9 @@ mod layout;
 
 use layout::{
     CARD, COLOR, CONS_MIN, EVAC, DirectSite, GRANULE, SLICE, FIELD_ANY, FIELD_INT, FIELD_NUM, HEADER_WORDS, HeapPtrs, InstanceOfEntry, IterGuard,
-    LARGE, MegaEntry, MegaStore, NO_ELEMENTS, PUSH_WAYS, PushCache, ShapeHead, VALUES, YOUNG, card_mark, cell,
+    CALL_TAG, LARGE, MEGA_GETTER, MegaEntry, MegaStore, NO_ELEMENTS, PUSH_WAYS, PushCache, ShapeHead, VALUES, YOUNG, card_mark, cell,
     Class, EXTERNAL, FAR, FROZEN, LENGTH_READ_ONLY, MAPPED, SEALED, SPARSE, FUNC_OFF, FLAGS_OFF, CONSTRUCT_FLAG, EXIT_CODE_OFF, Upvalue, class, color_byte, elems_cap, header, header_word, meta_load, meta_store, payload_cell, store_word, props_cap, set_header_word, dispatch_slot,
-    mega_index, mega_pair, shape_of, class_kind,
+    mega_index, mega_pair, shape_of, class_kind, is_call_tagged,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -175,6 +175,7 @@ unsafe extern "C" {
     fn cloison_rt_for_in_has();
     fn cloison_rt_get_keyed();
     fn cloison_rt_get_named();
+    fn cloison_rt_get_named_call();
     fn cloison_rt_set_named();
     fn cloison_rt_create_regexp();
     fn cloison_rt_type_of();
@@ -6405,24 +6406,68 @@ macro_rules! property_location {
         // target x86_64 set_named_rt_m: 43 now 57 as `_g`, the slot loaded first, with `push rbp`, the value copied for the int32's conversion (2026-12-05)
         // target aarch64 set_named_rt_g{}: 47 now 49 the probe (way 1 cold), `str x20, [x24, x10]`, the barrier (15) (2026-10-28; the int32 copied for a double field's conversion, 2026-12-05)
         // target aarch64 set_named_rt_m: 48 fallthrough 45 (the int32 copied for a double field's conversion; the fall-through stores a value no barrier needs, the barrier's test and a transition's capacity in `props`' cell cold; 2026-10-28)
-        // As `get_named_rt_`, but jumping where it would leave (to a
-        // call of a native that loads: a site at a bytecode getter, see
-        // `Lowering::via_call`), `acc` `undefined`.
-        // target x86_64 get_named_rt_j_g{}: 23 now 25 as `get_named_rt_g{}`, the same hit falling through
-        // target x86_64 get_named_rt_j_m: 24 now 26 as `get_named_rt_m`
+        // As `get_named_rt_`, at a load made a call (a site at bytecode
+        // getters, see `Lowering::via_call`): jumping to the call with the
+        // function to call in `acc`, the getter of a prototype's entry in
+        // the table (`vm::MegaEntry`'s with `MEGA_GETTER`), or else the one the runtime
+        // returns (tagged with `CALL_TAG`): the getter `Vm::get` would
+        // call, or the native that loads (`vm::get_named_via`). The
+        // getter's entry is the same probe's, its name tagged: on x86-64
+        // its hit is 37, the probe (19), the tagged name (3), the epoch
+        // (4), the pair, its elements, the getter (3), cell (4), class (2),
+        // `mov r12, rax`, the jump (a second probe after `mega_load`'s
+        // took 48; in `__slow`, 60). The data hits pay for it a `push rbp`
+        // (and on `_m` a copy). Plain sites' `get_named_rt` is unchanged.
+        // target x86_64 get_named_rt_j_g{}: 23 now 28 as `get_named_rt_g{}`, the same hit falling through, with `push rbp; pop rbp` and the name's copy for the tagged compare
+        // target x86_64 get_named_rt_j_m: 24 now 30 as `get_named_rt_m`, and the name's copy
         // target aarch64 get_named_rt_j_g{}: 29 now 30 as `get_named_rt_g{}`
         // target aarch64 get_named_rt_j_m: 30 now 31 as `get_named_rt_m`
         stencil_slow!("get_named_rt_j_", loc!($loc); |s| {
             let o = get!($loc, s);
-            if let Some(v) = mega_load(s.tag, o) {
-                s.acc = v;
-                next!(s)
+            // (`mega_load`'s probe, and on a miss of the name a prototype's
+            // getter for the receiver's shape: its entry's name tagged with
+            // `MEGA_GETTER`, which the other loads miss, see `vm::MegaEntry`.)
+            if is_cell_g(s.tag, o) {
+                let p = o.to_bits() as *mut u8;
+                let shape = (*header(p)).shape;
+                let t = imm64b() as *const MegaEntry;
+                let e = t.add(mega_index(shape, imm64() as u32) - 1);
+                if (*e).shape == shape {
+                    let addr = (*e).addr as *const Value;
+                    let epoch = || (*e).epoch == *((*t.sub(1)).addr as *const u32);
+                    if is_name_at::<{ core::mem::offset_of!(MegaEntry, name) }, _>(e) {
+                        if core::hint::likely(addr.is_null()) {
+                            let off = (*e).off as isize;
+                            let at = if core::hint::likely(off >= 0) { p.offset(off) } else { props(p).offset(!off) };
+                            s.acc = *(at as *const Value);
+                            next!(s)
+                        }
+                        if epoch() {
+                            s.acc = *addr;
+                            next!(s)
+                        }
+                    } else if (*e).name == imm64() as u32 | MEGA_GETTER && epoch() {
+                        // The prototype's slot holds the accessor pair, an
+                        // array of the getter and the setter, the getter a
+                        // bytecode function when noted, checked again (the
+                        // slot may hold another pair since). Called with
+                        // `o` as `this`.
+                        let g = *((*cell(*addr)).elems as *const Value);
+                        if is_cell(s.tag, g) && (*cell(g)).class == class::FUNCTION {
+                            s.acc = g;
+                            jump!(s)
+                        }
+                    }
+                }
             }
             slow!(s)
         }; |s| {
-            let r = rt_call!(s, cloison_rt_get_named, get!($loc, s), Value::from_bits(imm64()));
+            let r = rt_call!(s, cloison_rt_get_named_call, get!($loc, s), Value::from_bits(imm64()));
             if r == 0 {
-                s.acc = Value::UNDEFINED;
+                exit!(s)
+            }
+            if is_call_tagged(r) {
+                s.acc = Value::from_bits(r ^ CALL_TAG);
                 jump!(s)
             }
             s.acc = Value::from_bits(r);

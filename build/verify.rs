@@ -390,6 +390,28 @@ pub fn check(name: &str, arch: &str, code: &[u8], relocs: &[Reloc]) -> Vec<Strin
     if insns.is_empty() {
         return vec!["no code".into()];
     }
+    // What the decoder claims each instruction does to the registers,
+    // for `scripts/arm64-decoder-audit.py` to diff against a real
+    // disassembler: the whole analysis rests on `arm64::reg_effects`
+    // reading destinations out of a hand-rolled decoder, and five
+    // reviews running to 2026-12-11 each found another encoding whose
+    // low five bits are not `Rd`. One line per instruction: stencil,
+    // offset, the word, the registers written, the ones a write could
+    // not be vouched for, and the `dst:src:delta` of a derived pointer.
+    if arch == "aarch64"
+        && let Ok(path) = std::env::var("CLOISON_DECODER_DUMP")
+    {
+        use std::io::Write;
+        let mut out = String::new();
+        for i in &insns {
+            let w = u32::from_le_bytes(code[i.at..i.at + 4].try_into().unwrap());
+            let csv = |v: &[u8]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(",");
+            let off = i.offset.map_or(String::new(), |(d, s, k)| format!("{d}:{s}:{k}"));
+            out.push_str(&format!("{name}\t{:#x}\t{w:08x}\t{}\t{}\t{off}\n", i.at, csv(&i.writes), csv(&i.unknown)));
+        }
+        let _ =
+            std::fs::OpenOptions::new().create(true).append(true).open(path).map(|mut f| f.write_all(out.as_bytes()));
+    }
     let starts: std::collections::HashSet<usize> = insns.iter().map(|i| i.at).collect();
     let index_of = |at: usize| insns.binary_search_by_key(&at, |i| i.at).ok();
     let containing = |off: usize| insns.iter().position(|i| (i.at..i.at + i.len).contains(&off));

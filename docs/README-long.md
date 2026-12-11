@@ -430,6 +430,21 @@ Of the stencils, as `build.rs` compiles them:
   x86-64 the question does not arise: iced-x86 reports which registers an
   instruction writes, so the decoder asks rather than assumes.
 
+  That the arm64 decoder reads destinations right is measured, not
+  assumed: `scripts/arm64-decoder-audit.py` dumps what it claims for
+  every instruction of every stencil (the build writes the dump when
+  `CLOISON_DECODER_DUMP` is set) and diffs it against llvm-mc. Over
+  116,374 instructions, 5,871 distinct encodings, the two agree exactly:
+  no register written that the decoder misses, and none recorded that the
+  instruction does not write. The diff found one bug on its first run --
+  a store was taken to write the register it stores from, which forgot a
+  pointer in 625 places, among them every `stp x29, x30, [sp, #-16]!` --
+  and it sizes what giving up costs: 6,296 instructions, all scalar
+  floating-point, where the decoder cannot say whether the destination is
+  an FP register or a general one and so vouches for neither. None of
+  those 6,296 changes a verdict today, and reclaiming them would mean
+  decoding the FP group, which is what the unknown state exists to avoid.
+
   Those counted stores are the check's reach, so `build.rs` pins them,
   per stencil and not as one total: two in each of `add_g0__slow`
   through `add_g11__slow` and `add_m__slow` on arm64, none on x86-64. A

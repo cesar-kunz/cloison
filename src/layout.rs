@@ -297,6 +297,16 @@ pub struct Header {
 /// in-object slots start.
 pub const HEADER_BYTES: usize = core::mem::offset_of!(Header, code);
 const _: () = assert!(HEADER_BYTES == 32);
+
+// The four words the concurrent marker loads once and follows, at the
+// offsets `build/verify.rs`'s `MARKER_WORDS` checks the stencils' stores
+// against: moving one without moving those fails here.
+const _: () = {
+    assert!(core::mem::offset_of!(Header, shape) == 0);
+    assert!(core::mem::offset_of!(Header, props) == 16);
+    assert!(core::mem::offset_of!(Header, elems) == 24);
+    assert!(core::mem::offset_of!(Header, code) == 32);
+};
 /// An object's header in words: a cell for a plain object or an array has
 /// this many and its in-object slots.
 pub const HEADER_WORDS: usize = HEADER_BYTES / 8;
@@ -758,12 +768,37 @@ pub const TAKES_FRAME: [&str; 9] = [
     "cloison_rt_iter",
 ];
 
-/// Whether runtime function `name` takes the frame ([`TAKES_FRAME`]).
-pub const fn takes_frame(name: &str) -> bool {
+/// The runtime functions compiled code calls that may answer `RT_REDO`
+/// (`jit::RT_REDO`, `u64::MAX`) instead of a result: the operation needed
+/// a `valueOf` or `toString` written in JavaScript, which compiled code
+/// doesn't call, so it leaves before the instruction and the interpreter
+/// does the whole of it again.
+///
+/// A caller must branch on the sentinel before using the result as a
+/// value, or it would take `u64::MAX` for one. The stencils call these
+/// through `rt_call_redo!`, which branches, and the others through
+/// `rt_call!`/`rt_call_at!`, which don't: checked both ways as the
+/// stencils compile (`redo_check!`), as the frame contract above is.
+pub const RETURNS_REDO: [&str; 11] = [
+    "cloison_rt_add",
+    "cloison_rt_compare",
+    "cloison_rt_div",
+    "cloison_rt_inc",
+    "cloison_rt_less_than",
+    "cloison_rt_loose_eq",
+    "cloison_rt_mod",
+    "cloison_rt_mul",
+    "cloison_rt_strict_eq",
+    "cloison_rt_sub",
+    "cloison_rt_to_int32",
+];
+
+/// Whether `name` is one of `list`.
+const fn listed(list: &[&str], name: &str) -> bool {
     let n = name.as_bytes();
     let mut i = 0;
-    while i < TAKES_FRAME.len() {
-        let t = TAKES_FRAME[i].as_bytes();
+    while i < list.len() {
+        let t = list[i].as_bytes();
         if t.len() == n.len() {
             let mut j = 0;
             while j < n.len() && t[j] == n[j] {
@@ -776,6 +811,17 @@ pub const fn takes_frame(name: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// Whether runtime function `name` takes the frame ([`TAKES_FRAME`]).
+pub const fn takes_frame(name: &str) -> bool {
+    listed(&TAKES_FRAME, name)
+}
+
+/// Whether runtime function `name` may answer `RT_REDO`
+/// ([`RETURNS_REDO`]).
+pub const fn returns_redo(name: &str) -> bool {
+    listed(&RETURNS_REDO, name)
 }
 
 // ---- Shapes ----

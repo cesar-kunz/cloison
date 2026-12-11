@@ -141,6 +141,15 @@ unsafe extern "C" {
     static cloison_hole_imm: u8;
     static cloison_hole_imm64: u8;
     static cloison_hole_imm64b: u8;
+    // The same two holes at the other two widths each. A stencil's choice
+    // of symbol is its declaration of how wide its code reads the value,
+    // which `build.rs` sees on every target and the JIT checks the value
+    // it patches against: `imm64_u32` for one that fits 32 bits,
+    // `imm64_full` for one that may need all 64. One symbol read at two
+    // widths would leave the narrower read unchecked by either.
+    static cloison_hole_imm64_u32: u8;
+    static cloison_hole_imm64_full: u8;
+    static cloison_hole_imm64b_full: u8;
     static cloison_hole_reg: u8;
 
     // Runtime functions. Only ever reached through `rt_call!`, so only their
@@ -299,15 +308,27 @@ macro_rules! rt_call_raw {
 /// its end.
 #[cfg(target_arch = "x86_64")]
 macro_rules! rt_call_at {
+    (@redo $s:ident, $f:ident, $a:expr, $b:expr) => {{
+        frame_check!($f, true);
+        redo_check!($f, true);
+        rt_call_raw!($s, $f, $a, $b; in("r13") $s.regs)
+    }};
     ($s:ident, $f:ident, $a:expr, $b:expr) => {{
         frame_check!($f, true);
+        redo_check!($f, false);
         rt_call_raw!($s, $f, $a, $b; in("r13") $s.regs)
     }};
 }
 #[cfg(target_arch = "aarch64")]
 macro_rules! rt_call_at {
+    (@redo $s:ident, $f:ident, $a:expr, $b:expr) => {{
+        frame_check!($f, true);
+        redo_check!($f, true);
+        rt_call_raw!($s, $f, $a, $b; in("x21") $s.regs)
+    }};
     ($s:ident, $f:ident, $a:expr, $b:expr) => {{
         frame_check!($f, true);
+        redo_check!($f, false);
         rt_call_raw!($s, $f, $a, $b; in("x21") $s.regs)
     }};
 }
@@ -316,8 +337,14 @@ macro_rules! rt_call_at {
 /// (`layout::takes_frame`): the arguments in, the result out, as the
 /// register contract above says.
 macro_rules! rt_call {
+    (@redo $s:ident, $f:ident, $a:expr, $b:expr $(; $($extra:tt)*)?) => {{
+        frame_check!($f, false);
+        redo_check!($f, true);
+        rt_call_raw!($s, $f, $a, $b $(; $($extra)*)?)
+    }};
     ($s:ident, $f:ident, $a:expr, $b:expr $(; $($extra:tt)*)?) => {{
         frame_check!($f, false);
+        redo_check!($f, false);
         rt_call_raw!($s, $f, $a, $b $(; $($extra)*)?)
     }};
 }
@@ -343,13 +370,51 @@ macro_rules! frame_check {
     };
 }
 
+/// That runtime function `$f` may answer `RT_REDO`
+/// (`layout::returns_redo`) if and only if it is called through
+/// `rt_call_redo!` (`$redo`), checked as the stencil compiles: one that
+/// may must have the sentinel branched on, or `u64::MAX` would be taken
+/// for a result, and one that may not must not pay for the branch nor
+/// leave where a result happens to be `u64::MAX`.
+macro_rules! redo_check {
+    ($f:ident, $redo:literal) => {
+        const {
+            assert!(
+                layout::returns_redo(stringify!($f)) == $redo,
+                concat!(
+                    "`",
+                    stringify!($f),
+                    "`: call it with rt_call_redo! if and only if it is in layout::RETURNS_REDO"
+                )
+            )
+        }
+    };
+}
+
 /// `jit::RT_REDO`: a runtime call's operation left to the interpreter (a
 /// conversion needed a bytecode `valueOf` or `toString`).
 const RT_REDO: u64 = u64::MAX;
 
-/// A converting runtime call's result `$r`, or leave before the instruction
-/// for the interpreter to make it (see `RT_REDO`).
-macro_rules! rt_redo {
+/// A converting runtime call's result, or leave before the instruction
+/// for the interpreter to make it (see `RT_REDO`). `$at`: the callee
+/// takes the frame, so `rt_call_at!`'s contract (`frame_check!`).
+macro_rules! rt_call_redo {
+    (at $s:ident, $f:ident, $a:expr, $b:expr) => {
+        rt_redo_of!($s, rt_call_at!(@redo $s, $f, $a, $b))
+    };
+    ($s:ident, $f:ident, $a:expr, $b:expr $(; $($extra:tt)*)?) => {
+        rt_redo_of!($s, rt_call!(@redo $s, $f, $a, $b $(; $($extra)*)?))
+    };
+}
+
+/// The sentinel branch of [`rt_call_redo`]: its own macro only because
+/// the call it wraps has to be expanded in the same body.
+///
+/// The arm it calls is spelled `@redo` so that it reads as internal to
+/// [`rt_call_redo`]: writing `rt_call!(redo ...)` by hand would satisfy
+/// `redo_check!` -- declaring the callee one that may answer `RT_REDO`
+/// -- while leaving out the branch below that acts on the answer.
+macro_rules! rt_redo_of {
     ($s:ident, $r:expr) => {{
         let r: u64 = $r;
         if r == RT_REDO {
@@ -374,26 +439,26 @@ macro_rules! leave_if_panicked {
 /// `cloison_rt_add(a, b)`.
 macro_rules! rt_add {
     ($s:ident, $a:expr, $b:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call_at!($s, cloison_rt_add, $a, $b)))
+        Value::from_bits(rt_call_redo!(at $s, cloison_rt_add, $a, $b))
     };
 }
 /// `cloison_rt_inc(a)`.
 macro_rules! rt_inc {
     ($s:ident, $a:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call!($s, cloison_rt_inc, $a, Value::UNDEFINED)))
+        Value::from_bits(rt_call_redo!($s, cloison_rt_inc, $a, Value::UNDEFINED))
     };
 }
 /// `cloison_rt_less_than(a, b)`.
 macro_rules! rt_less_than {
     ($s:ident, $a:expr, $b:expr) => {
-        rt_redo!($s, rt_call!($s, cloison_rt_less_than, $a, $b)) & 1 != 0
+        rt_call_redo!($s, cloison_rt_less_than, $a, $b) & 1 != 0
     };
 }
 
 /// `cloison_rt_mod(a, b)`: `a % b` for any `a` and a number `b`.
 macro_rules! rt_mod {
     ($s:ident, $a:expr, $b:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call!($s, cloison_rt_mod, $a, $b)))
+        Value::from_bits(rt_call_redo!($s, cloison_rt_mod, $a, $b))
     };
 }
 /// `cloison_rt_to_int32(a)`: ToInt32(ToNumber(a)). A number or a boolean
@@ -411,14 +476,14 @@ macro_rules! rt_to_int32 {
         } else if let Some(i) = (is_number($s.tag, a)).then(|| f64_to_int32($s.tag.decode_f64(a))).flatten() {
             i
         } else {
-            rt_redo!($s, rt_call!($s, cloison_rt_to_int32, a, Value::UNDEFINED)) as u32 as i32
+            rt_call_redo!($s, cloison_rt_to_int32, a, Value::UNDEFINED) as u32 as i32
         }
     }};
 }
 /// `cloison_rt_loose_eq(a, b)`: `a == b`.
 macro_rules! rt_loose_eq {
     ($s:ident, $a:expr, $b:expr) => {
-        rt_redo!($s, rt_call!($s, cloison_rt_loose_eq, $a, $b)) & 1 != 0
+        rt_call_redo!($s, cloison_rt_loose_eq, $a, $b) & 1 != 0
     };
 }
 /// `cloison_rt_to_boolean(a)`. (No way out after it: it can't panic, see
@@ -564,7 +629,7 @@ fn imm64_u32() -> u64 {
         core::arch::asm!(
             "mov {k:e}, offset {s}",
             k = out(reg) k,
-            s = sym cloison_hole_imm64,
+            s = sym cloison_hole_imm64_u32,
             options(pure, nomem, nostack),
         );
     }
@@ -582,7 +647,7 @@ fn imm64_u32() -> u64 {
             "movz {k:w}, #:abs_g0_nc:{s}",
             "movk {k:w}, #:abs_g1_nc:{s}",
             k = out(reg) k,
-            s = sym cloison_hole_imm64,
+            s = sym cloison_hole_imm64_u32,
             options(pure, nomem, nostack),
         );
     }
@@ -648,6 +713,9 @@ macro_rules! hole16 {
     ($part:literal, reg) => { concat!("#0xB02", $part) };
     ($part:literal, imm64) => { concat!("#0xB03", $part) };
     ($part:literal, imm64b) => { concat!("#0xB04", $part) };
+    ($part:literal, imm64_full) => { concat!("#0xB05", $part) };
+    ($part:literal, imm64b_full) => { concat!("#0xB06", $part) };
+    ($part:literal, imm64_u32) => { concat!("#0xB07", $part) };
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -687,10 +755,10 @@ fn imm64_u32() -> u64 {
     let k: u64;
     unsafe {
         core::arch::asm!(
-            concat!("movz {k:w}, ", hole16!(0, imm64), " // {s}"),
-            concat!("movk {k:w}, ", hole16!(1, imm64), ", lsl #16"),
+            concat!("movz {k:w}, ", hole16!(0, imm64_u32), " // {s}"),
+            concat!("movk {k:w}, ", hole16!(1, imm64_u32), ", lsl #16"),
             k = out(reg) k,
-            s = sym cloison_hole_imm64,
+            s = sym cloison_hole_imm64_u32,
             options(pure, nomem, nostack),
         );
     }
@@ -728,15 +796,25 @@ fn imm64() -> u64 {
 /// constant, the word `guard_word` expects, a constant stored at an exit),
 /// `mod_smi_i`'s multiplier or an iterator descriptor (`iter_desc_imm`).
 /// On arm64 a fourth `movk`.
+///
+/// These read their own hole symbols, `cloison_hole_imm64_full` and
+/// `cloison_hole_imm64b_full`, which the JIT patches with the same values
+/// as `imm64`'s and `imm64b`'s. The symbol is the declaration of the
+/// width: a stencil reading `imm64` gets a value of at most 48 bits (on
+/// arm64 its three `movk`s hold no more, and the JIT asserts it), and one
+/// reading `imm64_full` any 64. Reading a full word with `imm64` cut an
+/// iterator descriptor's register fields and failed every arm64 test the
+/// first time a loop over an array was compiled ("Read iterator
+/// descriptors in full on arm64", 2026-12-05).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn imm64_full() -> u64 {
-    imm64()
+    imm64_of!(cloison_hole_imm64_full)
 }
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn imm64b_full() -> u64 {
-    imm64b()
+    imm64_of!(cloison_hole_imm64b_full)
 }
 #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
 macro_rules! imm64_full_of {
@@ -758,8 +836,8 @@ macro_rules! imm64_full_of {
 }
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 macro_rules! imm64_full_of {
-    (cloison_hole_imm64) => { imm64_full_of!(@parts imm64, cloison_hole_imm64) };
-    (cloison_hole_imm64b) => { imm64_full_of!(@parts imm64b, cloison_hole_imm64b) };
+    (cloison_hole_imm64_full) => { imm64_full_of!(@parts imm64_full, cloison_hole_imm64_full) };
+    (cloison_hole_imm64b_full) => { imm64_full_of!(@parts imm64b_full, cloison_hole_imm64b_full) };
     (@parts $hole:ident, $sym:ident) => {{
         let k: u64;
         unsafe {
@@ -779,12 +857,12 @@ macro_rules! imm64_full_of {
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn imm64_full() -> u64 {
-    imm64_full_of!(cloison_hole_imm64)
+    imm64_full_of!(cloison_hole_imm64_full)
 }
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn imm64b_full() -> u64 {
-    imm64_full_of!(cloison_hole_imm64b)
+    imm64_full_of!(cloison_hole_imm64b_full)
 }
 
 /// The second 64-bit immediate: an address (a prototype's slot, the global
@@ -3696,30 +3774,30 @@ with_gprs!(gpr_pairs! slot_cmp_pair);
 /// `r - acc` etc. through the runtime, for any values.
 macro_rules! rt_sub {
     ($s:ident, $acc:expr, $r:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call!($s, cloison_rt_sub, $acc, $r)))
+        Value::from_bits(rt_call_redo!($s, cloison_rt_sub, $acc, $r))
     };
 }
 macro_rules! rt_mul {
     ($s:ident, $acc:expr, $r:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call!($s, cloison_rt_mul, $acc, $r)))
+        Value::from_bits(rt_call_redo!($s, cloison_rt_mul, $acc, $r))
     };
 }
 macro_rules! rt_div {
     ($s:ident, $acc:expr, $r:expr) => {
-        Value::from_bits(rt_redo!($s, rt_call!($s, cloison_rt_div, $acc, $r)))
+        Value::from_bits(rt_call_redo!($s, cloison_rt_div, $acc, $r))
     };
 }
 /// `cloison_rt_compare(a, b)`: how `a` compares with `b` (see `order`).
 macro_rules! rt_compare {
     ($s:ident, $a:expr, $b:expr) => {
-        rt_redo!($s, rt_call!($s, cloison_rt_compare, $a, $b)) as u32 & 3
+        rt_call_redo!($s, cloison_rt_compare, $a, $b) as u32 & 3
     };
 }
 /// `cloison_rt_strict_eq(a, b)`: `a === b`. (It converts nothing: it
 /// leaves, as `RT_REDO`, only on a panic, see `jit::unwinding`.)
 macro_rules! rt_strict_eq {
     ($s:ident, $a:expr, $b:expr) => {
-        rt_redo!($s, rt_call!($s, cloison_rt_strict_eq, $a, $b)) & 1 != 0
+        rt_call_redo!($s, cloison_rt_strict_eq, $a, $b) & 1 != 0
     };
 }
 

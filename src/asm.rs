@@ -226,6 +226,18 @@ pub struct Module {
     /// (B.3.2.2, B.3.2.3): no `var` where the global scope has a
     /// block-scoped binding of the name (see `Vm::annex_b_skipped`).
     pub annex_b: Vec<String>,
+    /// How many upvalues the code of a direct `eval` borrows from the
+    /// function it runs in (`js::compile_direct_eval_source`, through
+    /// `ast::Program::eval_upvalues`), which is where its own
+    /// `LdaUpvalue`s index: its script has no `upvalues` of its own, so
+    /// this is the bound those are held to. 0 in every other module,
+    /// whose script borrows nothing.
+    ///
+    /// The front end's own, and only run through `Checked::new_unchecked`:
+    /// a script of a module given to [`verify`] has no function to borrow
+    /// from (`interp::run_script` leaves the frame's `FUNC` null), so
+    /// [`verify`] refuses any value but 0.
+    pub eval_upvalues: usize,
 }
 
 /// A module safe to run, which [`crate::vm::Vm::run`] takes:
@@ -476,6 +488,7 @@ pub fn parse(src: &str) -> Result<Checked, String> {
         script,
         declared: Vec::new(),
         function_names: Vec::new(),
+        eval_upvalues: 0,
     };
     Checked::new(module)
 }
@@ -498,20 +511,63 @@ pub fn parse(src: &str) -> Result<Checked, String> {
 /// reaching other instructions, nor `InitGlobal`, of a binding only
 /// the front end's script declares; nor the script's use of a callee or
 /// arguments; nor lazily compiled stubs, class constructors, generators
-/// or async functions (`kind` over 1).
+/// or async functions (`kind` over 1); nor a script borrowing the
+/// upvalues of the function it runs in ([`Module::eval_upvalues`]), which
+/// only the front end's direct-eval code does.
 pub fn verify(m: &Module) -> Result<(), String> {
+    verify_module(m, false)
+}
+
+/// Check the structure of a module the front end generated: the same
+/// checks as [`verify`], but over the bytecode only this can hold
+/// (lazily compiled stubs, class constructors, generators and async
+/// functions), and of the instructions whose operands [`verify`] leaves
+/// to the front end, whose structure this still checks -- a register of
+/// `Intrinsic`'s or `IteratorOpen`'s window within the frame, the
+/// upvalue `LdaUpvalue` reads within the closure's, the constant
+/// a `DefineAccessor`'s constant within the table.
+///
+/// `js::compile`'s modules are right by construction, so nothing checks
+/// them in a release build, where this is not compiled. What it catches
+/// is a code generator bug:
+/// the interpreter indexes registers and upvalues without a check
+/// (`interp::reg`, `op_lda_upvalue`), so a capture-layout bug of the
+/// class found in the 2026-10-21 review would read or write out of
+/// bounds instead of failing cleanly. A debug build runs it on every
+/// function loaded (`Vm::load_functions`), so `cargo test --release`
+/// does not: the CI job that runs the suite with debug assertions on
+/// is what covers it.
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn verify_generated(m: &Module) -> Result<(), String> {
+    verify_module(m, true)
+}
+
+/// [`verify`], or [`verify_generated`] when `generated`.
+fn verify_module(m: &Module, generated: bool) -> Result<(), String> {
     let n = m.functions.len();
     if m.script >= n {
         return Err("the script is not one of the functions".into());
     }
     // How many upvalues each function's closures get.
     let upvalues: Vec<usize> = m.functions.iter().map(|f| f.upvalues.len()).collect();
-    if upvalues[m.script] != 0 {
+    // A lazily compiled stub's module is the function itself, which has
+    // the upvalues of where it was written (`Vm::compile_lazy`).
+    if !generated && upvalues[m.script] != 0 {
         return Err("the script has upvalues".into());
+    }
+    // Only the front end's own direct-eval code borrows the upvalues of
+    // the function it runs in, and it is never checked here (`js::compile`
+    // takes `Checked::new_unchecked`). A module from anywhere else runs
+    // with no function in its frame (`interp::run_script` leaves `FUNC`
+    // null), so an upvalue read would have none to read from: a script
+    // that claims to borrow any is refused outright, and its own
+    // `upvalues` is the bound below.
+    if !generated && m.eval_upvalues != 0 {
+        return Err("the script borrows a function's upvalues".into());
     }
     for (i, f) in m.functions.iter().enumerate() {
         let err = |at: usize, what: String| Err(format!("{}: at {at}: {what}", f.name));
-        if f.lazy.is_some() || f.kind > 1 {
+        if !generated && (f.lazy.is_some() || f.kind > 1) {
             return Err(format!("{}: a stub, class constructor, generator or async function", f.name));
         }
         // (`this` and the parameters, without `nparams + 1` overflowing.)
@@ -521,13 +577,39 @@ pub fn verify(m: &Module) -> Result<(), String> {
         if let Some(&c) = f.closures.iter().find(|&&c| c >= n) {
             return Err(format!("{}: nested function {c} is not one of the module's", f.name));
         }
-        // Where a closure's upvalues come from: here.
+        // Where a closure's upvalues come from: here. An upvalue of
+        // this function's own is one of the enclosing closure's for a
+        // direct eval's code, which has none of its own (as
+        // `Op::LdaUpvalue` below).
+        // A direct `eval`'s code indexes the upvalues of the function it
+        // runs in, which are not in this module: the count is
+        // `m.eval_upvalues`. Every other script borrows nothing, so its
+        // own `upvalues` is the bound, as a function's is.
+        let upvalues_here = if generated && i == m.script && f.upvalues.is_empty() {
+            m.eval_upvalues.max(f.upvalues.len())
+        } else {
+            f.upvalues.len()
+        };
         for &c in &f.closures {
             for &(local, k) in &m.functions[c].upvalues {
-                if local && k >= f.nregs || !local && k as usize >= f.upvalues.len() {
+                if local && k >= f.nregs || !local && k as usize >= upvalues_here {
                     return Err(format!("{}: an upvalue of {} out of range", f.name, m.functions[c].name));
                 }
             }
+        }
+        // A stub's code is its `CompileLazy` alone, which compiles the
+        // function into it and runs it in the same frame: there is no
+        // bytecode of its own to check yet. Its frame size, its closure
+        // table and the captures taken from it are checked above, since
+        // the frame is built and the closures made from the stub. What
+        // the rest of the loop checks is that nothing points outside the
+        // bytecode or the caches, and a stub has neither, so for one the
+        // check is that nothing points into them at all.
+        if generated && f.lazy.is_some() {
+            if !f.handlers.is_empty() || !f.compound_keys.is_empty() || !f.defines.is_empty() || !f.ics.is_empty() {
+                return Err(format!("{}: a stub with handlers, keys, defines or caches of its own", f.name));
+            }
+            continue;
         }
         let code = &f.code;
         // Instruction boundaries.
@@ -553,7 +635,15 @@ pub fn verify(m: &Module) -> Result<(), String> {
         }
         // Each cache slot is one instruction's: what a slot caches is
         // read as that instruction's kind of entry.
-        let mut cached = vec![false; f.ics.len()];
+        // Per slot: 0 unused, 1 a named cache (`Ic`), 2 an automatic one.
+        let mut cached: Vec<u8> = vec![0; f.ics.len()];
+        // Only a function with more cache slots than the front end
+        // starts sharing at (`codegen::SHARED_ICS`) may have two
+        // instructions on one slot.
+        // Strictly more: `Gen::ic` starts sharing on the slot it takes
+        // when it already has `SHARED_ICS` of them, so the first
+        // function that can share has one more than that.
+        let shares_slots = generated && f.ics.len() > crate::js::codegen::SHARED_ICS;
         let mut at = 0;
         while at < code.len() {
             let op = Op::from_u8(code[at]).unwrap();
@@ -579,8 +669,29 @@ pub fn verify(m: &Module) -> Result<(), String> {
                     Operand::Ic | Operand::AutoIc if v as usize >= f.ics.len() => {
                         return err(at, format!("{op:?}: cache slot {v} out of range"));
                     }
-                    Operand::Ic | Operand::AutoIc if std::mem::replace(&mut cached[v as usize], true) => {
-                        return err(at, format!("{op:?}: cache slot {v} another instruction's too"));
+                    // Past `codegen::SHARED_ICS` slots the front end
+                    // gives instructions of one kind (opcode, and what
+                    // else their caches depend on) one slot to share
+                    // (`Gen::ic`). It shares only slots it takes at or
+                    // after that bound, so in such a function the slots
+                    // below it are still one instruction's each and are
+                    // still held to that; above it two instructions may
+                    // meet, and what is still checked is that they read
+                    // the slot the same way -- a named cache (`Ic`,
+                    // whose name is `ics[v]`) is never also an automatic
+                    // one (`AutoIc`, whose name is `[]`). Which kinds may
+                    // share one slot is the front end's rule and is not
+                    // restated here: `GetKeyed` and `SetKeyed` share one
+                    // keyed cache by design. What matters for safety,
+                    // that the slot is one of the function's, is checked
+                    // above either way.
+                    Operand::Ic | Operand::AutoIc => {
+                        let kind = 1 + u8::from(matches!(k, Operand::AutoIc));
+                        let may_share = shares_slots && v as usize >= crate::js::codegen::SHARED_ICS;
+                        let before = std::mem::replace(&mut cached[v as usize], kind);
+                        if before != 0 && (!may_share || before != kind) {
+                            return err(at, format!("{op:?}: cache slot {v} another instruction's too"));
+                        }
                     }
                     Operand::Fn if v as usize >= f.closures.len() => {
                         return err(at, format!("{op:?}: nested function {v} out of range"));
@@ -599,6 +710,10 @@ pub fn verify(m: &Module) -> Result<(), String> {
                 Op::Call => Some(vals[1] + vals[2] + 1),
                 Op::CallUndefined | Op::Construct => Some(vals[1] + vals[2]),
                 Op::CallApplyArguments => Some(vals[1] + 3),
+                // `INTRINSICS[k](r[f..f + n])`.
+                Op::Intrinsic => Some(vals[1] + vals[2]),
+                // `r` and `r + 1` are the iteration's state.
+                Op::IteratorOpen | Op::IteratorNext => Some(vals[0] + 2),
                 _ => None,
             };
             if regs.iter().any(|&r| r >= f.nregs as usize) || end.is_some_and(|e| e > f.nregs as i64) {
@@ -616,16 +731,26 @@ pub fn verify(m: &Module) -> Result<(), String> {
                 | Op::IteratorOpen
                 | Op::IteratorNext
                 | Op::InitGlobal
-                | Op::LdaHole => {
+                | Op::LdaHole
+                    if !generated =>
+                {
                     return err(at, format!("{op:?} is the front end's only"));
                 }
-                // The script's frame has no callee, nor arguments.
+                // The script's frame has no callee, nor arguments. (A
+                // stub's module is the function itself, whose `script`
+                // is a function and may read either.)
                 Op::LdaCallee | Op::CreateArguments | Op::CreateMappedArguments | Op::CallApplyArguments
-                    if i == m.script =>
+                    if i == m.script && !generated =>
                 {
                     return err(at, format!("{op:?} outside a function"));
                 }
-                Op::LdaUpvalue | Op::StaUpvalue if vals[0] as usize >= f.upvalues.len() => {
+                // A direct eval's code reads the variables of the
+                // function it runs in through that function's own
+                // upvalues (`js::compile_direct_eval_source`'s `bound`),
+                // so the bound is `Module::eval_upvalues`, not its own,
+                // which it has none of (`upvalues_here`). Every other
+                // function's upvalues are its own.
+                Op::LdaUpvalue | Op::StaUpvalue if vals[0] as usize >= upvalues_here => {
                     return err(at, format!("{op:?}: upvalue {} out of range", vals[0]));
                 }
                 Op::CreateRegExp if !string(vals[0]) || !string(vals[1]) => {
@@ -910,6 +1035,115 @@ mod tests {
         }
     }
 
+    /// What [`verify_generated`] rejects of the front end's own
+    /// bytecode: the structure [`verify`] checks, over the instructions
+    /// it refuses to see at all. A code generator bug of the class the
+    /// 2026-10-21 review found (a capture layout naming an upvalue the
+    /// closure doesn't have) would otherwise read out of the upvalue
+    /// array, which the interpreter indexes unchecked.
+    #[test]
+    fn verify_generated_rejects_unsafe_bytecode() {
+        let ok = parse("script\n  LdaSmi 1\n  Return\nend\n").unwrap().into_inner();
+        let bad = |edit: &dyn Fn(&mut Module)| {
+            let mut m = ok.clone();
+            edit(&mut m);
+            verify_generated(&m).expect_err("accepted")
+        };
+        // The instructions only the front end emits pass, with their
+        // operands checked: `Intrinsic`'s window, the registers
+        // `IteratorOpen` leaves its state in.
+        let good = |edit: &dyn Fn(&mut Module)| {
+            let mut m = ok.clone();
+            edit(&mut m);
+            verify_generated(&m).expect("rejected")
+        };
+        good(&|m| {
+            m.functions[0].nregs = 4;
+            m.functions[0].code = vec![Op::Intrinsic as u8, 7, 1, 3, Op::Return as u8];
+        });
+        good(&|m| {
+            m.functions[0].nregs = 3;
+            m.functions[0].code = vec![Op::IteratorOpen as u8, 1, Op::Return as u8];
+        });
+        good(&|m| m.functions[0].code = vec![Op::LdaHole as u8, Op::Return as u8]);
+        // An intrinsic's window past the frame, and an iteration's state
+        // register: what nothing checked before.
+        assert!(
+            bad(&|m| {
+                m.functions[0].nregs = 3;
+                m.functions[0].code = vec![Op::Intrinsic as u8, 7, 1, 3, Op::Return as u8];
+            })
+            .contains("register"),
+        );
+        assert!(
+            bad(&|m| {
+                m.functions[0].nregs = 2;
+                m.functions[0].code = vec![Op::IteratorOpen as u8, 1, Op::Return as u8];
+            })
+            .contains("register"),
+        );
+        // An upvalue the closure doesn't have, in an ordinary script,
+        // which borrows none.
+        assert!(
+            bad(&|m| m.functions[0].code = vec![Op::LdaUpvalue as u8, 0, 0, 0, 0, Op::Return as u8])
+                .contains("upvalue 0 out of range")
+        );
+        // A direct eval's code indexes the upvalues of the function it
+        // runs in: `eval_upvalues` of them, and no more.
+        good(&|m| {
+            m.eval_upvalues = 2;
+            m.functions[0].code = vec![Op::LdaUpvalue as u8, 1, 0, 0, 0, Op::Return as u8];
+        });
+        assert!(
+            bad(&|m| {
+                m.eval_upvalues = 2;
+                m.functions[0].code = vec![Op::LdaUpvalue as u8, 2, 0, 0, 0, Op::Return as u8];
+            })
+            .contains("upvalue 2 out of range")
+        );
+        // A nested function's capture naming a register the function
+        // creating it doesn't have, or an upvalue of its own it hasn't.
+        for (upvalue, what) in [((true, 9), "register 9"), ((false, 3), "upvalue 3")] {
+            let e = bad(&|m| {
+                let mut nested = m.functions[0].clone();
+                nested.name = "nested".into();
+                nested.upvalues = vec![upvalue];
+                m.functions.push(nested);
+                m.eval_upvalues = 1;
+                m.functions[0].closures = vec![1];
+            });
+            assert!(e.contains("an upvalue of nested out of range"), "{what}: {e}");
+        }
+        // Past `codegen::SHARED_ICS` slots the front end gives
+        // instructions of one kind one slot to share, and shares only
+        // slots it takes at or after that bound: the slots below it are
+        // still one instruction's each, and two instructions on a shared
+        // slot must read it the same way. A review of 2026-12-10 found
+        // the rule dropped for every slot of such a function.
+        let slots = crate::js::codegen::SHARED_ICS;
+        let two_on = |slot: usize, second: Op| {
+            move |m: &mut Module| {
+                let f = &mut m.functions[0];
+                f.ics = vec!["x".into(); slots + 1];
+                let ic = (slot as u32).to_le_bytes();
+                f.code = vec![Op::GetNamed as u8, 0, ic[0], ic[1], ic[2], ic[3], second as u8, 0];
+                f.code.extend(ic);
+                f.code.push(Op::Return as u8);
+            }
+        };
+        // Two named loads on a slot the front end may share: allowed.
+        good(&two_on(slots, Op::GetNamed));
+        // The same pair on a slot below the bound, which it never shares.
+        assert!(bad(&two_on(0, Op::GetNamed)).contains("another instruction's"));
+        // A named cache and an automatic one on one slot: `ics[v]` names
+        // the first and the second's name is `[]`, so they cannot be one
+        // cache however many slots the function has.
+        assert!(bad(&two_on(slots, Op::GetKeyed)).contains("another instruction's"));
+        // A stub has no bytecode of its own yet, and a generator's or a
+        // class constructor's is the front end's to get right.
+        good(&|m| m.functions[0].kind = 4);
+    }
+
     /// What [`verify`] rejects: code the interpreter would run off, out
     /// of its frame or its tables with.
     #[test]
@@ -1019,6 +1253,21 @@ mod tests {
             })
             .contains("registers for")
         );
+        // Only the front end's direct-eval code borrows the upvalues of
+        // the function it runs in, and it never comes through here. A
+        // script of a module from anywhere else runs with no function in
+        // its frame, so one claiming to borrow any is refused, and an
+        // upvalue read in it stays out of range (it would have read
+        // through a null function).
+        let borrowing = |n: usize, code: Vec<u8>| {
+            let mut m = ok.clone();
+            m.eval_upvalues = n;
+            m.functions[0].code = code;
+            verify(&m).unwrap_err()
+        };
+        let read = vec![Op::LdaUpvalue as u8, 0, 0, 0, 0, Op::Return as u8];
+        assert!(borrowing(1, read.clone()).contains("borrows a function's upvalues"));
+        assert!(borrowing(0, read).contains("upvalue 0 out of range"));
     }
     /// A compiled module edited is checked again before it can be run
     /// (it couldn't be edited in place: [`Checked`] derefs read-only).

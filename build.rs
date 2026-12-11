@@ -110,6 +110,27 @@ fn main() {
         .collect();
     assert!(violations.is_empty(), "stencils the JIT can't copy as they are:\n{}", violations.join("\n"));
 
+    // The narrow stores the marker-word check says nothing about,
+    // pinned per stencil: they are the reach it does not have, and the
+    // figures in docs/README-long.md are hand-copied, so a change here
+    // is a change worth noticing. Per stencil rather than as one total,
+    // so one store entering the set and another leaving it cannot
+    // cancel out. All 26 on arm64 are the inlined `concat_short` of the
+    // `add_g*__slow` family, where two paths disagree about a pointer
+    // walked along a loop; update the list with whatever moved it.
+    let mut not_judged = verify::STORES_NOT_JUDGED.lock().unwrap().clone();
+    not_judged.sort();
+    let mut expected: Vec<(String, usize)> = match arch.as_str() {
+        "aarch64" => (0..12).map(|k| (format!("add_g{k}__slow"), 2)).chain([("add_m__slow".to_string(), 2)]).collect(),
+        _ => Vec::new(),
+    };
+    expected.sort();
+    assert_eq!(
+        not_judged, expected,
+        "{arch}: the stencils with narrow stores this check declines to judge have changed; if that is \
+         meant, update this list and the table in docs/README-long.md"
+    );
+
     let mut entries = match arch.as_str() {
         "aarch64" => compact_arm64(extracted),
         "x86_64" => compact_x86(extracted),
@@ -414,8 +435,11 @@ fn emit(entries: &[Entry], arch: &str) -> String {
         for r in &e.relocs {
             let symbol = match r.symbol.as_str() {
                 "cloison_hole_imm" => "Sym::HoleImm".to_string(),
+                "cloison_hole_imm64_u32" => "Sym::HoleImm64U32".to_string(),
                 "cloison_hole_imm64" => "Sym::HoleImm64".to_string(),
                 "cloison_hole_imm64b" => "Sym::HoleImm64b".to_string(),
+                "cloison_hole_imm64_full" => "Sym::HoleImm64Full".to_string(),
+                "cloison_hole_imm64b_full" => "Sym::HoleImm64bFull".to_string(),
                 "cloison_hole_reg" => "Sym::HoleReg".to_string(),
                 "cloison_continue" => "Sym::Continue".to_string(),
                 "cloison_jump_target" => "Sym::JumpTarget".to_string(),
@@ -820,18 +844,29 @@ const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
 /// `MOVW_UABS_G*`), so on macOS the stencils write each hole as a magic
 /// immediate `0xB0<hole><part>` (`hole16!` in `stencils/stencils.rs`):
 /// hole 1 `cloison_hole_imm`, 2 `cloison_hole_reg`, 3 `cloison_hole_imm64`, 4
-/// `cloison_hole_imm64b`; part 0–3 the 16 bits at `16 * part`. Record each as
-/// the relocation it stands for and zero the field, so the code is what
-/// the ELF build extracts.
+/// `cloison_hole_imm64b`, 5 and 6 those last two read in full
+/// (`imm64_full`), 7 `cloison_hole_imm64_u32`, the one read as 32 bits;
+/// part 0–3 the 16 bits at `16 * part`. Record each as the relocation it
+/// stands for and zero the field, so the code is what the ELF build
+/// extracts. Every hole `hole16!` can spell needs an entry here, or the
+/// macOS build fails to find the symbol the stencil names.
 fn macho_holes(name: &str, code: &mut [u8], relocs: &mut Vec<Reloc>) {
-    const HOLES: [&str; 4] = ["cloison_hole_imm", "cloison_hole_reg", "cloison_hole_imm64", "cloison_hole_imm64b"];
+    const HOLES: [&str; 7] = [
+        "cloison_hole_imm",
+        "cloison_hole_reg",
+        "cloison_hole_imm64",
+        "cloison_hole_imm64b",
+        "cloison_hole_imm64_full",
+        "cloison_hole_imm64b_full",
+        "cloison_hole_imm64_u32",
+    ];
     const MOVW: [u32; 4] =
         [R_AARCH64_MOVW_UABS_G0_NC, R_AARCH64_MOVW_UABS_G1_NC, R_AARCH64_MOVW_UABS_G2_NC, R_AARCH64_MOVW_UABS_G3];
     for off in (0..code.len()).step_by(4) {
         let i = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
         let imm = (i >> 5) & 0xFFFF;
         let (hole, part) = ((imm >> 4) & 0xF, imm & 0xF);
-        if imm & 0xFF00 != 0xB000 || !(1..=4).contains(&hole) || part > 3 {
+        if imm & 0xFF00 != 0xB000 || !(1..=HOLES.len() as u32).contains(&hole) || part > 3 {
             continue;
         }
         // `movz` or `movk`, 32- or 64-bit, shifted by the part. (Another
@@ -1121,7 +1156,10 @@ const R_X86_64_PLT32: u32 = 4;
 /// targets the final `jmp`.
 fn swap_x86_final_branch(code: &mut [u8], relocs: &mut [Reloc]) {
     use verify::x86::{decode, is_rel32_jump};
-    let Ok(insns) = decode(code) else { return };
+    // No retargeted branches to declare: this wants where the
+    // instructions are and what the last two branch on, not what the
+    // registers hold.
+    let Ok(insns) = decode(code, &[]) else { return };
     let [.., jcc, jmp] = &insns[..] else { return };
     if !(is_rel32_jump(code, jcc) && code[jcc.at] == 0x0F && is_rel32_jump(code, jmp) && code[jmp.at] == 0xE9) {
         return;
@@ -1161,7 +1199,7 @@ fn fold_x86_stubs(code: &mut Vec<u8>, relocs: &mut Vec<Reloc>) {
     use verify::x86::{decode, is_rel32_jump};
     let pc32 = |r: &Reloc| matches!(r.r_type, R_X86_64_PC32 | R_X86_64_PLT32);
     loop {
-        let Ok(insns) = decode(code) else { return };
+        let Ok(insns) = decode(code, &[]) else { return };
         let [.., before, stub] = &insns[..] else { return };
         if !(is_rel32_jump(code, stub) && code[stub.at] == 0xE9) {
             return;

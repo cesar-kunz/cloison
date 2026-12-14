@@ -64,10 +64,15 @@
 //! protector for the call, and deriving a second `&mut` to the same place
 //! through an unrelated root is undefined behaviour on the spot, whether
 //! or not the first is used again, and `UnsafeCell` does not change it.
-//! The engine has one such place of its own, where a guard keeps a
-//! pointer taken from a `&mut Vm` argument its caller goes on using; it
-//! is known, Miri reports it, and it is tracked separately. A layer meant
-//! for hundreds of host callbacks must not add more.
+//! The engine does this itself, in one place with many users: a guard
+//! keeps a pointer taken from a `&mut Vm` argument its caller goes on
+//! using, and the fifty-odd `&mut *current_vm()` sites then work through
+//! that one root. It is known, Miri reports it, and it is tracked
+//! separately. So the reasoning here is about what this layer adds, not
+//! a claim that every reference to a running VM descends from the
+//! context the host was handed: once a callback runs JavaScript, the
+//! engine's own root is in play too. A layer meant for hundreds of host
+//! callbacks must not add a third.
 //!
 //! This is also how the engines a host comes from work: SpiderMonkey's
 //! `JSContext*`, V8's `Isolate*` and QuickJS's `JSContext*` are all
@@ -317,8 +322,9 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
     let p: *mut Vm = vm;
     // SAFETY: the VM is alive and entered (a native of its own is
     // running); the context descends from the `&mut Vm` this was called
-    // with, which is not used again, so every reference to the VM in play
-    // descends from one root (see the module).
+    // with, which is not used again, so this layer adds no second root
+    // (the engine's own, which the JavaScript a callback runs works
+    // through, is the one the module names).
     let r = f(unsafe { RawCx::from_ptr(p) }, &call);
     // SAFETY: the callback has returned, so nothing of its own holds the
     // VM; `p` is the reference this was called with.

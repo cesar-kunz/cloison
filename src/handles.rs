@@ -661,7 +661,10 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.publish(r)
     }
 
-    /// `new f(...args)` (see [`Local::construct_other`]).
+    /// `new f(...args)`, for a native that constructs (`Array`,
+    /// `Object`); a TypeError for a function of JavaScript's, which
+    /// `HandleScope::call` does now call (see
+    /// [`Local::construct_other`]).
     pub fn construct(&mut self, f: ScopedLocal<'s>, args: &[ScopedLocal<'s>]) -> ScopedResult<'s> {
         let f = self.now(f);
         let r = self.with_args(args, |vm, args| f.construct_other(vm, args));

@@ -33,8 +33,12 @@ jobs:
       # decoder of its own, and only an arm64 build runs it. Diff what it
       # claims against llvm-mc, which is what keeps that decoder honest
       # as stencils and the toolchain change.
-      - run: sudo apt-get update && sudo apt-get install -y llvm
+      # Run whatever the suite above did: a failure anywhere in it would
+      # otherwise hide the decoder's answer, which nothing else gives.
+      - if: ${{ !cancelled() }}
+        run: sudo apt-get update && sudo apt-get install -y llvm
       - name: Diff the stencil decoder against llvm-mc
+        if: ${{ !cancelled() }}
         run: |
           rm -f claims.tsv
           CLOISON_DECODER_DUMP=$PWD/claims.tsv \

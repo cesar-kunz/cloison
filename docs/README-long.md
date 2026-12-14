@@ -726,6 +726,11 @@ Tiers and the JIT:
 - `CLOISON_WARM`: compile warm first, then hot.
 - `CLOISON_TIER=<back edges>`: loop back edges before compiling (1,000).
 - `CLOISON_NO_QUICKEN`: bytecode not quickened (no superinstructions).
+- `CLOISON_EXTRA_REALM`: one more realm made before the run and then left
+  alone, so an ordinary script takes the paths a VM with several realms
+  does (compilation per realm, the call entries' realm check, the
+  megamorphic tables' keys). `tests/scripts.rs` reads it too. A script that
+  counts the globals or the heap's cells may differ under it.
 
 What the JIT spends, its budget (also read when building, as the
 default):

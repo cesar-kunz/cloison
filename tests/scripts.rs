@@ -104,9 +104,20 @@ fn run(src: &str) -> Result<Result<String, String>, String> {
         Err(e) => return Ok(Err(e)),
     };
     let mut result = None;
+    let extra = std::env::var_os("CLOISON_EXTRA_REALM")
+        .is_some()
+        .then(|| cloison::js::compile("$262.createRealm();").expect("the extra realm's script compiles"));
     for budget in [i64::MAX, 1, 2, 1000] {
         let mut vm = Vm::new();
         vm.set_tier_back_edges(budget);
+        // One more realm before the script, left alone: the script then runs
+        // in a VM with several realms, where compilation, the call entries
+        // and the megamorphic tables take their other paths (see
+        // `src/realm.rs`). Not a CI mode: a script that counts the globals
+        // or the heap's cells may legitimately differ.
+        if let Some(extra) = &extra {
+            vm.run(extra).map_err(|e| format!("making the extra realm: {e}"))?;
+        }
         let r = vm.run(&module).map(|v| display(v, &vm)).map_err(|e| e.to_string());
         vm.verify_heap();
         match &result {

@@ -29,6 +29,17 @@ jobs:
       - run: rustup toolchain install || rustup show
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --target aarch64-unknown-linux-musl
+      # The stencil verifier reads arm64 destination registers out of a
+      # decoder of its own, and only an arm64 build runs it. Diff what it
+      # claims against llvm-mc, which is what keeps that decoder honest
+      # as stencils and the toolchain change.
+      - run: sudo apt-get update && sudo apt-get install -y llvm
+      - name: Diff the stencil decoder against llvm-mc
+        run: |
+          rm -f claims.tsv
+          CLOISON_DECODER_DUMP=$PWD/claims.tsv \
+            cargo build --release --target aarch64-unknown-linux-musl
+          python3 -I scripts/arm64-decoder-audit.py claims.tsv
 
   intl:
     name: Tests (intl)

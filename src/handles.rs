@@ -370,6 +370,21 @@ impl Vm {
 }
 
 impl HandleScope<'_, '_> {
+    /// The depth of a scope opened in this one, which only the innermost
+    /// open scope may do: were an outer one to open a sub-scope, that
+    /// sub-scope's `Drop` would leave `Vm::host_scopes` below the scope
+    /// that is really innermost, and `root_value`'s assert would stop
+    /// catching the slots being truncated under it (which is the bug it
+    /// is there for). Numbered from the VM's count, as `on` numbers one,
+    /// so that `Drop` puts back what it found.
+    fn open(&mut self) -> usize {
+        let depth = self.depth;
+        let vm = self.vm_mut();
+        assert!(vm.host_scopes == depth, "HandleScope: opening a scope while a scope opened in it is open");
+        vm.host_scopes = depth + 1;
+        depth + 1
+    }
+
     /// `f` given a new scope on `cx`, its values dropped as it returns or
     /// unwinds: what [`RawCx::scope`] and [`Vm::with_handles`] are.
     pub(crate) fn on<R>(cx: &RawCx, f: impl for<'s> FnOnce(&mut HandleScope<'_, 's>) -> R) -> R {
@@ -714,8 +729,7 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// round go with it), and `lift` for this one's values there.
     pub fn scope<R>(&mut self, f: impl for<'i> FnOnce(&mut HandleScope<'_, 'i>, Lift<'s, 'i>) -> R) -> R {
         let base = self.vm().handles.len();
-        let depth = self.depth + 1;
-        self.vm_mut().host_scopes = depth;
+        let depth = self.open();
         f(&mut HandleScope { cx: self.cx, base, depth, brand: PhantomData }, Lift { brand: PhantomData })
     }
 
@@ -729,8 +743,7 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     ) -> ScopedResult<'s> {
         let to = self.root_value(Value::UNDEFINED);
         let base = self.vm().handles.len();
-        let depth = self.depth + 1;
-        self.vm_mut().host_scopes = depth;
+        let depth = self.open();
         let mut inner = HandleScope { cx: self.cx, base, depth, brand: PhantomData };
         let r = f(&mut inner, Lift { brand: PhantomData });
         let (from, r) = match r {

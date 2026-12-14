@@ -675,6 +675,60 @@ mod host_functions {
 
     /// A host function is a function: its name, its length, and what
     /// `typeof` says of it.
+    /// A host's own name for its getter must not make the engine treat
+    /// its callback as a reader a conversion may run again (found by
+    /// review on 2026-12-14: the `get p` name is this crate's
+    /// convention for its own accessors, and a host naming a getter
+    /// that way had its callback called twice per conversion).
+    #[test]
+    fn a_host_getters_name_does_not_replay_it() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        // (An object, so `ToPrimitive` goes on to `toString`: that is the
+        // conversion a replayable native is run again for.)
+        fn vo(cx: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            cx.scope(|s| {
+                let null = s.root(Local::NULL);
+                let o = s.object(null);
+                Ok(s.unrooted(o))
+            })
+        }
+        for name in ["get p", "plain"] {
+            CALLS.store(0, Ordering::Relaxed);
+            let mut vm = Vm::new();
+            let t = vm.with_handles(|s| {
+                let f = s.host_function(name, 0, vo);
+                let g = s.global_object();
+                let k = s.intern("vo");
+                s.set(g, k, f).expect("set");
+                let r = s
+                    .run(&js("var o = {valueOf: vo, toString: function () { return 7; }};
+                              var t = 0; t += o * 1; t += o * 1; t += o * 1; t"))
+                    .expect("runs");
+                s.to_number(r).expect("a number")
+            });
+            assert_eq!(t, 21.0, "{name}");
+            assert_eq!(CALLS.load(Ordering::Relaxed), 3, "{name}: one call per conversion");
+        }
+    }
+
+    /// A declared arity from outside the crate, which `1 + nparams` once
+    /// overflowed on in a debug build and wrapped on in a release one.
+    #[test]
+    fn a_host_functions_arity_is_bounded() {
+        let mut vm = Vm::new();
+        let len = vm.with_handles(|s| {
+            let f = s.host_function("wide", u32::MAX, |_, _| Ok(Local::from(1)));
+            let g = s.global_object();
+            let k = s.intern("wide");
+            s.set(g, k, f).expect("set");
+            let r = s.run(&js("wide.length")).expect("runs");
+            s.to_number(r).expect("a number")
+        });
+        assert_eq!(len, 255.0);
+    }
+
     #[test]
     fn a_host_function_looks_like_one() {
         let mut vm = Vm::new();

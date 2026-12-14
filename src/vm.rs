@@ -1427,7 +1427,9 @@ pub struct Vm {
     /// [`Vm::uncaught_message`]: the only one an [`Error`] may hold that
     /// is still what it was.
     // gc: cleared host_enter; transient (compared with an error's value only; cleared as each run
-    //     or operation begins, before anything collects, and `message_of`'s call moves no cell)
+    //     or operation begins, before anything collects. `message_of`'s call between runs takes
+    //     `unmovable` with `Vm::host`, and in a run pins its value on the native stack instead,
+    //     the frame being inside the scan: it moves no cell either way)
     host_error: Option<(Value, u64)>,
     /// Scopes open in which Rust code holds values in copies of its own (a
     /// handle scope's `Vec`s), which a collection can neither find nor
@@ -8129,6 +8131,11 @@ impl Vm {
     /// trampoline is not among them), so every call of it goes through
     /// `Vm::callee`, which the trampoline reads.
     pub(crate) fn host_function(&mut self, name: &str, f: crate::cx::HostFn, nparams: u32) -> Obj {
+        // (From outside the crate, so bounded here: `nregs` is `1 +
+        // nparams` and `Function.length` an `i32`, which `u32::MAX`
+        // overflowed in a debug build and made negative in a release one.
+        // 255 is what `asm`'s frames allow a function of JavaScript's.)
+        let nparams = nparams.min(255);
         let trampoline = crate::cx::host_trampoline as NativeFn;
         let code = self.native_code_with(name, trampoline, nparams, crate::jit::Ty::Any, false, false, Some(f));
         self.native_object(code)
@@ -8205,8 +8212,11 @@ impl Vm {
             host,
             constructs,
             // (The built-ins' accessors' getters, named so, only read: an
-            // Intl collator's `compare` makes its function once.)
-            reads_only: crate::interp::reads_only(f) || name.starts_with("get "),
+            // Intl collator's `compare` makes its function once. The
+            // convention is this crate's: a host naming its own getter
+            // `get p` must not have its callback called twice for it,
+            // which is what a reader a conversion may replay invites.)
+            reads_only: crate::interp::reads_only(f) || (host.is_none() && name.starts_with("get ")),
             html_dda,
             leaf: is_leaf(f),
             leaf_this: leaf_this(f),

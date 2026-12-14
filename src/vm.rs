@@ -5053,6 +5053,11 @@ impl Vm {
             // a native's, its value rooted as one roots its own, and the
             // conversion state the engine's operation left put back: this
             // is a diagnostic, not an operation of the host's.)
+            // (The stamp moves even though this is not an operation of
+            // the host's: the `toString` it may run is JavaScript, and a
+            // value the host kept is as stale after it as after any
+            // operation. See `Vm::host_enter`.)
+            self.globals.stamp.set(next_stamp());
             self.rooted(&[v], |vm| {
                 let saved = (vm.conv_redo, vm.conv_thrown, vm.conv_error.take());
                 let u = crate::interp::to_string_units(v);

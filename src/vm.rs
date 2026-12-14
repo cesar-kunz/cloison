@@ -4528,6 +4528,28 @@ impl Vm {
     /// kept past a run or an operation that may have collected, whatever
     /// is at its address now (#359).
     #[inline]
+    /// An `Error` from outside the crate -- a host function's -- to throw
+    /// in this VM: its thrown value kept only if it is the one this VM
+    /// handed the host with it, which is how [`Vm::thrown`] and
+    /// [`Vm::uncaught_message`] decide to read one. That field is public
+    /// and raw, and a host can hold the error of any VM it runs, so a
+    /// callback may return a cell of another VM's heap (freed with it) or
+    /// one of this VM's that an operation since may have moved or
+    /// collected. Thrown as a live value, either is a read of memory the
+    /// engine no longer owns, reachable from safe code (a P1 of the pull
+    /// request's review, 2026-12-14).
+    ///
+    /// The message is the host's own, so it stays: the throw keeps its
+    /// text and loses only the value no one can vouch for.
+    pub(crate) fn host_thrown_error(&self, e: Error) -> Error {
+        // (`e.2` is the tag the error was handed out with, 0 within the
+        // VM, where the value is the engine's own and always live.)
+        match e.1 {
+            Some(v) if v.is_cell() && self.host_error != Some((v, e.2)) => Error(e.0, None, 0),
+            _ => Error(e.0, e.1, 0),
+        }
+    }
+
     pub(crate) fn host_value(&self, l: Local, what: &str) -> Value {
         if l.v.is_cell() && l.stamp != self.globals.stamp.get() {
             stale_local(what)

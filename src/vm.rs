@@ -8528,6 +8528,15 @@ impl Vm {
                 self.callee = o.ptr();
                 return self.run_native(|vm| native(vm, this, args));
             }
+            if o.class() == Class::Function {
+                // (A function of JavaScript's, called as the runtime
+                // calls a getter or a callback: `call_function` makes its
+                // frame, roots the arguments in the VM stack and runs it.
+                // Reached from the host between runs through `Vm::host`,
+                // which enters the VM first, and from a host function's
+                // callback, which is in a run already.)
+                return crate::interp::call_function(self, f, this, args.slice());
+            }
         }
         Err(not_callable(f, "a function"))
     }
@@ -11449,8 +11458,8 @@ impl Local {
         vm.host_op(|vm| vm.to_number(v))
     }
 
-    /// `self.call(this, ...args)` when it isn't a bytecode function (a
-    /// native, a bound function, a proxy): a TypeError otherwise.
+    /// `self.call(this, ...args)`: a function of JavaScript's, a native,
+    /// a bound function or a proxy. A TypeError if it isn't callable.
     pub fn call_other(self, vm: &mut Vm, this: Local, args: &[Local]) -> Result<Local> {
         let (f, this) = (vm.host_value(self, "Local::call_other"), vm.host_value(this, "Local::call_other"));
         let v = vm.host_args(args, "Local::call_other", |vm, args| vm.host_op(|vm| vm.call_other(f, this, args)))?;

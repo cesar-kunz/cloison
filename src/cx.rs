@@ -130,7 +130,9 @@
 use std::cell::UnsafeCell;
 
 use crate::handles::HandleScope;
-use crate::vm::Vm;
+use crate::raw::{Live, ObjectPtr};
+use crate::value::Value;
+use crate::vm::{Local, Vm};
 
 /// A VM reached by pointer, for a host that the VM calls back into (see
 /// the [module](self)): held as `&RawCx`, never as `&mut`.
@@ -220,4 +222,109 @@ impl Vm {
         // borrow's lifetime, and `RawCx` is not `Send`).
         f(unsafe { RawCx::from_ptr(p) })
     }
+}
+
+/// A host function's callback: what JavaScript calls (see
+/// [`crate::handles::HandleScope::host_function`]).
+///
+/// It is given the context of the VM that called it, and its call. What
+/// it returns is the function's value, or what it throws
+/// ([`crate::vm::Error::type_error`] and its like, or an error made from
+/// a value a scope threw). A callback of C's shape: no `&mut Vm`, no
+/// lifetime to thread, so a host may have hundreds of them, generated.
+///
+/// ```
+/// use cloison::cx::{HostCall, RawCx};
+/// use cloison::vm::{Local, Result};
+///
+/// fn twice(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+///     cx.scope(|s| {
+///         // (Rooted first: `to_number` may run a `valueOf`, which collects.)
+///         let n = s.root(call.arg(0));
+///         let n = s.to_number(n).map_err(|e| s.owned_error(e))?;
+///         Ok(Local::from(n * 2.0))
+///     })
+/// }
+///
+/// let mut vm = cloison::vm::Vm::new();
+/// let n = vm.with_handles(|s| {
+///     let f = s.host_function("twice", 1, twice);
+///     let g = s.global_object();
+///     let name = s.intern("twice");
+///     s.set(g, name, f).unwrap();
+///     let r = s.run(&cloison::js::compile("twice(21)").unwrap()).unwrap();
+///     s.to_number(r).unwrap()
+/// });
+/// assert_eq!(n, 42.0);
+/// ```
+pub type HostFn = fn(&RawCx, &HostCall<'_>) -> crate::vm::Result<crate::vm::Local>;
+
+/// What JavaScript called a host function with: its receiver and its
+/// arguments, as [`Local`](crate::vm::Local)s of the VM.
+///
+/// They are the call's frame, rooted for as long as it runs, and they
+/// are tagged as the VM's values are *now*: an operation of the host's
+/// makes them stale, as it makes any `Local` stale, so a callback that
+/// does anything with the VM roots what it needs in a scope first
+/// (`s.root(call.arg(0))`).
+pub struct HostCall<'a> {
+    this: Value,
+    args: &'a [Value],
+    /// What the VM's values are tagged with (`Vm::stamp`) as the call
+    /// began.
+    stamp: u64,
+}
+
+// The call's values are the VM's, and stay on its thread (see `Vm`'s
+// "Threads").
+impl !Send for HostCall<'_> {}
+impl !Sync for HostCall<'_> {}
+
+impl HostCall<'_> {
+    /// The receiver (`this`).
+    pub fn this(&self) -> Local {
+        Local::tagged(self.this, self.stamp)
+    }
+
+    /// How many arguments the call passed.
+    pub fn len(&self) -> usize {
+        self.args.len()
+    }
+
+    /// Whether it passed none.
+    pub fn is_empty(&self) -> bool {
+        self.args.is_empty()
+    }
+
+    /// Argument `i`, `undefined` past the last (as JavaScript's own
+    /// functions read theirs).
+    pub fn arg(&self, i: usize) -> Local {
+        match self.args.get(i) {
+            Some(&v) => Local::tagged(v, self.stamp),
+            None => Local::UNDEFINED,
+        }
+    }
+}
+
+/// The native of every function the host made (`Vm::host_function`): it
+/// reads the callback from the function being called (`Vm::callee`,
+/// which every call of a native sets) and calls it with a context of its
+/// own `&mut Vm`, which it gives up for the call — the contract of this
+/// module, held at the one place the host crosses into the VM.
+pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_>) -> crate::vm::Result<Value> {
+    let f = vm.callee_obj().code().live().host.expect("a host function's callback");
+    let call = HostCall { this, args: a.slice(), stamp: vm.stamp() };
+    let p: *mut Vm = vm;
+    // SAFETY: the VM is alive and entered (a native of its own is
+    // running); the context descends from the `&mut Vm` this was called
+    // with, which is not used again, so every reference to the VM in play
+    // descends from one root (see the module).
+    let r = f(unsafe { RawCx::from_ptr(p) }, &call);
+    // SAFETY: the callback has returned, so nothing of its own holds the
+    // VM; `p` is the reference this was called with.
+    let vm = unsafe { &mut *p };
+    // (Checked as any value the host gives an operation: stale if the
+    // callback made it and then ran something, another VM's if it came
+    // from elsewhere.)
+    r.map(|l| vm.host_value(l, "a host function's result"))
 }

@@ -49,12 +49,7 @@ fn a_scoped_local_follows_its_object_as_it_moves() {
             assert_eq!(s.to_number(third).unwrap(), 3.0);
             let f = s.run(&js("(function (o) { o.mark = 'marked'; })")).unwrap();
             let undefined = s.root(Local::UNDEFINED);
-            // (`call` runs a native's alone: `Reflect.apply`.)
-            let apply = s.run(&js("Reflect.apply")).unwrap();
-            let args = s.array();
-            let zero = s.root(Local::from(0));
-            s.set_keyed(args, zero, o).unwrap();
-            s.call(apply, undefined, &[f, undefined, args]).unwrap();
+            s.call(f, undefined, &[o]).unwrap();
             let m = s.get(o, mark).unwrap();
             assert_eq!(s.display(m), "marked");
         });
@@ -546,5 +541,130 @@ mod raw_context {
                 assert_eq!(units, s.string_units(x).unwrap());
             });
         });
+    }
+}
+
+/// Host functions (`cloison::cx::HostFn`): JavaScript calling Rust, with
+/// a context of the VM and the call, and Rust calling JavaScript back
+/// from inside it.
+mod host_functions {
+    use super::*;
+    use cloison::cx::{HostCall, RawCx};
+    use cloison::vm::{Error, Result};
+
+    /// `this.n + the first argument`, read through a scope of its own.
+    fn add_n(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+        cx.scope(|s| {
+            let this = s.root(call.this());
+            let arg = s.root(call.arg(0));
+            let n = s.intern("n");
+            let got = s.get(this, n).map_err(|e| s.owned_error(e))?;
+            let (a, b) = (s.to_number(got), s.to_number(arg));
+            let a = a.map_err(|e| s.owned_error(e))?;
+            let b = b.map_err(|e| s.owned_error(e))?;
+            Ok(Local::from(a + b))
+        })
+    }
+
+    /// Calls `f(depth)` back, which may call this again: the VM reenters
+    /// the host, which reenters the VM, as deep as it is asked.
+    fn down(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+        cx.scope(|s| {
+            let f = s.root(call.arg(0));
+            let depth = s.root(call.arg(1));
+            let d = s.to_number(depth).map_err(|e| s.owned_error(e))?;
+            if d <= 0.0 {
+                return Ok(Local::from(0.0));
+            }
+            // (Rooted across the call: it collects, moving the array.)
+            let undefined = s.root(Local::UNDEFINED);
+            let next = s.root(Local::from(d - 1.0));
+            let r = s.call(f, undefined, &[next]).map_err(|e| s.owned_error(e))?;
+            let n = s.to_number(r).map_err(|e| s.owned_error(e))?;
+            Ok(Local::from(n + 1.0))
+        })
+    }
+
+    /// Throws what the host gives it.
+    fn complain(_: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+        Err(Error::type_error("the host says no"))
+    }
+
+    /// A host function called from JavaScript, with a receiver and an
+    /// argument, reading a property through its own scope.
+    #[test]
+    fn javascript_calls_a_host_function() {
+        let mut vm = Vm::new();
+        let n = vm.with_handles(|s| {
+            let f = s.host_function("addN", 1, add_n);
+            let g = s.global_object();
+            let name = s.intern("addN");
+            s.set(g, name, f).unwrap();
+            let r = s.run(&js("({n: 20, addN: globalThis.addN}).addN(22)")).unwrap();
+            s.to_number(r).unwrap()
+        });
+        assert_eq!(n, 42.0);
+    }
+
+    /// The VM calls the host, which calls the VM, which calls the host
+    /// again, four levels deep, collecting all the way: the scopes nest
+    /// on contexts the callbacks were given, each giving its slots back,
+    /// and every value read is read through its slot.
+    #[test]
+    fn a_host_function_reentered_from_the_javascript_it_runs() {
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        let (depth, kept) = vm.with_handles(|s| {
+            let f = s.host_function("down", 2, down);
+            let g = s.global_object();
+            let name = s.intern("down");
+            s.set(g, name, f).unwrap();
+            let held = s.run(&js("({tag: 'held'})")).unwrap();
+            let before = s.handle_depth();
+            // (The JavaScript between the levels allocates and collects.)
+            let r = s
+                .run(&js(
+                    "(function step(d) { for (var i = 0; i < 2e4; i++) var x = {i: [i]}; return down(step, d); })(4)",
+                ))
+                .unwrap();
+            assert_eq!(s.handle_depth(), before + 1, "the callbacks' slots are given back");
+            let tag = s.intern("tag");
+            let t = s.get(held, tag).unwrap();
+            (s.to_number(r).unwrap(), s.string_of(t))
+        });
+        assert_eq!((depth, kept.as_deref()), (4.0, Some("held")));
+    }
+
+    /// What a host function throws is what JavaScript catches.
+    #[test]
+    fn a_host_function_throws() {
+        let mut vm = Vm::new();
+        let message = vm.with_handles(|s| {
+            let f = s.host_function("complain", 0, complain);
+            let g = s.global_object();
+            let name = s.intern("complain");
+            s.set(g, name, f).unwrap();
+            s.run(&js("var caught; try { complain() } catch (e) { caught = e.name + ': ' + e.message }")).unwrap();
+            let name = s.intern("caught");
+            let r = s.get(g, name).unwrap();
+            s.string_of(r)
+        });
+        assert_eq!(message.as_deref(), Some("TypeError: the host says no"));
+    }
+
+    /// A host function is a function: its name, its length, and what
+    /// `typeof` says of it.
+    #[test]
+    fn a_host_function_looks_like_one() {
+        let mut vm = Vm::new();
+        let shown = vm.with_handles(|s| {
+            let f = s.host_function("addN", 1, add_n);
+            let g = s.global_object();
+            let name = s.intern("addN");
+            s.set(g, name, f).unwrap();
+            let r = s.run(&js("typeof addN + ' ' + addN.name + ' ' + addN.length")).unwrap();
+            s.string_of(r)
+        });
+        assert_eq!(shown.as_deref(), Some("function addN 1"));
     }
 }

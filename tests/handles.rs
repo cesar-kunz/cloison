@@ -718,15 +718,26 @@ mod host_functions {
     #[test]
     fn a_host_functions_arity_is_bounded() {
         let mut vm = Vm::new();
-        let len = vm.with_handles(|s| {
-            let f = s.host_function("wide", u32::MAX, |_, _| Ok(Local::from(1)));
-            let g = s.global_object();
-            let k = s.intern("wide");
-            s.set(g, k, f).expect("set");
-            let r = s.run(&js("wide.length")).expect("runs");
-            s.to_number(r).expect("a number")
-        });
-        assert_eq!(len, 255.0);
+        let mut wide = || {
+            vm.with_handles(|s| {
+                let f = s.host_function("wide", u32::MAX, |_, _| Ok(Local::from(1)));
+                let g = s.global_object();
+                let k = s.intern("wide");
+                s.set(g, k, f).expect("set");
+                let r = s.run(&js("wide.length")).expect("runs");
+                s.to_number(r).expect("a number")
+            })
+        };
+        if cfg!(debug_assertions) {
+            // A debug build says so: an arity that large is a mistake of
+            // the host's, not something to round down in silence.
+            let e = catch_unwind(AssertUnwindSafe(wide)).expect_err("the assert fires");
+            let m = e.downcast_ref::<String>().map(String::as_str).unwrap_or_default();
+            assert!(m.contains("at most 255"), "{m}");
+        } else {
+            // A release build carries on with what the frames allow.
+            assert_eq!(wide(), 255.0);
+        }
     }
 
     /// The same cost, for a scope a host callback opened: the watermark that

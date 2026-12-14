@@ -347,10 +347,6 @@ impl Drop for HandleScope<'_, '_> {
         let vm = self.vm_mut();
         vm.host_scopes = depth - 1;
         vm.handles.truncate(base);
-        // (No higher than it was: a scope a callback opened while the VM
-        // was running is above the runtime's own handles, and names no
-        // prefix. See `Vm::host_slots`.)
-        vm.host_slots = vm.host_slots.min(base);
     }
 }
 
@@ -414,7 +410,7 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// cycle's marking is under way, paused between runs, is marked by its
     /// final pause, which marks every root anew: `Vm::mark_roots`.)
     fn root_value(&mut self, v: Value) -> ScopedLocal<'s> {
-        let (base, depth) = (self.base, self.depth);
+        let depth = self.depth;
         let vm = self.vm_mut();
         // (A scope opened in this one is open: its end would truncate
         // `handles` below the slot taken here, so that the next value
@@ -426,13 +422,6 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         assert!(vm.host_scopes == depth, "HandleScope: rooting while a scope opened in it is open");
         let slot = vm.handles.len();
         vm.handles.push(v);
-        // (The scopes' slots are a prefix: taken between operations, at
-        // the top. Not those of a scope a callback opened while the VM
-        // was running, which are above the runtime's own handles: the
-        // prefix is then what it was. See `Vm::host_slots`.)
-        if vm.host_slots >= base {
-            vm.host_slots = slot + 1;
-        }
         ScopedLocal { slot, brand: PhantomData }
     }
 

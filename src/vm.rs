@@ -4245,7 +4245,14 @@ impl Vm {
     /// global object), in place or by a transition `old` made the new
     /// shape by.
     pub(crate) fn mega_store_note(&mut self, o: Value, old: *const Shape, name: Atom) {
-        if !o.is_cell() || self.proxy_protos || !self.realms.is_empty() {
+        // (Keyed by a shape, which implies its realm: see `mega_note`. Only
+        // plain objects and typed arrays are noted below, no primitive
+        // cell among them. The global object left out below is the current
+        // realm's alone, and another realm's is let in: what that
+        // exclusion is for -- a store to a field a compiled load folded --
+        // the in-place branch's own `is_constant` test covers, whichever
+        // realm the global is of.)
+        if !o.is_cell() || self.proxy_protos {
             return;
         }
         let o = Obj::of(o);
@@ -4306,11 +4313,28 @@ impl Vm {
     /// is what `Vm::get` reads (not a proxy's, a typed array's element, a
     /// `length`, an accessor, another realm's).
     pub(crate) fn mega_note(&mut self, o: Value, name: Atom) {
-        if !o.is_cell() || name == self.a_length || self.proxy_protos || !self.realms.is_empty() {
+        if !o.is_cell() || name == self.a_length || self.proxy_protos {
             return;
         }
         let o = Obj::of(o);
-        if o.class() == Class::TypedArray && !self.typed_named(o, name) || o.shape().live().dictionary {
+        // (An entry is keyed by the receiver's shape, which names its
+        // prototype, and so its whole chain and the realm the chain is of:
+        // `root_shape` keys on the prototype, so every realm's ordinary
+        // objects have shapes of their own, rooted in their own
+        // `Object.prototype`. Two exceptions, both sound. A null prototype
+        // is the same in every realm, so realms do share those root
+        // shapes -- but such a chain is empty, and answers every realm's
+        // load alike. A primitive cell is the other
+        // exception: the chain a load of one walks is the current realm's,
+        // not the one its shape names, so an entry noted for it in one
+        // realm would answer another realm's load with the wrong
+        // prototype's property. No test reaches that through the stencils
+        // today; the entry is left unmade for the invariant, not for a
+        // failure seen.)
+        if o.class() == Class::TypedArray && !self.typed_named(o, name)
+            || o.shape().live().dictionary
+            || self.realm_primitive(o)
+        {
             return;
         }
         let shape = o.shape() as u64;
@@ -5004,6 +5028,15 @@ impl Vm {
             Ok(s) => String::from_utf16_lossy(&s),
             Err(_) => own.to_string(),
         }
+    }
+
+    /// Whether `o` is a primitive cell while another realm exists: its
+    /// properties are looked up on the *current* realm's prototype for its
+    /// kind, not on its own shape's (see [`Vm::realm_proto`]), so a cache
+    /// keyed by its shape would answer a load made in another realm with
+    /// this one's answer.
+    pub(crate) fn realm_primitive(&self, o: Obj) -> bool {
+        !self.realms.is_empty() && matches!(o.class(), Class::String | Class::Symbol | Class::BigInt)
     }
 
     /// Whether no other realm was made (see `realm_proto`).
@@ -8876,8 +8909,6 @@ impl Vm {
                 self.max_frame = self.max_frame.max(f.nregs as usize + crate::interp::HEADER);
                 closures.push(f.closures);
                 let calls_left = match (scan.has_loop, recursive || scan.ops >= ENTRY_COMPILE_SIZE) {
-                    // (Several realms: every call checks the callee's.)
-                    _ if !self.realms.is_empty() => 0,
                     _ if only_interpreted || huge => i32::MAX,
                     _ if scan.intrinsic && (scan.has_loop || scan.ops < INTRINSIC_ENTRY_SIZE) => i32::MAX,
                     _ if f.captures && scan.ops > CAPTURING_ENTRY_SIZE => {

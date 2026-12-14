@@ -13,7 +13,7 @@
 243 src/gc.rs
 16 src/generator.rs
 49 src/heap.rs
-140 src/interp.rs
+142 src/interp.rs
 2 src/intl/mod.rs
 12 src/intrinsics.rs
 2 src/iterator.rs

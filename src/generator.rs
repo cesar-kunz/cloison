@@ -328,7 +328,10 @@ unsafe fn run(vm: &mut Vm, f: Obj, saved: *mut Value, pc: usize, v: Value) -> Re
         let saved_top = vm.native_top;
         vm.native_top = std::ptr::null_mut();
         let start = crate::interp::Resume { regs: new, pc: code.live().bytecode.as_ptr().add(pc), acc: v };
-        let out = crate::interp::run_in_realm(vm, code.live(), new, start);
+        // (No call countdown: a resume is no call, and the frame is
+        // entered in the middle of the body, which only its loops enter
+        // compiled.)
+        let out = crate::interp::run_in_realm(vm, code.live(), new, start, 0, code.live().calls_left.get());
         vm.native_top = saved_top;
         if out == Value::EMPTY {
             return Err(vm.error.take().unwrap_or_else(|| Error::unsupported("a generator's run")));

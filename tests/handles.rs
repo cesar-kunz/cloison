@@ -778,6 +778,109 @@ mod host_functions {
         }
     }
 
+    /// A callback's error carries a value only if it is the one this VM
+    /// handed it: a host can get an `Error` holding a raw cell from any
+    /// VM it runs (its field is public), so the trampoline would forward
+    /// a dangling one into this VM's `catch` (a P1 of the pull request's
+    /// review, 2026-12-14). A second VM, dropped, is the sharpest case.
+    #[test]
+    fn a_callbacks_error_cannot_carry_another_vms_value() {
+        fn alien(_: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            let mut other = Vm::new();
+            let e = other.run(&js("throw ({tag: 'from the other VM'})")).expect_err("throws");
+            // (Its heap goes with it; the error still names a cell in it.)
+            drop(other);
+            Err(e)
+        }
+        let mut vm = Vm::new();
+        let out = vm.with_handles(|s| {
+            let f = s.host_function("alien", 0, alien);
+            let g = s.global_object();
+            let k = s.intern("alien");
+            s.set(g, k, f).expect("set");
+            let r = s
+                .run(&js("var out = 'no throw';
+                          try { alien() } catch (e) { out = typeof e + ': ' + (e && e.tag) + ': ' + e }
+                          out"))
+                .expect("runs");
+            s.display(r)
+        });
+        // The value is gone -- a string, the message the host owned, is
+        // thrown in its place -- and reading it segfaults without the
+        // check, the other VM's heap being unmapped with it.
+        assert!(!out.contains("from the other VM"), "{out}");
+        assert!(out.starts_with("string: "), "{out}");
+    }
+
+    /// Nor one of this VM's that an operation has run since: the value
+    /// is no root, so a collection between may have moved or freed it.
+    /// The review named this with the other VM; it is the half a binding
+    /// could reach by accident, keeping an error to rethrow later.
+    #[test]
+    fn a_callbacks_error_cannot_carry_a_value_from_before() {
+        thread_local! {
+            static KEPT: std::cell::RefCell<Option<Error>> = const { std::cell::RefCell::new(None) };
+        }
+        fn stale(_: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            Err(KEPT.with(|k| k.borrow_mut().take().expect("kept")))
+        }
+        let mut vm = Vm::new();
+        // Between runs: the error of one, kept, and a run that collects.
+        let e = vm.run(&js("throw ({tag: 'from before'})")).expect_err("throws");
+        assert!(e.1.is_some(), "the run's error names its value");
+        // (What the throw must carry instead of that value. Without the
+        // check, what is thrown is whatever cell the address holds by
+        // then -- a string the churn made, say, which is why this
+        // compares it and not its type: a read of a dead cell that does
+        // not crash is the worse half of the bug.)
+        let message = e.0.clone();
+        KEPT.with(|k| *k.borrow_mut() = Some(e));
+        let out = vm.with_handles(|s| {
+            s.run(&js(CHURN)).expect("churn");
+            let f = s.host_function("stale", 0, stale);
+            let g = s.global_object();
+            let k = s.intern("stale");
+            s.set(g, k, f).expect("set");
+            let r = s
+                .run(&js("var out = 'no throw';
+                          try { stale() } catch (e) { out = typeof e + ': ' + e }
+                          out"))
+                .expect("runs");
+            s.display(r)
+        });
+        assert_eq!(out, format!("string: {message}"), "the message, not a cell read by its address");
+    }
+
+    /// And an exception a callback lets through keeps its message: a
+    /// scope's error owns no value (`HandleScope::owned_error` takes the
+    /// text and leaves the cell), which is how a binding rethrows today.
+    #[test]
+    fn a_callbacks_error_keeps_this_vms_value() {
+        fn passes(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                let f = s.root(call.arg(0));
+                let undefined = s.root(Local::UNDEFINED);
+                // (Thrown by the JavaScript this calls, passed on.)
+                let e = s.call(f, undefined, &[]).expect_err("throws");
+                Err(s.owned_error(e))
+            })
+        }
+        let mut vm = Vm::new();
+        let out = vm.with_handles(|s| {
+            let f = s.host_function("passes", 1, passes);
+            let g = s.global_object();
+            let k = s.intern("passes");
+            s.set(g, k, f).expect("set");
+            let r = s
+                .run(&js("var out = 'no throw';
+                          try { passes(function () { throw new Error('thrown here') }) } catch (e) { out = '' + e }
+                          out"))
+                .expect("runs");
+            s.display(r)
+        });
+        assert!(out.contains("thrown here"), "{out}");
+    }
+
     /// The host constructs a function of JavaScript's and a class, as
     /// `new` does: `this` from `new.target`'s prototype, an object the
     /// body returns kept over it, a derived class's base running first,

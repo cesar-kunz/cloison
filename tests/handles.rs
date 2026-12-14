@@ -778,6 +778,77 @@ mod host_functions {
         }
     }
 
+    /// The host constructs a function of JavaScript's and a class, as
+    /// `new` does: `this` from `new.target`'s prototype, an object the
+    /// body returns kept over it, a derived class's base running first,
+    /// and a TypeError for what is not a constructor.
+    #[test]
+    fn the_host_constructs_a_function_of_javascripts() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let src = js("globalThis.log = [];
+                 function Point(x, y) { this.x = x; this.y = y; log.push('Point'); }
+                 Point.prototype.sum = function () { return this.x + this.y; };
+                 class Base { constructor(n) { this.n = n; log.push('Base'); } }
+                 class Derived extends Base { constructor(n) { super(n * 2); this.d = true; } }
+                 function Returns() { this.a = 1; return {b: 2}; }
+                 ({Point: Point, Derived: Derived, Returns: Returns,
+                   arrow: () => 1, gen: function* () {}, async: async function () {}})");
+            let all = s.run(&src).expect("runs");
+            let two = [s.root(Local::from(2)), s.root(Local::from(3))];
+
+            // A plain function: `this` is its `prototype`'s, and the
+            // methods on that prototype are there.
+            let k = s.intern("Point");
+            let point = s.get(all, k).expect("Point");
+            let p = s.construct(point, &two).expect("constructs");
+            let (x, y) = (s.intern("x"), s.intern("y"));
+            let gx = s.get(p, x).expect("x");
+            let gy = s.get(p, y).expect("y");
+            assert_eq!((s.to_number(gx).unwrap(), s.to_number(gy).unwrap()), (2.0, 3.0));
+            let sum = s.intern("sum");
+            let m = s.get(p, sum).expect("sum");
+            let r = s.call(m, p, &[]).expect("calls");
+            assert_eq!(s.to_number(r).unwrap(), 5.0);
+
+            // A derived class: its base runs, and its own body after.
+            let k = s.intern("Derived");
+            let d = s.get(all, k).expect("Derived");
+            let o = s.construct(d, &two[..1]).expect("constructs");
+            let n = s.intern("n");
+            let gn = s.get(o, n).expect("n");
+            assert_eq!(s.to_number(gn).unwrap(), 4.0);
+            let dk = s.intern("d");
+            let gd = s.get(o, dk).expect("d");
+            assert_eq!(s.display(gd), "true");
+
+            // An object the body returns is the result, not `this`.
+            let k = s.intern("Returns");
+            let f = s.get(all, k).expect("Returns");
+            let o = s.construct(f, &[]).expect("constructs");
+            let bk = s.intern("b");
+            let gb = s.get(o, bk).expect("b");
+            assert_eq!(s.to_number(gb).unwrap(), 2.0);
+            let ak = s.intern("a");
+            let ga = s.get(o, ak).expect("a");
+            assert_eq!(s.display(ga), "undefined");
+
+            // The bodies ran, in order, once each.
+            let log = s.run(&js("log.join()")).expect("runs");
+            assert_eq!(s.display(log), "Point,Base");
+
+            // And what is not a constructor is a TypeError, as in
+            // JavaScript, not a construction.
+            for name in ["arrow", "gen", "async"] {
+                let k = s.intern(name);
+                let f = s.get(all, k).expect("got");
+                let e = s.construct(f, &[]).expect_err(name);
+                let m = e.message();
+                assert!(m.contains("not a constructor"), "{name}: {m}");
+            }
+        });
+    }
+
     /// And a host function the JavaScript still holds keeps its code
     /// across a collection that frees codes: the only thing keeping one
     /// is the marking of the function objects that call it, so a full

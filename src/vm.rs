@@ -8640,6 +8640,18 @@ impl Vm {
         args.iter().for_each(|&a| self.check_own(a, "Vm::construct_other"));
         if f.is_cell() {
             let o = Obj::of(f);
+            // A function of JavaScript's, which the interpreter's own
+            // `new` enters a frame for: the runtime's `new`, which makes
+            // `this` from `new.target`'s `prototype` (a derived class's
+            // left to `super()`), runs the body and keeps the object it
+            // returns over an object it made. A host constructing one
+            // comes here (`HandleScope::construct`), as does a `new` the
+            // interpreter declines, which is this path's own TypeError
+            // for an arrow, a generator or an async function: those are
+            // not constructors, so the check stays.
+            if o.class() == Class::Function && o.code().live().constructor() {
+                return crate::intrinsics::construct(self, f, args.slice());
+            }
             if o.class() == Class::Native && o.code().live().constructs {
                 crate::interp::check_native_stack(self)?;
                 let native = o.code().live().native.unwrap();
@@ -11555,8 +11567,9 @@ impl Local {
         Ok(vm.local(v))
     }
 
-    /// `new self(...args)` when it is a native that constructs (`Array`,
-    /// `Object`): a TypeError otherwise.
+    /// `new self(...args)`: a function of JavaScript's, a class, or a
+    /// native that constructs (`Array`, `Object`). A TypeError if it is
+    /// not a constructor.
     pub fn construct_other(self, vm: &mut Vm, args: &[Local]) -> Result<Local> {
         let f = vm.host_value(self, "Local::construct_other");
         let v =

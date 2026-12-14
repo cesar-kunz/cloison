@@ -120,7 +120,16 @@
 //! - send one to another thread (`RawCx` is neither `Send` nor `Sync`, as
 //!   everything that holds a cell is: see `Vm`'s "Threads");
 //! - hold anything borrowed from the VM — a string's code units, a
-//!   payload's fields — across an operation of its own.
+//!   payload's fields — across an operation of its own;
+//! - catch a panic raised inside a callback. The engine's own frames
+//!   survive one (`jit::unwinding` contains a panic from a runtime call,
+//!   and a callback runs behind one), but they survive it by unwinding:
+//!   a callback that catches its own panic and returns goes on in a VM
+//!   whose operation was abandoned half-done. A host that swallowed the
+//!   staleness panic this way saw the enclosing run fail with an
+//!   unrelated TypeError and the process end in a double free. (A build
+//!   with `panic = "abort"`, which this crate's release profile is,
+//!   cannot do it at all.)
 //!
 //! A value the host holds is rooted as it always was: in a scope's slot,
 //! in a [`crate::vm::Global`], or in nothing at all if nothing collects
@@ -276,6 +285,21 @@ pub struct HostCall<'a> {
     this: Value,
     args: &'a [Value],
     /// What the VM's values are tagged with (`Vm::stamp`) as the call
+    /// is made, so that [`HostCall::this`] and [`HostCall::arg`] give
+    /// `Local`s this VM accepts until the callback's first operation and
+    /// not after it.
+    ///
+    /// Deliberately strict: where the arguments lie in the VM stack a
+    /// collection updates those words, so reading one again would be
+    /// sound, and the engine's own natives do exactly that (`map` reads
+    /// its arguments after each call of its callback). But they lie
+    /// there only when the caller's frame holds them; reached through
+    /// `apply`, a bound function or a Rust caller's slice they are
+    /// copied into `vm.handles` (`interp::with_args_on_stack`), where a
+    /// re-read is wrong. One stamp cannot tell those apart, and a rule
+    /// that holds only on some call paths is worse than a strict one, so
+    /// a callback that needs an argument after an operation roots it
+    /// first -- `s.root(call.arg(0))` -- as it would any value it keeps.
     /// began.
     stamp: u64,
 }
@@ -286,7 +310,13 @@ impl !Send for HostCall<'_> {}
 impl !Sync for HostCall<'_> {}
 
 impl HostCall<'_> {
-    /// The receiver (`this`).
+    /// The receiver (`this`), as the call passed it: a host function
+    /// behaves like a strict one. A primitive receiver is not boxed
+    /// (`f.call(5)` gives the number 5, not a `Number` object), and
+    /// `undefined` or `null` is not replaced by the global object. That
+    /// is what a strict function of JavaScript's sees, and the opposite
+    /// of what a host function templated on V8 is given by default, so
+    /// a host porting one substitutes the global itself if it wants it.
     pub fn this(&self) -> Local {
         Local::tagged(self.this, self.stamp)
     }

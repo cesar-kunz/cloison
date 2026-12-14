@@ -266,9 +266,13 @@ reenter. `Vm::enter_raw` is the way in from an owned VM, and
 `Vm::with_handles` is that plus a scope. The contract is that no
 `&mut Vm` is live across a call into the VM: a reference is derived for
 one operation and dropped. A context is handed down, never fetched from
-the VM running on the thread, so every reference to the VM descends from
-one root; and nothing borrowed from the VM leaves a scope's method,
-which is why a scope's `string_units` copies where `Local`'s borrows.
+the VM running on the thread, so this layer adds no second root to the
+one the engine's own frames hold -- it does not make every reference to
+a running VM descend from the context the host was handed, since the
+engine's own root is in play as soon as a callback runs JavaScript (see
+`src/cx.rs` for what that root is and where it is tracked). And nothing
+borrowed from the VM leaves a scope's method, which is why a scope's
+`string_units` copies where `Local`'s borrows.
 
 The engine's own rooting types, its natives' (`Fresh`, `Scope`,
 `Handle`: [gc-branding.md](gc-branding.md)), aren't the host's: they

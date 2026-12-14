@@ -711,6 +711,16 @@ impl<'vm, 's> HandleScope<'vm, 's> {
 
     /// `e` as an [`Error`] that outlives the scope: its full message (see
     /// [`HandleScope::error_message`]), no value.
+    ///
+    /// Taking the message runs the thrown value's `toString`, which may
+    /// be the host's or a script's, so this moves the stamp: a [`Local`]
+    /// taken before it is stale after it, as after any operation. It
+    /// moves even where the `toString` is the built-in one and nothing
+    /// of the script's runs -- telling those apart means looking the
+    /// method up, which can itself run an accessor, and a staleness rule
+    /// that holds only sometimes is worth less than a strict one. A
+    /// callback that holds values across a `map_err` of this roots them
+    /// in the scope (`ScopedLocal`, which carries no stamp).
     pub fn owned_error(&mut self, e: ScopedError<'s>) -> Error {
         let message = self.error_message(&e);
         Error(message, None, 0)

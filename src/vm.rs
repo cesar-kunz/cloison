@@ -9458,6 +9458,25 @@ impl Vm {
     /// code that keeps values in a heap container (a `Vec`) across a call
     /// into JS pushes them there. (Left on return or unwinding: a native's
     /// `catch_unwind` may catch a panic in `f`, and its run go on.)
+    pub(crate) fn handle_scope<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        /// The scope, closed as it drops.
+        struct Scope {
+            vm: *mut Vm,
+            depth: usize,
+        }
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                let vm = unsafe { &mut *self.vm };
+                vm.unmovable -= 1;
+                vm.handles.truncate(self.depth);
+            }
+        }
+        let scope = Scope { vm: self, depth: self.handles.len() };
+        let vm = unsafe { &mut *scope.vm };
+        vm.unmovable += 1;
+        f(vm)
+    }
+
     /// [`Vm::handle_scope`] with `o` named among the joins in progress
     /// (`Vm::joins`) and rooted, both given back as `f` returns or
     /// unwinds.
@@ -9479,25 +9498,6 @@ impl Vm {
             let _joined = Joined(p);
             f(vm)
         })
-    }
-
-    pub(crate) fn handle_scope<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
-        /// The scope, closed as it drops.
-        struct Scope {
-            vm: *mut Vm,
-            depth: usize,
-        }
-        impl Drop for Scope {
-            fn drop(&mut self) {
-                let vm = unsafe { &mut *self.vm };
-                vm.unmovable -= 1;
-                vm.handles.truncate(self.depth);
-            }
-        }
-        let scope = Scope { vm: self, depth: self.handles.len() };
-        let vm = unsafe { &mut *scope.vm };
-        vm.unmovable += 1;
-        f(vm)
     }
 
     /// The cells the VM refers to itself: the global object, the builtins'

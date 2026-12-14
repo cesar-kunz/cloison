@@ -254,6 +254,18 @@ Which to use:
 A thrown value is a `ScopedLocal` too (`e.thrown()`). The host can't
 register native callbacks yet.
 
+Under the scopes is the raw context (`cloison::cx`), for a host the VM
+calls back into: a `RawCx` is the VM behind an `UnsafeCell`, held as
+`&RawCx` and never as `&mut`, so a callback reached while an operation
+is already running can open its own scope (`cx.scope(|s| ...)`) and
+reenter. `Vm::enter_raw` is the way in from an owned VM, and
+`Vm::with_handles` is that plus a scope. The contract is that no
+`&mut Vm` is live across a call into the VM: a reference is derived for
+one operation and dropped. A context is handed down, never fetched from
+the VM running on the thread, so every reference to the VM descends from
+one root; and nothing borrowed from the VM leaves a scope's method,
+which is why a scope's `string_units` copies where `Local`'s borrows.
+
 The engine's own rooting types, its natives' (`Fresh`, `Scope`,
 `Handle`: [gc-branding.md](gc-branding.md)), aren't the host's: they
 take raw values, which only the engine's code can vouch for (a cell of

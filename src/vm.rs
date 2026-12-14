@@ -1405,6 +1405,15 @@ pub struct Vm {
     /// many a host holds (#371: `join`'s cycle check).
     // gc: none (a count of handles)
     pub(crate) host_slots: usize,
+    /// How many handle scopes of the host's (`crate::handles`) are open,
+    /// the innermost one's number. A scope roots only while it is the
+    /// innermost, so that none roots under a scope opened in it, whose
+    /// end would cut the root (an inner scope truncates `handles` to its
+    /// own watermark). The scopes nest by construction, each being a
+    /// closure's; a callback the VM calls may open one in a scope of an
+    /// outer frame's, which is why the count is the VM's and not a borrow.
+    // gc: none (a count of scopes)
+    pub(crate) host_scopes: usize,
     /// The values the host keeps as [`Global`]s: roots.
     // gc: root mark_roots, each_root_slot
     pub(crate) globals: std::rc::Rc<Globals>,
@@ -2080,6 +2089,7 @@ impl Vm {
             #[cfg(feature = "gc-check")]
             no_collect: 0,
             host_slots: 0,
+            host_scopes: 0,
             globals: Default::default(),
             host_error: None,
             unmovable: 0,
@@ -5022,7 +5032,23 @@ impl Vm {
             return display_raw(v);
         }
         let kept = self.host_error;
-        let s = self.host(&[v], &[], |_| Ok(crate::interp::to_string_units(v)));
+        let s = if self.running() {
+            // (In a run: `Vm::host` would take the VM stack from its base
+            // for the `toString` it runs, over the frames running, and cut
+            // the native stack's limit to this frame. So the conversion as
+            // a native's, its value rooted as one roots its own, and the
+            // conversion state the engine's operation left put back: this
+            // is a diagnostic, not an operation of the host's.)
+            self.rooted(&[v], |vm| {
+                let saved = (vm.conv_redo, vm.conv_thrown, vm.conv_error.take());
+                let u = crate::interp::to_string_units(v);
+                let failed = vm.conv_failed();
+                (vm.conv_redo, vm.conv_thrown, vm.conv_error) = saved;
+                if failed { Err(()) } else { Ok(u) }
+            })
+        } else {
+            self.host(&[v], &[], |_| Ok(crate::interp::to_string_units(v))).map_err(|_| ())
+        };
         self.host_error = kept;
         match s {
             Ok(s) => String::from_utf16_lossy(&s),

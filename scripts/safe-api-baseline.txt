@@ -37,7 +37,16 @@ value::Value::to_bits -- bit tests and arithmetic on the value's bits: no cell i
 vm::Code::constructor -- no `Code` reaches safe code outside but through a raw pointer: some of its fields are crate-private and no safe function gives one
 vm::Code::text_units -- no `Code` reaches safe code outside but through a raw pointer: some of its fields are crate-private and no safe function gives one
 vm::Local::inline_capacity -- `host_value` checks the `Local`'s stamp (refuses a stale one, or another VM's) before the shape is read
-vm::Vm::enter_raw -- gives the closure a `&RawCx` derived from its own `&mut Vm`, covering the whole VM as an `UnsafeCell` (so it asserts nothing about aliasing, and every reference in play descends from one root); the closure takes any lifetime, so it can't keep it past the call, and `RawCx` is neither `Send` nor `Sync`
+# `RawCx::scope` and `handles::HandleScope::host_function` are the other
+# two doors this layer opens to code outside the crate. Neither is listed
+# below: neither has an `unsafe` block or takes a pointer or a value, so
+# the check does not ask for them. What makes them sound is in
+# `src/cx.rs`: a scope's `&RawCx` is derived from the context handed to
+# the callback and borrows nothing the host can keep (its closure takes
+# any lifetime), and a host function's callback is a plain `fn` pointer,
+# so it captures no context, and what it returns is checked as any value
+# or error the host gives back (`Vm::host_value`, `Vm::host_thrown_error`).
+vm::Vm::enter_raw -- gives the closure a `&RawCx` derived from its own `&mut Vm`, covering the whole VM as an `UnsafeCell`, so it asserts nothing about aliasing and adds no second root to the one the engine's frames hold (it does not make every reference to a running VM descend from this one: see `src/cx.rs`); the closure takes any lifetime, so it can't keep it past the call, and `RawCx` is neither `Send` nor `Sync`
 vm::Vm::thrown -- a cell value becomes a `Local` only if it is the VM's last error, tagged as the VM handed it out (`host_error`)
 vm::Vm::uncaught_message -- a cell value is read only if it is the VM's last error, tagged as the VM handed it out (`host_error`)
 vm::Vm::weak_entry_count -- reads the VM's own weak tables, live cells the VM alone keeps the list of

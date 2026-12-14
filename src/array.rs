@@ -469,14 +469,15 @@ pub(crate) fn array_is_array(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value
 
 /// `Array.prototype.join(sep)`: elements' strings (holes, `undefined` and
 /// `null` empty), separated by `sep` (a comma by default).
-/// Whether `o` is being joined already (an array holding itself): joins
-/// root their arrays as handles marked by a hole before them, apart from
-/// other handles (`apply`'s argument lists, say). Among the runtime's
-/// handles, not the host's handle scopes' slots below them, which may be
-/// millions (#371) and are never a join's.
+/// Whether `o` is being joined already (an array holding itself): the
+/// joins in progress name their arrays, outermost first, so this is as
+/// deep as they nest and no deeper. It used to be a scan of the
+/// runtime's handles from a watermark, which cost nothing while a host
+/// held values only between runs, and walked all of them once a host
+/// callback's scope held them above that watermark (#371 again, in a
+/// shape the watermark could not express).
 fn joining(vm: &Vm, o: Value) -> bool {
-    let (h, from) = (&vm.handles, vm.host_slots);
-    h.len() > from + 1 && h[from..].windows(2).any(|w| w[0] == Value::HOLE && w[1] == o)
+    vm.joins.contains(&o)
 }
 
 pub(crate) fn array_join(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
@@ -499,8 +500,7 @@ pub(crate) fn array_join(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value>
         return Err(Error::range_error("Invalid string length"));
     }
     vm.check_string_room((len - 1.0) * sep.len() as f64)?;
-    vm.handle_scope(|vm| {
-        vm.handles.extend([Value::HOLE, o]);
+    vm.joining_scope(o, |vm| {
         let mut out: Vec<u16> = Vec::new();
         let mut i = 0.0;
         while i < len {
@@ -579,8 +579,7 @@ pub(crate) fn array_to_locale_string(vm: &mut Vm, this: Value, _: Args<'_>) -> R
     if joining(vm, o) {
         return Ok(vm.mu().new_string(&[]).v());
     }
-    vm.handle_scope(|vm| {
-        vm.handles.extend([Value::HOLE, o]);
+    vm.joining_scope(o, |vm| {
         // (Each element, held across its getter: in a slot of its own.)
         let each = Scope::new(vm);
         let cur = each.root(Value::UNDEFINED);

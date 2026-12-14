@@ -729,6 +729,55 @@ mod host_functions {
         assert_eq!(len, 255.0);
     }
 
+    /// The same cost, for a scope a host callback opened: the watermark that
+    /// kept the cycle check off a host's roots could not name a range above
+    /// the runtime's own handles, so a callback reached as a JavaScript
+    /// callback, getter, trap or comparator -- which is most of what a
+    /// binding is -- put its roots back inside the scan. 20,000 joins under
+    /// 200,000 slots took seconds (13 ms without). Found by review on
+    /// 2026-12-14; the check names the joins in progress now, so no root of
+    /// the host's is in it at all.
+    #[test]
+    fn joins_cost_nothing_more_under_a_callbacks_scope() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static SLOTS: AtomicI32 = AtomicI32::new(0);
+        static NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // (Reached through `map`, whose dispatch roots before the native: the
+        // path a binding's callbacks take.)
+        fn probe(cx: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                for i in 0..SLOTS.load(Ordering::Relaxed) {
+                    s.root(Local::from(i));
+                }
+                let joins = js("var a = [1, 2, 3]; var t = 0;
+                                for (var i = 0; i < 20000; i++) t += a.join().length + a.toLocaleString().length; t");
+                let t = std::time::Instant::now();
+                let r = s.run(&joins).map_err(|e| s.owned_error(e))?;
+                NANOS.store(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                Ok(Local::from(s.to_number(r).map_err(|e| s.owned_error(e))?))
+            })
+        }
+        let time = |slots: i32| {
+            SLOTS.store(slots, Ordering::Relaxed);
+            let mut vm = Vm::new();
+            let t = vm.with_handles(|s| {
+                let f = s.host_function("probe", 0, probe);
+                let g = s.global_object();
+                let k = s.intern("probe");
+                s.set(g, k, f).expect("set");
+                let r = s.run(&js("[0].map(probe)[0]")).expect("runs");
+                s.to_number(r).expect("a number")
+            });
+            assert_eq!(t, 200000.0);
+            std::time::Duration::from_nanos(NANOS.load(Ordering::Relaxed))
+        };
+        let collecting = ["CLOISON_GC_STRESS", "CLOISON_GC_VERIFY"].iter().any(|v| std::env::var_os(v).is_some());
+        if !collecting {
+            let (none, deep) = (time(0), time(200_000));
+            assert!(deep < none * 20 + std::time::Duration::from_millis(100), "{deep:?} against {none:?}");
+        }
+    }
+
     #[test]
     fn a_host_function_looks_like_one() {
         let mut vm = Vm::new();

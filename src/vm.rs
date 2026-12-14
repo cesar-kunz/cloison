@@ -1403,14 +1403,15 @@ pub struct Vm {
     /// under way; see `brand::may_collect`.)
     #[cfg(feature = "gc-check")]
     pub(crate) no_collect: u32,
-    /// How many of `handles` are the slots of the host's open handle
-    /// scopes (`crate::handles`): always a prefix, as the host takes them
-    /// only between runs and operations, which truncate `handles` to no
-    /// less than the depth they found. What scans the runtime's own
-    /// handles starts after them, so that its cost doesn't depend on how
-    /// many a host holds (#371: `join`'s cycle check).
-    // gc: none (a count of handles)
-    pub(crate) host_slots: usize,
+    /// The arrays `join` and `toLocaleString` are working on, outermost
+    /// first, for the cycle check an array holding itself needs
+    /// (`array::joining`). As deep as those nest, so the check costs
+    /// nothing a host can make large: it used to scan the runtime's
+    /// handles from a watermark, which a host callback's scope rooting
+    /// above that watermark made linear in what the host held (#371).
+    // gc: none (each is rooted in `handles` for as long as it is here,
+    //     and a join holds `unmovable`, so nothing here can move)
+    pub(crate) joins: Vec<Value>,
     /// How many handle scopes of the host's (`crate::handles`) are open,
     /// the innermost one's number. A scope roots only while it is the
     /// innermost, so that none roots under a scope opened in it, whose
@@ -2096,7 +2097,7 @@ impl Vm {
             scope_roots: 0,
             #[cfg(feature = "gc-check")]
             no_collect: 0,
-            host_slots: 0,
+            joins: Vec::new(),
             host_scopes: 0,
             globals: Default::default(),
             host_error: None,
@@ -9412,6 +9413,29 @@ impl Vm {
     /// code that keeps values in a heap container (a `Vec`) across a call
     /// into JS pushes them there. (Left on return or unwinding: a native's
     /// `catch_unwind` may catch a panic in `f`, and its run go on.)
+    /// [`Vm::handle_scope`] with `o` named among the joins in progress
+    /// (`Vm::joins`) and rooted, both given back as `f` returns or
+    /// unwinds.
+    pub(crate) fn joining_scope<T>(&mut self, o: Value, f: impl FnOnce(&mut Vm) -> T) -> T {
+        /// The mark, taken off as it drops.
+        struct Joined(*mut Vm);
+        impl Drop for Joined {
+            fn drop(&mut self) {
+                // SAFETY: the VM this was made from, borrowed by the
+                // closure this outlives (as `handle_scope`'s own scope).
+                unsafe { &mut *self.0 }.joins.pop();
+            }
+        }
+        self.handle_scope(|vm| {
+            // (Rooted here as well: `joins` keeps no cell alive.)
+            vm.handles.push(o);
+            vm.joins.push(o);
+            let p: *mut Vm = vm;
+            let _joined = Joined(p);
+            f(vm)
+        })
+    }
+
     pub(crate) fn handle_scope<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
         /// The scope, closed as it drops.
         struct Scope {

@@ -8161,6 +8161,7 @@ impl Vm {
         // nparams` and `Function.length` an `i32`, which `u32::MAX`
         // overflowed in a debug build and made negative in a release one.
         // 255 is what `asm`'s frames allow a function of JavaScript's.)
+        debug_assert!(nparams <= 255, "a host function's arity is at most 255, not {nparams}");
         let nparams = nparams.min(255);
         let trampoline = crate::cx::host_trampoline as NativeFn;
         let code = self.native_code_with(name, trampoline, nparams, crate::jit::Ty::Any, false, false, Some(f));

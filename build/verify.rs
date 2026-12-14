@@ -393,11 +393,15 @@ pub fn check(name: &str, arch: &str, code: &[u8], relocs: &[Reloc]) -> Vec<Strin
     // What the decoder claims each instruction does to the registers,
     // for `scripts/arm64-decoder-audit.py` to diff against a real
     // disassembler: the whole analysis rests on `arm64::reg_effects`
-    // reading destinations out of a hand-rolled decoder, and five
-    // reviews running to 2026-12-11 each found another encoding whose
-    // low five bits are not `Rd`. One line per instruction: stencil,
-    // offset, the word, the registers written, the ones a write could
-    // not be vouched for, and the `dst:src:delta` of a derived pointer.
+    // reading destinations out of a hand-rolled decoder, and six
+    // reviews running to 2026-12-14 each found another encoding whose
+    // low five bits are not `Rd`, or another write it missed. One line
+    // per instruction: stencil, offset, the word, the registers given a
+    // fresh value, the ones computed from another register, the ones a
+    // write could not be vouched for, and the `dst:src:delta` of a
+    // derived pointer. The three register columns together are every
+    // destination this claims, which is what the script diffs; a write
+    // in none of them is one it missed, and leaves a stale value.
     if arch == "aarch64"
         && let Ok(path) = std::env::var("CLOISON_DECODER_DUMP")
     {
@@ -407,7 +411,13 @@ pub fn check(name: &str, arch: &str, code: &[u8], relocs: &[Reloc]) -> Vec<Strin
             let w = u32::from_le_bytes(code[i.at..i.at + 4].try_into().unwrap());
             let csv = |v: &[u8]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(",");
             let off = i.offset.map_or(String::new(), |(d, s, k)| format!("{d}:{s}:{k}"));
-            out.push_str(&format!("{name}\t{:#x}\t{w:08x}\t{}\t{}\t{off}\n", i.at, csv(&i.writes), csv(&i.unknown)));
+            out.push_str(&format!(
+                "{name}\t{:#x}\t{w:08x}\t{}\t{}\t{}\t{off}\n",
+                i.at,
+                csv(&i.writes),
+                csv(&i.derived),
+                csv(&i.unknown)
+            ));
         }
         let _ =
             std::fs::OpenOptions::new().create(true).append(true).open(path).map(|mut f| f.write_all(out.as_bytes()));
@@ -570,13 +580,27 @@ pub struct Insn {
     pub store_at: Option<StoreAt>,
     /// A call through a register or memory.
     pub indirect_call: bool,
-    /// The registers it gives a value [`resolve_bases`] can't follow:
-    /// every register it writes, unless [`offset`](Self::offset) says
-    /// what the value is. A call lists every register a callee may write.
-    /// Each of these ends up standing for itself at displacement 0,
-    /// which is sound only for a register that holds a cell's own
-    /// address: see [`unknown`](Self::unknown) for the rest.
+    /// The registers it gives a fresh value [`resolve_bases`] can't
+    /// follow: one loaded from memory other than the native stack, a
+    /// constant, or a callee's return. Each of these ends up standing
+    /// for itself at displacement 0, which is the premise the check
+    /// rests on: such a register may hold a cell's own address, and then
+    /// a store's displacement from it is the header offset. What a
+    /// *fresh* value cannot be is an interior pointer the stencil walked
+    /// to, because nothing it was walked from is in it -- unlike
+    /// [`derived`](Self::derived).
     pub writes: Vec<u8>,
+    /// The registers it computes from another register by something
+    /// [`offset`](Self::offset) doesn't follow: `add x1, x0, x2`, an
+    /// `orr`, a 32-bit form, an address `lea` with an index, a value
+    /// reloaded from the native stack. Such a register may hold a
+    /// pointer into the middle of a cell, so reading it as standing for
+    /// itself would judge a store through it at the displacement the
+    /// store carries when the real one is that plus however far the
+    /// register was walked -- blessing a store that writes part of a
+    /// marker word. No value, so a store through it is one this declines
+    /// to judge and counts in the pin.
+    pub derived: Vec<u8>,
     /// The registers this may have written without the decoder being
     /// able to say so -- the low five bits of an instruction whose
     /// group does not put `Rd` there. Reading such a register's
@@ -629,9 +653,12 @@ fn resolve_bases(insns: &mut [Insn], fixed: &[u8], retargeted: &[usize]) {
         insns.iter().enumerate().map(|(k, i)| (i.at as i64, k)).collect();
     // Per instruction, what each register holds on entry: `(origin,
     // delta)` for the value `origin` was given plus `delta`, where
-    // `origin` standing for itself at 0 means "whatever is in it".
-    // `None` where the paths reaching here disagree, and no entry at all
-    // for an instruction no path has reached.
+    // `origin` standing for itself at 0 means "what the stencil was
+    // entered with", which the machine state says. `None` for a value
+    // this cannot name -- where the paths reaching here disagree, or
+    // where the register has been written since with a value this does
+    // not follow -- and no entry at all for an instruction no path has
+    // reached. Only a named value is judged: see `base_known`.
     type State = [Option<(u8, i64)>; 32];
     let entry: State = std::array::from_fn(|r| Some((r as u8, 0)));
     let mut inn: Vec<Option<State>> = vec![None; insns.len()];
@@ -666,18 +693,31 @@ fn resolve_bases(insns: &mut [Insn], fixed: &[u8], retargeted: &[usize]) {
             if let Some((d, s, delta)) = insns[k].offset {
                 out[d as usize] = state[s as usize].map(|(origin, had)| (origin, had + delta));
             }
+            // A fresh value -- loaded from a cell, a constant, a
+            // callee's return -- stands for itself: it may be a cell's
+            // own address, and then a store's displacement from it is
+            // the header offset, which is the premise the check rests
+            // on. What it cannot be is a pointer into the middle of a
+            // cell the stencil walked to, since nothing it walked from
+            // reached this register.
             for &w in &insns[k].writes {
-                // A value this doesn't follow: the register now stands
-                // for itself, so a displacement from it is read as it is.
                 if insns[k].offset.is_none_or(|(d, ..)| d != w) {
                     out[w as usize] = Some((w, 0));
                 }
             }
-            // A write the decoder can't vouch for: no value, which is
-            // the same state two disagreeing paths leave and makes a
-            // store through the register one this declines to judge.
-            for &u in &insns[k].unknown {
-                out[u as usize] = None;
+            // A value computed from another register, or one the
+            // decoder cannot vouch for: no value. That may be an
+            // interior pointer, and reading it as standing for itself
+            // would judge a store through it at the displacement the
+            // store carries while the real one is that plus however far
+            // the register was walked -- blessing a store that writes
+            // part of a marker word. This is the state two disagreeing
+            // paths leave too, and it makes a store through the register
+            // one this declines to judge and counts in the pin below.
+            for &u in insns[k].derived.iter().chain(&insns[k].unknown) {
+                if insns[k].offset.is_none_or(|(d, ..)| d != u) {
+                    out[u as usize] = None;
+                }
             }
             let mut to = Vec::new();
             if !insns[k].ends_flow && k + 1 < insns.len() {
@@ -804,6 +844,31 @@ pub mod x86 {
                 })
                 .filter_map(|r| reg_id(r.register()))
                 .collect();
+            // Whether the value is fresh -- out of memory other than the
+            // native stack, or a constant -- rather than computed from a
+            // register the instruction reads. `mov rax, (%r13)` loads a
+            // `Value` out of the register file: a cell's own address or
+            // no pointer at all, so it stands for itself and a store's
+            // displacement from it is the header offset, which is what
+            // the check is for. `add rdi, rax`, `or rdi, rax` and a
+            // `lea` with an index all compute from a register instead
+            // and may land inside a cell the stencil walked, and a
+            // reload off `rsp` is whatever was spilled there, interior
+            // pointers included. Those give no value.
+            let fresh = match i.mnemonic() {
+                Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd if i.op0_register().is_gpr64() => {
+                    match i.op1_kind() {
+                        OpKind::Memory => i.memory_base() != Register::RSP,
+                        OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => true,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            let mut derived = Vec::new();
+            if !fresh && !matches!(flow, FlowControl::Call | FlowControl::IndirectCall) {
+                derived = std::mem::take(&mut writes);
+            }
             if matches!(flow, FlowControl::Call | FlowControl::IndirectCall) {
                 // A callee may write any register the ABI doesn't save,
                 // and `used_registers` doesn't say so for a call. Through
@@ -862,6 +927,7 @@ pub mod x86 {
                 at,
                 len: i.len(),
                 writes,
+                derived,
                 // iced says which registers an instruction writes, so
                 // there is nothing here the decoder cannot vouch for.
                 unknown: Vec::new(),
@@ -925,7 +991,7 @@ pub mod arm64 {
                 } else {
                     (None, false)
                 };
-                let Effects { writes, unknown, offset } = reg_effects(i);
+                let Effects { writes, derived, unknown, offset } = reg_effects(i);
                 let ret_br = i & 0xFFFF_FC1F == 0xD65F_0000 || i & 0xFFFF_FC1F == 0xD61F_0000;
                 let trap = i & 0xFFE0_001F == 0xD420_0000 || i >> 16 == 0;
                 let pc_rel = i & 0x1F00_0000 == 0x1000_0000 // adr, adrp
@@ -942,6 +1008,7 @@ pub mod arm64 {
                     store_at: is_store(i).then(|| store_at(i)).flatten(),
                     indirect_call: i & 0xFFFF_FC1F == 0xD63F_0000, // blr
                     writes,
+                    derived,
                     offset,
                 }
             })
@@ -975,15 +1042,18 @@ pub mod arm64 {
     #[derive(Default)]
     struct Effects {
         writes: Vec<u8>,
+        derived: Vec<u8>,
         unknown: Vec<u8>,
         offset: Option<(u8, u8, i64)>,
     }
 
-    /// What instruction `i` does to the registers, as three answers:
-    /// the registers it writes a value this can't follow, the ones it
-    /// may have written without the decoder being able to say which, and
-    /// the `(dst, src, delta)` of one it derives from another by a
-    /// constant.
+    /// What instruction `i` does to the registers, as four answers: the
+    /// registers it gives a fresh value this can't follow, the ones it
+    /// computes from another register by something this doesn't follow,
+    /// the ones it may have written without the decoder being able to
+    /// say which, and the `(dst, src, delta)` of one it derives from
+    /// another by a constant. The first stands for itself, the other
+    /// two hold no value this can name: see [`super::Insn::writes`].
     fn reg_effects(i: u32) -> Effects {
         let (rt, rn, rt2, rs) = ((i & 31) as u8, (i >> 5 & 31) as u8, (i >> 10 & 31) as u8, (i >> 16 & 31) as u8);
         // `bl`, `blr`, and any branch with a link.
@@ -1013,11 +1083,13 @@ pub mod arm64 {
         // A conditional compare (`ccmp`, `ccmn`) and a floating-point
         // compare (`fcmp`, `fcmpe`) write only the flags: the low five
         // bits of the first are its `nzcv` operand and of the second an
-        // opcode field, so reading them as a destination forgets what
-        // that register holds -- and a forgotten register stands for
-        // itself at displacement 0, which reads a later store through it
-        // at the displacement it carries. The same shape of bug as the
-        // one the branches had.
+        // opcode field. Read as a destination they fall to the data
+        // processing arm below, which takes a register computed from
+        // another to hold no value, so the pointer the stencil had
+        // walked into that register is lost and every later store
+        // through it goes uncounted -- loudly, through the pin, but for
+        // the wrong reason. The same shape of bug as the one the
+        // branches had.
         let compares = i & 0x3FE0_0410 == 0x3A40_0000 // ccmp, ccmn
             || i & 0xFF20_3C00 == 0x1E20_2000; // fcmp, fcmpe
         if compares {
@@ -1027,11 +1099,11 @@ pub mod arm64 {
         // bits of its encoding are not a register field: `b` holds an
         // `imm26` there, `b.cond` its condition (`eq` being 0, which
         // reads as `x0`), `cbz` and `tbz` the register they *read*.
-        // Taking those bits for a destination forgets what the register
-        // holds, and a register the analysis has forgotten stands for
-        // itself at displacement 0, so a store through a pointer the
-        // stencil had walked is judged at the wrong displacement -- the
-        // word it really writes goes unseen. (`bl` and `blr` do clobber
+        // Taking those bits for a destination loses what the register
+        // holds: a branch is outside the groups this decodes, so the
+        // register would be one it cannot vouch for, and every store
+        // through a pointer the stencil had walked past the branch would
+        // go uncounted instead of checked. (`bl` and `blr` do clobber
         // registers, and are taken as calls above.)
         let branch = i & 0xFC00_0000 == 0x1400_0000 // b
             || i & 0xFF00_0010 == 0x5400_0000 // b.cond
@@ -1052,11 +1124,12 @@ pub mod arm64 {
         // the system and exception forms those bits can be an immediate
         // (`brk`) or a register the instruction reads (`msr`); SVE, SME
         // and the reserved space are not decoded at all. Taking them for
-        // a destination forgets what the register holds, and a forgotten
-        // register stands for itself at displacement 0, so a store
-        // through a pointer the stencil had walked is judged at the
-        // displacement it carries. Recorded as a write this cannot vouch
-        // for instead, which gives no answer rather than a wrong one.
+        // a destination would claim a fresh value for a register that
+        // may still hold a pointer the stencil had walked, and a fresh
+        // value stands for itself at displacement 0 -- so the store
+        // would be judged at the displacement it carries. Recorded as a
+        // write this cannot vouch for instead, which gives no answer
+        // rather than a wrong one.
         let op0 = i >> 25 & 0xF;
         let rd_is_low = op0 & 0b0101 == 0b0100 // loads and stores
             || op0 & 0b0111 == 0b0101 // data processing -- register
@@ -1076,7 +1149,25 @@ pub mod arm64 {
             return Effects { unknown: vec![rt], ..Effects::default() };
         }
         if !is_load_or_store(i) {
-            return Effects { writes: vec![rt], ..Effects::default() };
+            // `movz`/`movn`/`movk` (bits 28 to 23 `100101`) build a
+            // constant, and `adrp` a page address: neither carries
+            // anything the stencil had walked, so the result stands for
+            // itself -- a stencil's patched cell address is one of
+            // these, and stores through it are the ones most worth
+            // judging. `movk` merges into what its destination already
+            // holds, but only ever after the `movz` that starts the
+            // constant, so it merges into one of these too.
+            //
+            // Everything else here computes from a register operand:
+            // `add x1, x0, x2`, an `orr`, a 32-bit form that zeroes the
+            // upper half. Any of those may land in the middle of a cell
+            // the stencil walked to, so they give no value.
+            let wide = i & 0x1F80_0000 == 0x1280_0000;
+            let adrp = i & 0x9F00_0000 == 0x9000_0000;
+            return match wide || adrp {
+                true => Effects { writes: vec![rt], ..Effects::default() },
+                false => Effects { derived: vec![rt], ..Effects::default() },
+            };
         }
         let mut writes = Vec::new();
         // Bit 22 is `L` for a pair and for the exclusive and ordered
@@ -1105,53 +1196,83 @@ pub mod arm64 {
         let atomic = i >> 27 & 7 == 0b111 && i >> 24 & 1 == 0 && i >> 21 & 1 == 1 && i >> 10 & 3 == 0;
         // A vector form's `Rt` (and `Rt2`) name an FP/SIMD register and
         // so say nothing about the X register of that number: `ldr d0,
-        // [x2]` leaves `x0` alone, where pushing `Rt` forgot a pointer
-        // the stencil had walked.
+        // [x2]` leaves `x0` alone, where pushing `Rt` claimed a fresh
+        // value for a register still holding a pointer the stencil had
+        // walked -- the one kind of mistake here that is unsound.
         let gp_rt = !vector;
+        // A value loaded from memory is fresh -- a `Value` out of the
+        // register file or a cell's slot, which is a cell's own address
+        // or not a pointer at all -- but one reloaded from the native
+        // stack is whatever was spilled there, and a stencil spills the
+        // interior pointers it walks to (`lea r9, [r11 + r10*8]` then
+        // `mov [rsp - 8], r9`). So a load through the stack pointer
+        // gives no value, and every other load stands for itself.
+        let spill = rn == 31;
+        let mut derived = Vec::new();
+        let mut got = |r: u8| match spill {
+            true => derived.push(r),
+            false => writes.push(r),
+        };
         if cas {
             // A compare-and-swap puts the value it read in `Rs` (and in
             // `Rs + 1` too, for `casp`) and only reads `Rt`, whichever
             // of its ordering bits are set. Taking bit 22 for `L` made
             // the acquiring forms look like loads of `Rt`, so `Rs` kept
             // what had been tracked in it.
-            writes.push(rs);
+            got(rs);
             if casp {
-                writes.push((rs + 1) % 32);
+                got((rs + 1) % 32);
             }
         } else {
             if loads || atomic {
                 if gp_rt {
-                    writes.push(rt);
+                    got(rt);
                     if pair {
-                        writes.push(rt2);
+                        got(rt2);
                     }
                 }
                 if atomic {
-                    writes.push(rs);
+                    got(rs);
                 }
             }
             if excl && !loads {
+                // The status of a store-exclusive: 0 or 1, a value of
+                // its own and never a pointer into a cell.
                 writes.push(rs);
             }
+        }
+        let mut unknown = Vec::new();
+        // The advanced-SIMD load/store structure forms (this group with
+        // bit 26 set) post-index their base where bit 23 is set, by a
+        // count of bytes their opcode gives -- or by a register, in the
+        // `[xN], xM` form. A *load* of this group reaches neither
+        // `writes_base`, which knows the two single-and-pair groups
+        // only, nor the store arm below, so without this `ld1 {v0.2d},
+        // [x1], #16` left x1 carrying what had been tracked in it and a
+        // later store through it was judged at a stale displacement --
+        // the one case where this decoder missed a write outright,
+        // rather than claiming one too many.
+        if vector && i >> 27 & 7 == 0b001 && i >> 23 & 1 == 1 {
+            unknown.push(rn);
         }
         // Either the form says it writes its base, or it is a store this
         // doesn't decode at all (`store_at`), which may be post-indexed:
         // a vector-structure store is one, and `is_store` does recognize
         // it, so that is not the question to ask here. Only the base: a
         // store reads the register it stores from and never writes it,
-        // and taking `Rt` for a write forgot what it held -- a
-        // forgotten register stands for itself at displacement 0, so a
-        // store through it would be judged at the displacement it
-        // carries. Found by diffing this decoder against llvm-objdump
-        // over every stencil.
+        // and taking `Rt` for a write claimed a destination it hasn't
+        // got. Where the base is written but by how much this can't say,
+        // the register is one this cannot vouch for and not one whose
+        // value it knows: `writes` would be a claim on a destination,
+        // which the audit script counts against this decoder.
         let mut delta = None;
         if writes_base(i) || (!loads && store_at(i).is_none()) {
             match writeback_delta(i).filter(|_| writes_base(i)) {
                 Some(d) => delta = Some((rn, rn, d)),
-                None => writes.push(rn),
+                None => unknown.push(rn),
             }
         }
-        Effects { writes, offset: delta, ..Effects::default() }
+        Effects { writes, derived, unknown, offset: delta }
     }
 
     /// Whether `i` is in the load/store encoding group at all (op0 `x1x0`,
@@ -1161,11 +1282,11 @@ pub mod arm64 {
     }
 
     /// What a pre- or post-indexed form adds to its base register, when
-    /// this decodes the immediate. Modelling it matters because a base
-    /// the analysis forgets stands for itself at displacement 0, so a
-    /// store through a written-back base would be judged at the
-    /// displacement its own instruction carries rather than the one it
-    /// really writes.
+    /// this decodes the immediate. Getting it wrong is unsound, not
+    /// merely imprecise: the base keeps a tracked value, and a store
+    /// through it is judged at that value plus its own displacement. A
+    /// form whose immediate this cannot decode gives the base no value
+    /// at all instead.
     fn writeback_delta(i: u32) -> Option<i64> {
         match i >> 27 & 7 {
             // A pair: `imm7` (bits 21 to 15), scaled by the access size.
@@ -1309,6 +1430,22 @@ mod tests {
     fn arm64(words: &[u32], relocs: &[Reloc]) -> Vec<String> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         check("t", "aarch64", &code, relocs)
+    }
+    /// The errors, and how many narrow stores the check declined to judge
+    /// and counted in the pin. Counted by the stencil's name rather than
+    /// as a difference in the pin's length: the pin is one global the
+    /// whole test binary shares, so a length taken before and after
+    /// races every other test. Each call needs a name of its own.
+    fn judged(name: &str, arch: &str, code: &[u8], relocs: &[Reloc]) -> (Vec<String>, usize) {
+        let errors = check(name, arch, code, relocs);
+        let pin = super::STORES_NOT_JUDGED.lock().unwrap();
+        (errors, pin.iter().filter(|(s, _)| s == name).map(|(_, c)| c).sum())
+    }
+    /// The same for arm64, from instruction words.
+    fn arm64_judged(name: &str, words: &[u32]) -> (Vec<String>, usize) {
+        const RET: u32 = 0xD65F_03C0;
+        let code: Vec<u8> = [words, &[RET][..]].concat().iter().flat_map(|w| w.to_le_bytes()).collect();
+        judged(name, "aarch64", &code, &[])
     }
     fn fails(errors: Vec<String>, what: &str) {
         assert!(errors.iter().any(|e| e.contains(what)), "expected `{what}`, got {errors:?}");
@@ -1515,8 +1652,16 @@ mod tests {
         // `x0 + 16`, so the store writes `props` and not the shape.
         fails(run(&[0x9100_2001, 0xF840_8425, 0xB900_0023]), "the word at 16");
         // A store whose form this doesn't decode may be post-indexed too:
-        // `st1 {v0.16b}, [x1], #16`, a vector-structure store.
-        fails(run(&[0x9100_2001, 0x4C9F_7020, 0xB900_0023]), "the word at 0");
+        // `st1 {v0.16b}, [x1], #16`, a vector-structure store. The base
+        // is `x0 + 24` after it, so the store writes part of `elems` --
+        // but by how much the form moved it is not decoded here, so
+        // there is no displacement to say that with. Taking the base for
+        // a fresh value instead reported the word at 0: loud here, and
+        // only by luck, since the same store one word further along
+        // would have been read at 8 and blessed. It gives no value, and
+        // the store is counted in the pin.
+        let words = [0x9100_2001, 0x4C9F_7020, 0xB900_0023];
+        assert_eq!(arm64_judged("pin_struct_store", &words), (Vec::new(), 1));
         // A register whose tracked origin is `regs` (x21) must lose it
         // the moment something else is loaded into it, or every store
         // through it would be dropped as one to the register file.
@@ -1700,6 +1845,91 @@ mod tests {
         assert!(run(&[0x48, 0x8D, 0x4F, 0x28, 0x66, 0x89, 0x01]).is_empty());
     }
 
+    /// A register the stencil computes from another register by
+    /// something this doesn't follow -- `add x1, x0, x2`, an `orr`, a
+    /// 32-bit form -- may hold a pointer into the middle of a cell. Read
+    /// as standing for itself, a narrow store through it was judged at
+    /// the displacement the store carries while the real one is that
+    /// plus however far the register was walked, which blesses a store
+    /// that writes part of a marker word. It gives no value instead, so
+    /// the store is one the check declines to judge and counts in the
+    /// pin. A value *loaded* from a cell is not this case: it is a
+    /// `Value`, a cell's own address or no pointer at all, and judging
+    /// stores through it is what the check is for. Found by a review of
+    /// 2026-12-14.
+    #[test]
+    fn arm64_a_register_derived_base_is_not_judged() {
+        // `add x1, x0, x2` then `str w3, [x1, #8]`: where x2 is 8 the
+        // store writes four bytes at 16, inside `props`. The register
+        // operand is not a constant, so there is no displacement to
+        // judge the store at.
+        assert_eq!(arm64_judged("pin_add_reg", &[0x8B02_0001, 0xB900_0823]), (Vec::new(), 1));
+        // `adds x1, x0, #8` sets the flags and is not the `add` form
+        // this follows, so it is a value of its own.
+        assert_eq!(arm64_judged("pin_adds", &[0xB100_2001, 0xB900_0823]), (Vec::new(), 1));
+        // `orr x1, x0, x2` likewise -- and it is not the `orr` that
+        // encodes `mov x1, x2`, whose source this carries.
+        assert_eq!(arm64_judged("pin_orr", &[0xAA02_0001, 0xB900_0823]), (Vec::new(), 1));
+        // A 32-bit `add` zeroes the upper half, so what it holds is not
+        // the base plus a constant.
+        assert_eq!(arm64_judged("pin_add32", &[0x1100_2001, 0xB900_0823]), (Vec::new(), 1));
+        // But a load gives a fresh value, which stands for itself: `ldr
+        // x1, [x0, #24]` then `str w3, [x1, #16]` is judged, and at 16 it
+        // is `props` of the cell the elements pointer names.
+        let (errors, n) = arm64_judged("pin_load", &[0xF940_0C01, 0xB900_1023]);
+        fails(errors, "the word at 16");
+        assert_eq!(n, 0);
+    }
+
+    /// The advanced-SIMD load/store structure forms post-index their base
+    /// where bit 23 is set. A *load* of that group reaches neither the
+    /// pre/post-index test, which knows the single-and-pair groups only,
+    /// nor the arm that gives up on a store this cannot decode, so the
+    /// base kept the value tracked in it and a later store through it was
+    /// judged at a stale displacement. The one write this decoder missed
+    /// outright rather than claiming one too many. Found by a review of
+    /// 2026-12-14.
+    #[test]
+    fn arm64_a_structure_load_writes_back_its_base() {
+        // `add x1, x0, #8`, `ld1 {v0.2d}, [x1], #16`, `str w3, [x1]`: the
+        // base is `x0 + 24` by then, so the store writes four bytes of
+        // `elems`. Read as `x0 + 8` it looks like the class word.
+        let words = [0x9100_2001, 0x4CDF_7C20, 0xB900_0023];
+        assert_eq!(arm64_judged("pin_ld1_imm", &words), (Vec::new(), 1));
+        // The same with a register post-index, `[x1], x2`, whose delta
+        // is not even an immediate.
+        let words = [0x9100_2001, 0x4CC2_7C20, 0xB900_0023];
+        assert_eq!(arm64_judged("pin_ld1_reg", &words), (Vec::new(), 1));
+        // A store of the same shape, which the store arm gives up on.
+        let words = [0x9100_2001, 0x4C9F_7C20, 0xB900_0023];
+        assert_eq!(arm64_judged("pin_st1", &words), (Vec::new(), 1));
+    }
+
+    /// A stencil spills the interior pointers it walks to on the native
+    /// stack and reloads them, so a value off the stack pointer is not a
+    /// fresh one: read as standing for itself it loses however far the
+    /// pointer had been walked. Found by a review of 2026-12-14.
+    #[test]
+    fn x86_a_value_reloaded_from_the_stack_is_not_fresh() {
+        let run = |name: &str, code: &[u8]| {
+            let whole = [code, &JMP[..]].concat();
+            judged(name, "x86_64", &whole, &[r(code.len() + 1, PC32, "cloison_continue")])
+        };
+        // `lea rax, [rdi+8]`, spill it, reload it, `mov [rax+8], edx`:
+        // the real word is 16, inside `props`. The spill and the reload
+        // are through `rsp`, which this does not follow, so the store is
+        // one it declines to judge rather than one it reads at 8.
+        let code =
+            [0x48, 0x8D, 0x47, 0x08, 0x48, 0x89, 0x44, 0x24, 0xF8, 0x48, 0x8B, 0x44, 0x24, 0xF8, 0x89, 0x50, 0x08];
+        assert_eq!(run("pin_reload", &code), (Vec::new(), 1));
+        // A load through anything else is a `Value` out of a cell or the
+        // register file, which stands for itself: `mov rax, [r13]` then
+        // `mov [rax+16], edx` is judged, and 16 is `props`.
+        let (errors, n) = run("pin_load_r13", &[0x49, 0x8B, 0x45, 0x00, 0x89, 0x50, 0x10]);
+        fails(errors, "the word at 16");
+        assert_eq!(n, 0);
+    }
+
     /// Register 31 is the stack pointer to this analysis, and nothing in
     /// the groups whose low five bits are not `Rd` writes it: there they
     /// name `v31` or `xzr`, or belong to an encoding. Marking it unknown
@@ -1712,20 +1942,19 @@ mod tests {
         const RET: u32 = 0xD65F_03C0;
         // `add x1, sp, #16` then `str w2, [x1]`: a stack store, which
         // this skips, so nothing is counted as unjudged.
-        let unjudged = |words: &[u32]| {
-            let code: Vec<u8> = [words, &[RET][..]].concat().iter().flat_map(|w| w.to_le_bytes()).collect();
-            let before = super::STORES_NOT_JUDGED.lock().unwrap().len();
-            assert!(check("t_sp", "aarch64", &code, &[]).is_empty());
-            super::STORES_NOT_JUDGED.lock().unwrap().len() - before
+        let unjudged = |name: &str, words: &[u32]| {
+            let (errors, n) = arm64_judged(name, words);
+            assert!(errors.is_empty(), "{errors:?}");
+            n
         };
-        assert_eq!(unjudged(&[0x9100_43E1, 0xB900_0022]), 0);
+        assert_eq!(unjudged("pin_sp", &[0x9100_43E1, 0xB900_0022]), 0);
         // The same behind a `nop` (`hint #0`, whose low five bits are
         // 31) and behind `fadd d31, d1, d2`.
-        assert_eq!(unjudged(&[0xD503_201F, 0x9100_43E1, 0xB900_0022]), 0);
-        assert_eq!(unjudged(&[0x1E62_283F, 0x9100_43E1, 0xB900_0022]), 0);
+        assert_eq!(unjudged("pin_sp_nop", &[0xD503_201F, 0x9100_43E1, 0xB900_0022]), 0);
+        assert_eq!(unjudged("pin_sp_fadd", &[0x1E62_283F, 0x9100_43E1, 0xB900_0022]), 0);
         // A write this can't vouch for to any other register still
         // leaves no value: `fadd d1, …` then a store through `x1`.
-        assert_eq!(unjudged(&[0x9100_43E1, 0x1E62_2821, 0xB900_0022]), 1);
+        assert_eq!(unjudged("pin_sp_other", &[0x9100_43E1, 0x1E62_2821, 0xB900_0022]), 1);
     }
 
     /// A register-to-register move carries the offset its source holds.
@@ -1787,10 +2016,10 @@ mod tests {
     }
 
     /// A branch writes no register, but the low five bits of its encoding
-    /// are not a register field, so reading them as a destination forgot
-    /// what the register held -- and a forgotten register stands for
-    /// itself at displacement 0, which hides the word a store through a
-    /// walked pointer really writes. Found by a review of 2026-12-10.
+    /// are not a register field, so reading them as a destination lost
+    /// what the register held and left every store through a walked
+    /// pointer past the branch uncounted rather than checked. Found by a
+    /// review of 2026-12-10.
     #[test]
     fn arm64_a_branch_keeps_what_the_registers_hold() {
         const RET: u32 = 0xD65F_03C0;
@@ -1824,9 +2053,15 @@ mod tests {
         // `add rdi, 40` then `mov [rdi], eax`: past the header.
         assert!(run(&[0x48, 0x83, 0xC7, 0x28, 0x89, 0x07]).is_empty());
         // A 32-bit `add` zeroes the register's upper half, so what it
-        // holds is not the base plus a constant and must not be followed:
-        // `add edi, 40` then `mov [rdi], eax` stays reported.
-        fails(run(&[0x83, 0xC7, 0x28, 0x89, 0x07]), "the word at 0");
+        // holds is not the base plus a constant and must not be
+        // followed. Nor is it a fresh value stacked at 0: it is computed
+        // from a register, and what it points into is not known, so the
+        // store is one the check declines to judge. Were the 40 followed
+        // the store would be past the header and judged, counting
+        // nothing.
+        let whole = [&[0x83, 0xC7, 0x28, 0x89, 0x07][..], &JMP].concat();
+        let pin = judged("pin_add32_x86", "x86_64", &whole, &[r(6, PC32, "cloison_continue")]);
+        assert_eq!(pin, (Vec::new(), 1));
     }
 
     /// A 64-bit immediate is read as wide as its hole symbol declares.

@@ -3,24 +3,29 @@
 
 `build/verify.rs`'s `arm64::reg_effects` reads an instruction's
 destination registers out of a hand-rolled A64 decoder, and the whole
-marker-word analysis rests on it: a register it wrongly thinks was
-written is forgotten, and a forgotten register stands for itself at
-displacement 0, so a store through a pointer the stencil had walked is
-judged at the displacement it carries. Five reviews each found another
-encoding whose low five bits are not `Rd`.
+marker-word analysis rests on it. It answers in three parts, and the
+parts are not equally dangerous: a register given a *fresh* value (one
+loaded from a cell, a constant, a callee's return) stands for itself at
+displacement 0, which is the premise the check rests on, while one
+computed from another register, or one the decoder cannot vouch for,
+holds no value at all and a store through it is simply not judged. Six
+reviews each found another encoding whose low five bits are not `Rd`,
+or another write the decoder missed.
 
 This asks llvm-mc instead, for every instruction of every stencil, and
 reports three things:
 
-  missed   a GP register the instruction writes that the decoder does
-           not record -- the register keeps a stale value, and a store
+  missed   a GP register the instruction writes that the decoder records
+           nowhere -- the register keeps a stale value, and a store
            through it is judged against that. Unsound.
-  extra    a GP register the decoder records as written that is not --
-           the register is forgotten. Unsound.
-  unknown  a register the decoder could not vouch for a write to, where
-           the disassembly says it writes none. The decoder gives no
-           answer for a store through it, which is safe; this is the
-           precision that costs.
+  extra    a GP register the decoder calls a fresh value and the
+           disassembly does not write at all -- so the register still
+           holds what the stencil walked it to, while a store through it
+           is read as a displacement from a cell's own address. Unsound.
+  unvouched  a register the decoder records as computed from another, or
+           as a write it cannot vouch for, where the disassembly writes
+           none. No value where one was there to be had: safe, and this
+           is the precision that costs.
 
 Run from the repository root:
 
@@ -91,8 +96,11 @@ def writes(line):
     mn, rest = parts[0], (parts[1] if len(parts) > 1 else "")
     ops = operands(rest)
     w = set()
-    # A pre- or post-indexed access writes its base.
-    if "]!" in rest or re.search(r"\],\s*#", rest):
+    # A pre- or post-indexed access writes its base. The post-index may
+    # be a register rather than an immediate (`ld1 {v0.2d}, [x1], x2`),
+    # which this missed exactly as the decoder did -- a classifier blind
+    # in the same direction as what it checks proves nothing.
+    if "]!" in rest or re.search(r"\],\s*(#|[xw]\d)", rest):
         mem = re.search(r"\[([^\]]*)\]", rest)
         if mem and (b := gp(mem.group(1).split(",")[0])) is not None:
             w.add(b)
@@ -138,9 +146,10 @@ def main():
         sys.exit(__doc__)
     claim, seen = {}, Counter()
     for line in open(sys.argv[1]):
-        _, _, word, ws, un, off = line.rstrip("\n").split("\t")
+        _, _, word, ws, dv, un, off = line.rstrip("\n").split("\t")
         rec = (
             frozenset(int(x) for x in ws.split(",") if x),
+            frozenset(int(x) for x in dv.split(",") if x),
             frozenset(int(x) for x in un.split(",") if x),
             frozenset({int(off.split(":")[0])} if off else ()),
         )
@@ -166,19 +175,22 @@ def main():
 
     missed, extra, unvouched = Counter(), Counter(), Counter()
     for word, line in zip(words, dis):
-        ws, un, dst = claim[word]
-        claimed = set(ws) | set(un) | set(dst)
+        ws, dv, un, dst = claim[word]
+        claimed = set(ws) | set(dv) | set(un) | set(dst)
         want = writes(line)
         mn = line.strip().split()[0]
         for r in want - claimed:
             missed[(mn, r, word)] += seen[word]
         for r in claimed - want:
-            (unvouched if r in un else extra)[(mn, r, word)] += seen[word]
+            # Only a claim of a fresh value can be wrong in a way that
+            # matters: the other two answers give no value, so a store
+            # through the register goes unjudged either way.
+            (extra if r in ws else unvouched)[(mn, r, word)] += seen[word]
 
     total = sum(seen.values())
     print(f"{total} instructions, {len(words)} distinct encodings")
     bad = 0
-    for title, rows in (("missed a write", missed), ("extra write", extra), ("unvouched for", unvouched)):
+    for title, rows in (("missed a write", missed), ("a fresh value that is not", extra), ("unvouched for", unvouched)):
         n = sum(rows.values())
         print(f"\n{title}: {n} instructions, {len(rows)} encodings")
         for (mn, r, word), c in rows.most_common(10):

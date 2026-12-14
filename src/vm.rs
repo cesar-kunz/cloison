@@ -632,9 +632,12 @@ pub struct Code {
     /// marking is freed (see `Vm::sweep_codes`); the marker thread writes
     /// it too.
     pub(crate) mark: std::sync::atomic::AtomicU32,
-    /// Never freed: a native's. (One the JIT took, compiled, inlined or
-    /// bound to a call site, is live while compiled code alive refers to
-    /// it: `jit::mark_referenced_codes`.)
+    /// Never freed: the crate's own natives', which are a fixed set made
+    /// at startup. Not a host function's, which is kept by the function
+    /// objects that call it (`gc::mark_function_code`) so that an
+    /// embedding registering many does not grow without bound. (One the
+    /// JIT took, compiled, inlined or bound to a call site, is live while
+    /// compiled code alive refers to it: `jit::mark_referenced_codes`.)
     pub(crate) pinned: Cell<bool>,
     /// Not compiled yet: its bytecode is `CompileLazy`, which compiles
     /// it from this (see `Vm::compile_lazy`).
@@ -8240,7 +8243,15 @@ impl Vm {
             loop_budget: Cell::new(i64::MAX),
             ret_hint: Cell::new(ret),
             mark: Default::default(),
-            pinned: Cell::new(true),
+            // (A host function's is not: one is made per function the
+            // host registers, and an embedding that registers them as
+            // pages or components come and go would grow without bound.
+            // It is kept by the objects that call it instead, which
+            // `gc::mark_function_code` marks it from. The crate's own
+            // natives are a fixed set made at startup, and the JIT's
+            // whitelists and the engine's `*const Code` comparisons
+            // expect them to stay.)
+            pinned: Cell::new(host.is_none()),
             lazy: None,
             realm: 0,
         })

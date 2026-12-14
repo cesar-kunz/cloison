@@ -169,6 +169,10 @@ fn main() -> ExitCode {
     let mut vm = cloison::vm::Vm::new();
     vm.set_can_block(!no_block);
     vm.set_script_path(path);
+    if let Err(e) = extra_realm(&mut vm) {
+        eprintln!("cloison: CLOISON_EXTRA_REALM: {e}");
+        return ExitCode::FAILURE;
+    }
     let start = std::time::Instant::now();
     let module = if path.ends_with(".js") { cloison::js::compile(&src) } else { cloison::asm::parse(&src) };
     let module = match module {
@@ -295,10 +299,26 @@ fn main() -> ExitCode {
     }
 }
 
+/// `CLOISON_EXTRA_REALM`: one more realm made before the run and then left
+/// alone, so that an ordinary script or test exercises the paths a VM with
+/// several realms takes (see `src/realm.rs`). The same realm the tests'
+/// harness makes (`tests/scripts.rs`).
+fn extra_realm(vm: &mut cloison::vm::Vm) -> Result<(), String> {
+    if std::env::var_os("CLOISON_EXTRA_REALM").is_none() {
+        return Ok(());
+    }
+    let module = cloison::js::compile("$262.createRealm();")?;
+    vm.run(&module).map(drop).map_err(|e| e.to_string())
+}
+
 /// `cloison [--prelude SCRIPT] --module FILE`: SCRIPT run, then module FILE.
 fn run_module(prelude: Option<&str>, path: &str, no_block: bool) -> ExitCode {
     let mut vm = cloison::vm::Vm::new();
     vm.set_can_block(!no_block);
+    if let Err(e) = extra_realm(&mut vm) {
+        eprintln!("cloison: CLOISON_EXTRA_REALM: {e}");
+        return ExitCode::FAILURE;
+    }
     if let Some(p) = prelude {
         let r = std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|src| cloison::js::compile(&src));
         let module = match r {

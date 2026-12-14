@@ -31,11 +31,11 @@ fn a_scoped_local_follows_its_object_as_it_moves() {
             let at = s.unrooted(o).to_bits();
             // (Slots enough to reallocate the vector, from its few: each
             // `root` a slot.)
-            let start = s.vm().handle_depth();
+            let start = s.handle_depth();
             for i in 0..100_000 {
                 s.root(Local::from(i));
             }
-            assert!(s.vm().handle_depth() >= start + 100_000);
+            assert!(s.handle_depth() >= start + 100_000);
             for _ in 0..3 {
                 s.run(&js(CHURN)).unwrap();
             }
@@ -94,7 +94,7 @@ fn nested_scopes_release_their_roots() {
     vm.with_handles(|s| {
         let make = js("({n: 1})");
         let o = s.run(&make).unwrap();
-        let depth = s.vm().handle_depth();
+        let depth = s.handle_depth();
         let n = s.intern("n");
         for round in 0..1000 {
             s.scope(|inner, up| {
@@ -104,7 +104,7 @@ fn nested_scopes_release_their_roots() {
                 assert_eq!(inner.to_number(v).unwrap(), 1.0, "{round}");
                 let _ = w;
             });
-            assert_eq!(s.vm().handle_depth(), depth);
+            assert_eq!(s.handle_depth(), depth);
         }
         let kept = s
             .escape_scope(|inner, up| {
@@ -114,19 +114,19 @@ fn nested_scopes_release_their_roots() {
                 inner.get(up.lift(o), n)
             })
             .unwrap();
-        assert_eq!(s.vm().handle_depth(), depth + 1);
+        assert_eq!(s.handle_depth(), depth + 1);
         s.run(&js(CHURN)).unwrap();
         assert_eq!(s.display(kept), "1");
         // What an inner scope threw, its value with it. (The run's
         // value above took a slot too.)
-        let before = s.vm().handle_depth();
+        let before = s.handle_depth();
         let e = s.escape_scope(|inner, _| inner.run(&js("throw {why: 'inner'}"))).unwrap_err();
-        assert_eq!(s.vm().handle_depth(), before + 1);
+        assert_eq!(s.handle_depth(), before + 1);
         let why = s.intern("why");
         let w = s.get(e.thrown().unwrap(), why).unwrap();
         assert_eq!(s.display(w), "inner");
         // Unwinding out of an inner scope, caught in the outer.
-        let before = s.vm().handle_depth();
+        let before = s.handle_depth();
         let r = catch_unwind(AssertUnwindSafe(|| {
             s.scope(|inner, _| {
                 for _ in 0..10 {
@@ -136,7 +136,7 @@ fn nested_scopes_release_their_roots() {
             })
         }));
         assert!(r.is_err());
-        assert_eq!(s.vm().handle_depth(), before);
+        assert_eq!(s.handle_depth(), before);
         let again = s.get(o, n).unwrap();
         assert_eq!(s.display(again), "1");
     });
@@ -297,7 +297,7 @@ fn deeply_nested_scopes() {
     vm.with_handles(|s| {
         let o = s.run(&js("({n: 1, next: {n: 2, next: {n: 3, next: {n: 4}}}})")).unwrap();
         let (n, next) = (s.intern("n"), s.intern("next"));
-        let depth = s.vm().handle_depth();
+        let depth = s.handle_depth();
         let total = s.scope(|s2, up| {
             let o = up.lift(o);
             let o2 = s2.get(o, next).unwrap();
@@ -317,14 +317,14 @@ fn deeply_nested_scopes() {
             })
         });
         assert_eq!(total, 10.0);
-        assert_eq!(s.vm().handle_depth(), depth);
+        assert_eq!(s.handle_depth(), depth);
         // The outer value itself, back through an escape.
         let same = s.escape_scope(|inner, up| {
             inner.run(&js(CHURN)).unwrap();
             Ok(up.lift(o))
         });
         let same = same.unwrap();
-        assert_eq!(s.vm().handle_depth(), depth + 1);
+        assert_eq!(s.handle_depth(), depth + 1);
         let mark = s.intern("mark");
         let yes = s.string("yes").unwrap();
         s.set(same, mark, yes).unwrap();
@@ -461,6 +461,90 @@ mod host_instead_of_brand {
             let n = outer.get(h, length).unwrap();
             assert_eq!(outer.to_number(n).unwrap(), 0.0);
             assert_eq!(outer.string_of(s).as_deref(), Some("AB"));
+        });
+    }
+}
+
+/// The raw context (`cloison::cx`): the VM reached by pointer, which a
+/// host whose callbacks the VM calls back into holds instead of a
+/// `&mut Vm`, with the handle scopes built on it.
+mod raw_context {
+    use super::*;
+
+    /// A scope opened on a raw context is a scope: it roots across runs
+    /// and moving collections, as `with_handles`' does.
+    #[test]
+    fn a_scope_on_a_raw_context_roots() {
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        let text = vm.enter_raw(|cx| {
+            cx.scope(|s| {
+                let o = s.run(&js("({tag: 'held'})")).unwrap();
+                s.run(&js(CHURN)).unwrap();
+                let tag = s.intern("tag");
+                let t = s.get(o, tag).unwrap();
+                s.string_of(t)
+            })
+        });
+        assert_eq!(text.as_deref(), Some("held"));
+    }
+
+    /// Scopes nest on one context, each giving its slots back as it ends,
+    /// whether the context is reached again or passed down.
+    #[test]
+    fn scopes_nest_on_one_context() {
+        let mut vm = Vm::new();
+        vm.enter_raw(|cx| {
+            let depth = cx.scope(|s| s.handle_depth());
+            let n = cx.scope(|s| {
+                let a = s.array();
+                let inner = cx.scope(|t| {
+                    t.array();
+                    t.handle_depth()
+                });
+                assert!(inner > s.handle_depth());
+                let length = s.intern("length");
+                let len = s.get(a, length).unwrap();
+                s.to_number(len).unwrap()
+            });
+            assert_eq!(n, 0.0);
+            assert_eq!(cx.scope(|s| s.handle_depth()), depth);
+        });
+    }
+
+    /// A scope that roots while a scope opened in it on the same context
+    /// is open: refused. The inner scope's end would truncate the slots
+    /// below the one taken, so the outer handle would read the next
+    /// value rooted. The borrow checker can't refuse it, as the context
+    /// borrows nothing (`cloison::handles`' doctests cover the case it
+    /// does refuse, a scope opened through `HandleScope::scope`).
+    #[test]
+    #[should_panic(expected = "rooting while a scope opened in it is open")]
+    fn an_outer_scope_rooting_under_an_inner_one_panics() {
+        let mut vm = Vm::new();
+        vm.enter_raw(|cx| {
+            cx.scope(|outer| {
+                cx.scope(|_inner| {
+                    outer.array();
+                });
+            });
+        });
+    }
+
+    /// A string's units are a copy: they stay readable across operations
+    /// that move the string, and say what the string said.
+    #[test]
+    fn string_units_are_copied_out() {
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        vm.enter_raw(|cx| {
+            cx.scope(|s| {
+                let x = s.run(&js("'ab'.repeat(32)")).unwrap();
+                let units = s.string_units(x).unwrap();
+                s.run(&js(CHURN)).unwrap();
+                assert_eq!(units.len(), 64);
+                assert_eq!(units, s.string_units(x).unwrap());
+            });
         });
     }
 }

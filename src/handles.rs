@@ -205,28 +205,20 @@
 //! });
 //! ```
 //!
-//! A string's units borrow the scope: they can't be read past the next
-//! operation, which may move the string:
+//! A string's units are copied out, not borrowed from the heap: the
+//! scope is reached through a context that borrows nothing (see
+//! [`crate::cx`]), so nothing would stop the string from moving under a
+//! slice of it. The value itself is read again from its slot, which the
+//! collector updates:
 //!
-//! ```compile_fail,E0502
+//! ```
 //! let m = cloison::js::compile("'x'.repeat(64)").unwrap();
 //! let mut vm = cloison::vm::Vm::new();
 //! vm.with_handles(|s| {
 //!     let x = s.run(&m).unwrap();
 //!     let units = s.string_units(x).unwrap();
 //!     s.run(&m).unwrap();
-//!     units[0]
-//! });
-//! ```
-//!
-//! ```
-//! let m = cloison::js::compile("'x'.repeat(64)").unwrap();
-//! let mut vm = cloison::vm::Vm::new();
-//! vm.with_handles(|s| {
-//!     let x = s.run(&m).unwrap();
-//!     let first = s.string_units(x).unwrap()[0];
-//!     s.run(&m).unwrap();
-//!     assert_eq!(first, s.string_units(x).unwrap()[0]);
+//!     assert_eq!(units, s.string_units(x).unwrap());
 //! });
 //! ```
 //!
@@ -263,6 +255,7 @@
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
+use crate::cx::RawCx;
 use crate::object::Atom;
 use crate::value::Value;
 use crate::vm::{Error, Global, Local, Vm};
@@ -335,16 +328,29 @@ impl<'s, 'i> Lift<'s, 'i> {
 /// A scope of roots of a VM's for the host (see the [module](self)):
 /// what its operations return stays valid until it ends.
 pub struct HandleScope<'vm, 's> {
-    vm: &'vm mut Vm,
+    /// The VM, reached as the raw layer reaches it (see [`crate::cx`]): a
+    /// reference to it is derived for one operation and dropped, never
+    /// held across a call into it, so a callback the VM calls may reach
+    /// the same VM again.
+    cx: &'vm RawCx,
     /// The depth of `vm.handles` it found, and leaves.
     base: usize,
+    /// Which scope of the open ones it is (`Vm::host_scopes`): it roots
+    /// only while it is the innermost.
+    depth: usize,
     brand: Brand<'s>,
 }
 
 impl Drop for HandleScope<'_, '_> {
     fn drop(&mut self) {
-        self.vm.handles.truncate(self.base);
-        self.vm.host_slots = self.base;
+        let (base, depth) = (self.base, self.depth);
+        let vm = self.vm_mut();
+        vm.host_scopes = depth - 1;
+        vm.handles.truncate(base);
+        // (No higher than it was: a scope a callback opened while the VM
+        // was running is above the runtime's own handles, and names no
+        // prefix. See `Vm::host_slots`.)
+        vm.host_slots = vm.host_slots.min(base);
     }
 }
 
@@ -352,8 +358,7 @@ impl Vm {
     /// `f` given a new [`HandleScope`] of this VM's, its values dropped
     /// as it returns or unwinds.
     pub fn with_handles<R>(&mut self, f: impl for<'s> FnOnce(&mut HandleScope<'_, 's>) -> R) -> R {
-        let base = self.handles.len();
-        f(&mut HandleScope { vm: self, base, brand: PhantomData })
+        self.enter_raw(|cx| HandleScope::on(cx, f))
     }
 
     /// The roots the open handle scopes hold, with the VM's own (for
@@ -364,7 +369,29 @@ impl Vm {
     }
 }
 
+impl HandleScope<'_, '_> {
+    /// `f` given a new scope on `cx`, its values dropped as it returns or
+    /// unwinds: what [`RawCx::scope`] and [`Vm::with_handles`] are.
+    pub(crate) fn on<R>(cx: &RawCx, f: impl for<'s> FnOnce(&mut HandleScope<'_, 's>) -> R) -> R {
+        // SAFETY: nothing of the VM's runs between here and the call.
+        let vm = unsafe { cx.vm_mut() };
+        let (base, depth) = (vm.handles.len(), vm.host_scopes + 1);
+        vm.host_scopes = depth;
+        f(&mut HandleScope { cx, base, depth, brand: PhantomData })
+    }
+}
+
 impl<'vm, 's> HandleScope<'vm, 's> {
+    /// The VM, for one operation: derived here and dropped as it
+    /// returns, never held across it (see [`crate::cx`]'s contract).
+    #[inline]
+    fn vm_mut(&mut self) -> &mut Vm {
+        // SAFETY: `&mut self` is the scope, and through it the VM: no
+        // other reference to it is in use here, and the operation this is
+        // for drops it before returning.
+        unsafe { self.cx.vm_mut() }
+    }
+
     /// `v`, of this VM's, rooted as a new slot of the scope's.
     ///
     /// No collection runs between the operation that gave `v` and this:
@@ -372,24 +399,38 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// cycle's marking is under way, paused between runs, is marked by its
     /// final pause, which marks every root anew: `Vm::mark_roots`.)
     fn root_value(&mut self, v: Value) -> ScopedLocal<'s> {
-        let slot = self.vm.handles.len();
-        self.vm.handles.push(v);
+        let (base, depth) = (self.base, self.depth);
+        let vm = self.vm_mut();
+        // (A scope opened in this one is open: its end would truncate
+        // `handles` below the slot taken here, so that the next value
+        // rooted takes it and this handle reads that one's. The borrow
+        // checker refuses it of a scope opened through
+        // [`HandleScope::scope`], which borrows this one; it can't of one
+        // a callback opened on the raw context, whose `&RawCx` borrows
+        // nothing. See `Vm::host_scopes`.)
+        assert!(vm.host_scopes == depth, "HandleScope: rooting while a scope opened in it is open");
+        let slot = vm.handles.len();
+        vm.handles.push(v);
         // (The scopes' slots are a prefix: taken between operations, at
-        // the top. See `Vm::host_slots`.)
-        self.vm.host_slots = slot + 1;
+        // the top. Not those of a scope a callback opened while the VM
+        // was running, which are above the runtime's own handles: the
+        // prefix is then what it was. See `Vm::host_slots`.)
+        if vm.host_slots >= base {
+            vm.host_slots = slot + 1;
+        }
         ScopedLocal { slot, brand: PhantomData }
     }
 
     /// The value in `l`'s slot now.
     #[inline]
     fn value(&self, l: ScopedLocal<'s>) -> Value {
-        self.vm.handles[l.slot]
+        self.vm().handles[l.slot]
     }
 
     /// `l` as a [`Local`], valid until the next operation.
     #[inline]
     fn now(&self, l: ScopedLocal<'s>) -> Local {
-        self.vm.local(self.value(l))
+        self.vm().local(self.value(l))
     }
 
     /// What an operation gave, rooted in the scope, or what it threw.
@@ -407,26 +448,41 @@ impl<'vm, 's> HandleScope<'vm, 's> {
 
     /// Error `e`, the VM's last, its value rooted in the scope.
     fn error(&mut self, mut e: Error) -> ScopedError<'s> {
-        let thrown = self.vm.thrown(&e).map(|l| self.root_value(l.value()));
+        let thrown = self.vm().thrown(&e).map(|l| l.value());
+        let thrown = thrown.map(|v| self.root_value(v));
         // (Its value is the slot's from here.)
         e.1 = None;
         ScopedError { error: e, thrown }
     }
 
-    /// The VM, to look at.
-    pub fn vm(&self) -> &Vm {
-        self.vm
+    /// The VM, to look at: the crate's own, as nothing borrowed from it
+    /// may leave a scope's method (see [`crate::cx`]). A `&Vm` would:
+    /// `&RawCx` borrows nothing, so a callback, or the same frame, can
+    /// open another scope on the context and run JavaScript while it
+    /// lives, which `&Vm` promises nothing does.
+    fn vm(&self) -> &Vm {
+        // SAFETY: `&self` is the scope, and through it the VM: its
+        // operations take `&mut self`, so none runs while this lives, and
+        // this reference doesn't leave the crate.
+        unsafe { self.cx.vm() }
+    }
+
+    /// The roots this scope and those below it hold, with the VM's own
+    /// (for tests and measurements; see [`Vm::handle_depth`]).
+    #[doc(hidden)]
+    pub fn handle_depth(&self) -> usize {
+        self.vm().handles.len()
     }
 
     /// [`Vm::intern`].
     pub fn intern(&mut self, name: &str) -> Atom {
-        self.vm.intern(name)
+        self.vm_mut().intern(name)
     }
 
     /// `l`, a [`Local`] of this VM's still valid (a primitive, say:
     /// `Local::from(3)`), rooted in the scope.
     pub fn root(&mut self, l: Local) -> ScopedLocal<'s> {
-        let v = self.vm.host_value(l, "HandleScope::root");
+        let v = self.vm().host_value(l, "HandleScope::root");
         self.root_value(v)
     }
 
@@ -438,33 +494,33 @@ impl<'vm, 's> HandleScope<'vm, 's> {
 
     /// `l` kept past the scope, as a [`Global`].
     pub fn persist(&mut self, l: ScopedLocal<'s>) -> Global {
-        Global::new(self.vm, self.now(l))
+        Global::new(self.vm(), self.now(l))
     }
 
     /// `g`'s value, rooted in the scope. Panics if `g` is another VM's:
     /// two VMs' globals may have the same slot number, which tells
     /// nothing.
     pub fn local(&mut self, g: &Global) -> ScopedLocal<'s> {
-        assert!(g.is_of(self.vm), "HandleScope::local: a Global of another VM");
+        assert!(g.is_of(self.vm()), "HandleScope::local: a Global of another VM");
         let v = g.local().value();
         self.root_value(v)
     }
 
     /// The global object.
     pub fn global_object(&mut self) -> ScopedLocal<'s> {
-        let v = self.vm.global_object().value();
+        let v = self.vm().global_object().value();
         self.root_value(v)
     }
 
     /// [`Vm::run`]: its completion value, or what it threw.
     pub fn run(&mut self, module: &crate::asm::Checked) -> ScopedResult<'s> {
-        let r = self.vm.run(module);
+        let r = self.vm_mut().run(module);
         self.publish(r)
     }
 
     /// [`Vm::run_owned`].
     pub fn run_owned(&mut self, module: crate::asm::Checked) -> ScopedResult<'s> {
-        let r = self.vm.run_owned(module);
+        let r = self.vm_mut().run_owned(module);
         self.publish(r)
     }
 
@@ -477,37 +533,41 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// A new string of `units` (UTF-16 code units), or a RangeError past
     /// the longest.
     pub fn string_utf16(&mut self, units: &[u16]) -> ScopedResult<'s> {
-        let r = Local::try_string(self.vm, units);
+        let r = Local::try_string(self.vm_mut(), units);
         self.publish(r)
     }
 
     /// A new plain object with prototype `proto` (an object or null).
     pub fn object(&mut self, proto: ScopedLocal<'s>) -> ScopedLocal<'s> {
-        let o = Local::object(self.vm, self.now(proto));
+        let proto = self.now(proto);
+        let o = Local::object(self.vm_mut(), proto);
         self.root_value(o.value())
     }
 
     /// A new empty array.
     pub fn array(&mut self) -> ScopedLocal<'s> {
-        let a = Local::array(self.vm);
+        let a = Local::array(self.vm_mut());
         self.root_value(a.value())
     }
 
     /// `o[name]`.
     pub fn get(&mut self, o: ScopedLocal<'s>, name: Atom) -> ScopedResult<'s> {
-        let r = self.now(o).get(self.vm, name);
+        let o = self.now(o);
+        let r = o.get(self.vm_mut(), name);
         self.publish(r)
     }
 
     /// `o[name] = value`.
     pub fn set(&mut self, o: ScopedLocal<'s>, name: Atom, value: ScopedLocal<'s>) -> ScopedResult<'s, ()> {
-        let r = self.now(o).set(self.vm, name, self.now(value));
+        let (o, value) = (self.now(o), self.now(value));
+        let r = o.set(self.vm_mut(), name, value);
         self.done(r)
     }
 
     /// `o[key]`.
     pub fn get_keyed(&mut self, o: ScopedLocal<'s>, key: ScopedLocal<'s>) -> ScopedResult<'s> {
-        let r = self.now(o).get_keyed(self.vm, self.now(key));
+        let (o, key) = (self.now(o), self.now(key));
+        let r = o.get_keyed(self.vm_mut(), key);
         self.publish(r)
     }
 
@@ -518,43 +578,50 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         key: ScopedLocal<'s>,
         value: ScopedLocal<'s>,
     ) -> ScopedResult<'s, ()> {
-        let r = self.now(o).set_keyed(self.vm, self.now(key), self.now(value));
+        let (o, key, value) = (self.now(o), self.now(key), self.now(value));
+        let r = o.set_keyed(self.vm_mut(), key, value);
         self.done(r)
     }
 
     /// `key in o`.
     pub fn has_property(&mut self, o: ScopedLocal<'s>, key: ScopedLocal<'s>) -> ScopedResult<'s, bool> {
-        let r = self.now(o).has_property(self.vm, self.now(key));
+        let (o, key) = (self.now(o), self.now(key));
+        let r = o.has_property(self.vm_mut(), key);
         self.done(r)
     }
 
     /// `delete o[key]`.
     pub fn delete_property(&mut self, o: ScopedLocal<'s>, key: ScopedLocal<'s>) -> ScopedResult<'s, bool> {
-        let r = self.now(o).delete_property(self.vm, self.now(key));
+        let (o, key) = (self.now(o), self.now(key));
+        let r = o.delete_property(self.vm_mut(), key);
         self.done(r)
     }
 
     /// `v instanceof f`.
     pub fn instance_of(&mut self, v: ScopedLocal<'s>, f: ScopedLocal<'s>) -> ScopedResult<'s, bool> {
-        let r = self.now(v).instance_of(self.vm, self.now(f));
+        let (v, f) = (self.now(v), self.now(f));
+        let r = v.instance_of(self.vm_mut(), f);
         self.done(r)
     }
 
     /// The keys a `for (k in o)` visits, as an array of strings.
     pub fn for_in_keys(&mut self, o: ScopedLocal<'s>) -> ScopedResult<'s> {
-        let r = self.now(o).for_in_keys(self.vm);
+        let o = self.now(o);
+        let r = o.for_in_keys(self.vm_mut());
         self.publish(r)
     }
 
     /// ECMAScript ToNumber.
     pub fn to_number(&mut self, v: ScopedLocal<'s>) -> ScopedResult<'s, f64> {
-        let r = self.now(v).to_number(self.vm);
+        let v = self.now(v);
+        let r = v.to_number(self.vm_mut());
         self.done(r)
     }
 
     /// `typeof v`, a string.
     pub fn type_of(&mut self, v: ScopedLocal<'s>) -> ScopedLocal<'s> {
-        let t = self.now(v).type_of(self.vm);
+        let v = self.now(v);
+        let t = v.type_of(self.vm_mut());
         self.root_value(t.value())
     }
 
@@ -579,22 +646,26 @@ impl<'vm, 's> HandleScope<'vm, 's> {
             for (to, &a) in few.iter_mut().zip(args) {
                 *to = self.now(a);
             }
-            return g(self.vm, &few[..args.len()]);
+            return g(self.vm_mut(), &few[..args.len()]);
         }
         let many: Vec<Local> = args.iter().map(|&a| self.now(a)).collect();
-        g(self.vm, &many)
+        g(self.vm_mut(), &many)
     }
 
     /// `String(v)` without running JavaScript (see [`crate::vm::display`]).
     pub fn display(&self, v: ScopedLocal<'s>) -> String {
-        crate::vm::display(self.now(v), self.vm)
+        crate::vm::display(self.now(v), self.vm())
     }
 
-    /// `v`'s code units if it is a string, borrowed from the scope: until
-    /// its next operation, which may move the string (see
-    /// [`Local::string_units`]). [`HandleScope::string_of`] copies them.
-    pub fn string_units(&self, v: ScopedLocal<'s>) -> Option<Cow<'_, [u16]>> {
-        crate::vm::units_in_place(self.value(v))
+    /// `v`'s code units if it is a string, copied out.
+    ///
+    /// Copied, where [`Local::string_units`] borrows the VM: a slice into
+    /// the heap may not leave a scope's method, as a `&Vm` may not (see
+    /// [`HandleScope::vm`] and [`crate::cx`]) — nothing stops a callback,
+    /// or the same frame, from opening another scope on the raw context
+    /// and running JavaScript that moves or frees the string.
+    pub fn string_units(&self, v: ScopedLocal<'s>) -> Option<Vec<u16>> {
+        crate::vm::units_in_place(self.value(v)).map(Cow::into_owned)
     }
 
     /// `v`'s text if it is a string, copied out (lone surrogates
@@ -610,7 +681,8 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         match e.thrown {
             Some(t) => {
                 let v = self.value(t);
-                self.vm.message_of(v, &e.error.0)
+                let own = e.error.0.clone();
+                self.vm_mut().message_of(v, &own)
             }
             None => e.error.0.clone(),
         }
@@ -627,8 +699,10 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// returns or unwinds (for a loop that makes many: the roots of each
     /// round go with it), and `lift` for this one's values there.
     pub fn scope<R>(&mut self, f: impl for<'i> FnOnce(&mut HandleScope<'_, 'i>, Lift<'s, 'i>) -> R) -> R {
-        let base = self.vm.handles.len();
-        f(&mut HandleScope { vm: self.vm, base, brand: PhantomData }, Lift { brand: PhantomData })
+        let base = self.vm().handles.len();
+        let depth = self.depth + 1;
+        self.vm_mut().host_scopes = depth;
+        f(&mut HandleScope { cx: self.cx, base, depth, brand: PhantomData }, Lift { brand: PhantomData })
     }
 
     /// [`HandleScope::scope`] whose result, a value or what was thrown,
@@ -640,15 +714,18 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         f: impl for<'i> FnOnce(&mut HandleScope<'_, 'i>, Lift<'s, 'i>) -> ScopedResult<'i>,
     ) -> ScopedResult<'s> {
         let to = self.root_value(Value::UNDEFINED);
-        let base = self.vm.handles.len();
-        let mut inner = HandleScope { vm: &mut *self.vm, base, brand: PhantomData };
+        let base = self.vm().handles.len();
+        let depth = self.depth + 1;
+        self.vm_mut().host_scopes = depth;
+        let mut inner = HandleScope { cx: self.cx, base, depth, brand: PhantomData };
         let r = f(&mut inner, Lift { brand: PhantomData });
         let (from, r) = match r {
             Ok(l) => (Some(l.slot), Ok(())),
             Err(e) => (e.thrown.map(|t| t.slot), Err(e.error)),
         };
         if let Some(from) = from {
-            inner.vm.handles[to.slot] = inner.vm.handles[from];
+            let v = inner.vm().handles[from];
+            inner.vm_mut().handles[to.slot] = v;
         }
         drop(inner);
         match r {

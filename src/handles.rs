@@ -550,6 +550,20 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.root_value(a.value())
     }
 
+    /// A function object of the host's, rooted in the scope: JavaScript
+    /// calling it calls `f`, with the context of the VM and the call (see
+    /// [`crate::cx::HostFn`]). `name` is what it reports as its name and
+    /// `nparams` its `length`.
+    ///
+    /// It is a plain function: not a constructor, and of no realm but
+    /// this one's. Each call reaches `f` through the function object, so
+    /// one callback may stand behind many functions, telling them apart
+    /// by their properties.
+    pub fn host_function(&mut self, name: &str, nparams: u32, f: crate::cx::HostFn) -> ScopedLocal<'s> {
+        let o = self.vm_mut().host_function(name, f, nparams);
+        self.root_value(crate::object::object_value(o.ptr()))
+    }
+
     /// `o[name]`.
     pub fn get(&mut self, o: ScopedLocal<'s>, name: Atom) -> ScopedResult<'s> {
         let o = self.now(o);

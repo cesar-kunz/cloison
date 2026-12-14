@@ -251,8 +251,12 @@ Which to use:
 - a `Global` to keep a value past the scope (`s.persist(v)`,
   `s.local(&g)`).
 
-A thrown value is a `ScopedLocal` too (`e.thrown()`). The host can't
-register native callbacks yet.
+A thrown value is a `ScopedLocal` too (`e.thrown()`). A function of the
+host's is registered with `s.host_function(name, nparams, f)`, where `f`
+is a `cx::HostFn`: it is called with a context and its call
+(`HostCall`'s receiver and arguments, as `Local`s of the frame), opens
+its own scopes on that context, and may call back into JavaScript, which
+may call it again.
 
 Under the scopes is the raw context (`cloison::cx`), for a host the VM
 calls back into: a `RawCx` is the VM behind an `UnsafeCell`, held as

@@ -516,6 +516,12 @@ pub struct Code {
     pub ic_misses: Cell<u32>,
     // gc: rust (a Rust function)
     pub native: Option<NativeFn>,
+    /// The host's callback, for a function the host made
+    /// ([`Vm::host_function`]): `native` is then the trampoline that
+    /// reads it here, through `Vm::callee`, and calls it with a context
+    /// (see [`crate::cx`]).
+    // gc: rust (a Rust function)
+    pub(crate) host: Option<crate::cx::HostFn>,
     /// A native that `new` may call (`Array`, `Object`): it makes its own
     /// object.
     pub constructs: bool,
@@ -4529,6 +4535,14 @@ impl Vm {
         self.globals.local(v)
     }
 
+    /// What [`Vm::local`] tags with now (`Globals::stamp`): for a host
+    /// function's call, which tags the frame's values as the host asks
+    /// for them, not before (`crate::cx::HostCall`).
+    #[inline]
+    pub(crate) fn stamp(&self) -> u64 {
+        self.globals.stamp.get()
+    }
+
     /// A run, or an operation of the host's that may run JavaScript,
     /// begins: it may collect, so the [`Local`]s the host has are no
     /// longer this VM's (their values checked first, and rooted through
@@ -8103,10 +8117,22 @@ impl Vm {
         self.native_object(code)
     }
 
+    /// A function object of the host's: JavaScript calling it calls `f`
+    /// (see [`crate::cx::HostFn`]). Not a constructor, and not of any
+    /// kind the interpreter or compiled code calls directly (`Code::leaf`
+    /// and its like are of the natives the crate names, and the
+    /// trampoline is not among them), so every call of it goes through
+    /// `Vm::callee`, which the trampoline reads.
+    pub(crate) fn host_function(&mut self, name: &str, f: crate::cx::HostFn, nparams: u32) -> Obj {
+        let trampoline = crate::cx::host_trampoline as NativeFn;
+        let code = self.native_code_with(name, trampoline, nparams, crate::jit::Ty::Any, false, false, Some(f));
+        self.native_object(code)
+    }
+
     /// test262's `$262.IsHTMLDDA`: a native function `f` whose object has
     /// the [[IsHTMLDDA]] internal slot (see `js::set_html_dda`).
     pub(crate) fn html_dda_function(&mut self, f: NativeFn) -> Obj {
-        let code = self.native_code_with("IsHTMLDDA", f, 0, crate::jit::Ty::Any, false, true);
+        let code = self.native_code_with("IsHTMLDDA", f, 0, crate::jit::Ty::Any, false, true, None);
         self.native_object(code)
     }
 
@@ -8128,10 +8154,12 @@ impl Vm {
         ret: crate::jit::Ty,
         constructs: bool,
     ) -> *const Code {
-        self.native_code_with(name, f, nparams, ret, constructs, false)
+        self.native_code_with(name, f, nparams, ret, constructs, false, None)
     }
 
-    /// A native function's code, [`Code::html_dda`] as `html_dda` says.
+    /// A native function's code, [`Code::html_dda`] as `html_dda` says
+    /// and [`Code::host`] the host's callback `host`, if it is one of the
+    /// host's ([`Vm::host_function`]).
     fn native_code_with(
         &mut self,
         name: &str,
@@ -8140,6 +8168,7 @@ impl Vm {
         ret: crate::jit::Ty,
         constructs: bool,
         html_dda: bool,
+        host: Option<crate::cx::HostFn>,
     ) -> *const Code {
         self.add_code(Code {
             name: name.to_string(),
@@ -8168,6 +8197,7 @@ impl Vm {
             field_deps: Cell::new(0),
             ic_misses: Cell::new(0),
             native: Some(f),
+            host,
             constructs,
             // (The built-ins' accessors' getters, named so, only read: an
             // Intl collator's `compare` makes its function once.)
@@ -9058,6 +9088,7 @@ impl Vm {
                     field_deps: Cell::new(0),
                     ic_misses: Cell::new(0),
                     native: None,
+                    host: None,
                     constructs: false,
                     reads_only: false,
                     html_dda: false,
@@ -11333,6 +11364,14 @@ impl From<bool> for Local {
 }
 
 impl Local {
+    /// `v` tagged with `stamp` (`Globals::stamp`), as the VM's values are
+    /// tagged for the host: for a host function's call, which tags the
+    /// frame's values as its callback asks for them (`crate::cx::HostCall`).
+    #[inline]
+    pub(crate) fn tagged(v: Value, stamp: u64) -> Local {
+        Local { v, stamp: if v.is_cell() { stamp } else { 0 } }
+    }
+
     pub const UNDEFINED: Local = Local { v: Value::UNDEFINED, stamp: 0 };
     pub const NULL: Local = Local { v: Value::NULL, stamp: 0 };
 

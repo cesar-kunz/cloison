@@ -72,3 +72,22 @@ vm::Vm::instance_of | vm::Vm::instance_of::{closure} [298eac71]	# once, entering
 vm::Vm::new_string | vm::Vm::new_string_with | vm::Vm::string_too_long [cc7ede60]	# string_too_long makes its short message once
 vm::Vm::to_number | vm::Vm::to_number::{closure} [ae183bf6]	# once, entering the VM (`host`) when it isn't running
 vm::number_ascii [f7b620dd]	# once, with -d
+
+# --- What this pass cannot see: a host's callback ---
+# A call through `cx::HostFn` resolves to the functions cast to that
+# pointer type in the crate, and nothing in the crate is: every value of
+# that type comes from an embedding. So `cx::host_trampoline`'s call of
+# the callback reaches the empty set here, and the cycle a host callback
+# makes -- the VM calls it, it calls the VM again -- is not among the
+# cycles above. (The hazard analysis proper is not blind to it: an
+# indirect call of a type it cannot resolve is taken to collect, which is
+# why the callback needs no annotation in annotations.txt. It is this
+# pass, which wants a native stack check on each cycle, that cannot find
+# the cycle to ask about it.)
+# It is bounded by the same check it would be asked for: a callback
+# re-enters only through the public API, whose entries check the native
+# stack, so recursion through one throws a RangeError (at 91 levels
+# through `HandleScope::call`, 612 through `HandleScope::run`, measured
+# on 2026-12-14) instead of running out of stack. A test holds both
+# (`tests/handles.rs`, a host function reentered from the JavaScript it
+# runs).

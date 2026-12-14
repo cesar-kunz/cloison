@@ -10932,14 +10932,28 @@ fn globals_survive_clones_drops_and_moving_collections() {
 /// as they move its cell; of its own VM only; its slot free once
 /// dropped. (The raw value of the issue's reproducer read `undefined`
 /// after the second run.)
+///
+/// That a cell moves at all is asserted over a batch of them, not over
+/// one: a word left in a dead Rust frame pins the cell it points into
+/// (`gc::Root::PinOnly`), which is the default mode's design, and no
+/// setting takes that pin away -- `CLOISON_GC_NO_NATIVE_ROOTS=off`
+/// makes such words stronger roots, not weaker, and `drop` turns
+/// evacuation off. A pin holds only the few cells the dead frames
+/// name, so of a batch some move, and each one's `Global` must follow
+/// it.
 #[test]
 fn globals_keep_host_values_across_runs() {
     let mut vm = Vm::new();
     vm.set_gc_evacuate_all();
     let run = |vm: &mut Vm, src: &str| vm.run(&cloison::js::compile(src).unwrap()).unwrap();
     let o = run(&mut vm, "({k: 'v'.repeat(3), a: [1, 2, 3]})");
-    let (at, o) = (o.to_bits(), Global::new(&vm, o));
+    let o = Global::new(&vm, o);
     let copy = o.clone();
+    let mut kept: Vec<(u64, Global)> = Vec::new();
+    for _ in 0..64 {
+        let c = run(&mut vm, "({k: 'v'.repeat(3), a: [1, 2, 3]})");
+        kept.push((c.to_bits(), Global::new(&vm, c)));
+    }
     let e = run(&mut vm, "({})");
     let gone = Global::new(&vm, e);
     drop(gone);
@@ -10949,7 +10963,11 @@ fn globals_keep_host_values_across_runs() {
     let k = vm.intern("k");
     assert_eq!(display(o.local().get(&mut vm, k).unwrap(), &vm), "vvv");
     assert_eq!(o.local().to_bits(), copy.local().to_bits());
-    assert_ne!(o.local().to_bits(), at, "evacuation moved it, and its Global with it");
+    let moved = kept.iter().filter(|(at, g)| g.local().to_bits() != *at).count();
+    assert!(moved > 0, "evacuation moved none of the {} cells kept, nor their Globals", kept.len());
+    for (_, g) in &kept {
+        assert_eq!(display(g.local().get(&mut vm, k).unwrap(), &vm), "vvv");
+    }
     let other = Vm::new();
     assert!(o.is_of(&vm) && !o.is_of(&other));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| display(o.local(), &other)));

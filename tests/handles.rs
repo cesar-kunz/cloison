@@ -778,6 +778,75 @@ mod host_functions {
         }
     }
 
+    /// And a host function the JavaScript still holds keeps its code
+    /// across a collection that frees codes: the only thing keeping one
+    /// is the marking of the function objects that call it, so a full
+    /// marking between its registration and its call is what a wrong
+    /// one would show.
+    #[test]
+    fn a_host_functions_code_survives_a_collection() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let f = s.host_function("kept", 1, |cx, call| {
+                cx.scope(|s| {
+                    let a = s.root(call.arg(0));
+                    let n = s.to_number(a).map_err(|e| s.owned_error(e))?;
+                    Ok(Local::from(n + 1.0))
+                })
+            });
+            let g = s.global_object();
+            let k = s.intern("kept");
+            s.set(g, k, f).expect("set");
+            // (Held by the global alone from here: the scope's slot is
+            // this one's, which `run` does not truncate, so churn that
+            // collects in full twice runs with the object reachable only
+            // the way an embedding's would be.)
+            s.run(&js(CHURN)).expect("churn");
+            let r = s.run(&js("kept(41)")).expect("runs");
+            assert_eq!(s.display(r), "42");
+            // (And again, now that a cycle has swept.)
+            s.run(&js(CHURN)).expect("churn");
+            let r = s.run(&js("[1, 2, 3].map(kept).join()")).expect("runs");
+            assert_eq!(s.display(r), "2,3,4");
+        });
+    }
+
+    /// A host function's code is freed with the function: one is made per
+    /// registration, and an embedding that registers them as pages come
+    /// and go used to grow without bound (found by review on 2026-12-14:
+    /// every native's code was pinned, which suits the crate's own fixed
+    /// set, made once at startup).
+    #[test]
+    fn host_functions_codes_are_freed() {
+        fn make(vm: &mut Vm, n: usize) {
+            vm.with_handles(|s| {
+                for i in 0..n {
+                    // (The function object dies with the scope, so nothing
+                    // calls the code any more.)
+                    s.scope(|t, _| {
+                        let f = t.host_function(&format!("f{i}"), 0, |_, _| Ok(Local::from(1)));
+                        let k = t.type_of(f);
+                        assert_eq!(t.display(k), "function");
+                    });
+                }
+            });
+            vm.with_handles(|s| {
+                s.run(&js(CHURN)).expect("churn");
+            });
+        }
+        let mut vm = Vm::new();
+        make(&mut vm, 1_000);
+        // ([2] codes, [4] of them pinned: `Vm::memory_stats`.)
+        let (codes, pinned) = (vm.memory_stats()[2], vm.memory_stats()[4]);
+        make(&mut vm, 20_000);
+        let (after, after_pinned) = (vm.memory_stats()[2], vm.memory_stats()[4]);
+        // (20,000 codes of about 490 bytes each, kept for the VM's
+        // lifetime before: 10 MB a round, and the round before this one
+        // gave none of its 1,000 back either.)
+        assert!(after < codes + 2_000, "{after} codes against {codes}");
+        assert_eq!(after_pinned, pinned, "none of them pinned");
+    }
+
     #[test]
     fn a_host_function_looks_like_one() {
         let mut vm = Vm::new();

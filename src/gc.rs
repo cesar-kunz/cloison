@@ -972,8 +972,12 @@ unsafe fn mark_function_code(p: usize, w: u64) {
         }
         let o = p as *const Object;
         match (*o).class {
-            // (A function's code is never replaced.)
-            Class::Function => mark_code((*o).code.load()),
+            // (A function's code is never replaced. A native's isn't
+            // either: the crate's own are pinned and never freed, and a
+            // host function's is kept by the objects that call it, this
+            // marking being the only thing that keeps one -- see
+            // `Vm::host_function`.)
+            Class::Function | Class::Native => mark_code((*o).code.load()),
             Class::RegExp => {
                 // `RegExp.prototype.compile` may be replacing it, with
                 // Release (`builtins::regexp_compile`).

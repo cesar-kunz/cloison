@@ -53,6 +53,11 @@ fn main() {
     // that no crate enabling the feature makes the crate unsound alone.
     println!("cargo::rustc-check-cfg=cfg(cloison_brand_doctests)");
     println!("cargo:rerun-if-env-changed=CLOISON_BRAND_DOCTESTS");
+    // Setting it has to re-run this script, or a build already cached
+    // would write no dump at all and the audit would have nothing to
+    // diff -- which reads as "the decoder agrees" unless something
+    // notices the file is empty (`scripts/arm64-decoder-audit.py` does).
+    println!("cargo:rerun-if-env-changed=CLOISON_DECODER_DUMP");
     if env::var_os("CARGO_FEATURE___UNSOUND_BRAND_DOCTESTS").is_some() {
         if env::var("CLOISON_BRAND_DOCTESTS").as_deref() != Ok("1") {
             panic!(

@@ -5532,9 +5532,17 @@ impl Vm {
             return self.set_primitive(obj, name, value);
         }
         let o = Obj::of(obj);
-        // An object literal's property past a proxy or another realm's
-        // prototype: defined, not that prototype's [[Set]].
-        if (!self.realms.is_empty() || crate::proxy::chain_has_proxy(self, o)) && code.define_ics.contains(&k) {
+        // An object literal's property past a proxy: defined, not the
+        // trap's [[Set]]. Any other chain the cached path below walks is
+        // the one [[Set]] walks, inherited setters and read-only
+        // properties included -- which is why that path is right here with
+        // one realm, and so with several. (`realm_primitive` is the cell
+        // whose properties come from the current realm's prototype and not
+        // its shape's, which the next branch sends through that prototype.
+        // A define IC's receiver is a fresh object literal, the only thing
+        // `js::codegen` records one for, so it cannot be such a cell: the
+        // test is here to keep the branch right if that changes.)
+        if (self.realm_primitive(o) || crate::proxy::chain_has_proxy(self, o)) && code.define_ics.contains(&k) {
             return self.create_data_property(obj, Key::Name(name), value);
         }
         if !self.realms.is_empty()

@@ -305,8 +305,15 @@ fn species_create_raw(vm: &mut Vm, original: Value, n: f64) -> Result<Value> {
 /// realm whose prototype is `Array.prototype`, no `constructor` of its
 /// own, `Array.prototype.constructor` the data property holding `Array`,
 /// and `Array[@@species]` the builtin getter (which returns `this`).
+/// (The prototype compared is the current realm's, so the test needs no
+/// realm of its own: another realm's array has that realm's
+/// `Array.prototype` in its shape, and falls to the general path, which
+/// gives an array of this realm as the spec asks. One whose prototype has
+/// been pointed at this realm's does pass, and an array of this realm is
+/// what the spec gives it too: step 4.c.i leaves `C` this realm's
+/// `Array`.)
 fn species_pristine(vm: &Vm, original: Value) -> bool {
-    if !original.is_cell() || !vm.realms.is_empty() {
+    if !original.is_cell() {
         return false;
     }
     let o = Obj::of(original);

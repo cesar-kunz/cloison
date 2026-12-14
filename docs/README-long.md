@@ -419,27 +419,49 @@ Of the stencils, as `build.rs` compiles them:
 
   What happens where the decoder does not know is the other half, and it
   is what keeps the list above from having to be complete. A register
-  stands for itself at displacement 0 only where an instruction was
-  positively decoded as writing it, which is sound for a register given a
-  cell's own address. Where the decoder cannot say -- the low five bits
-  of an instruction outside the two data-processing groups and the loads
-  and stores, which are `Rd` in those and an FP register, an immediate or
-  a register being read in the others -- the register is left with no
-  value at all, and a narrow store through it is counted rather than
-  judged. A mistake there is then no answer instead of a wrong one. On
-  x86-64 the question does not arise: iced-x86 reports which registers an
-  instruction writes, so the decoder asks rather than assumes.
+  stands for itself at displacement 0 only where an instruction gives it
+  a *fresh* value: one loaded from memory other than the native stack, a
+  constant, or a callee's return. That is the premise the whole check
+  rests on -- such a register may hold a cell's own address, and then a
+  store's displacement from it is the header offset -- and what makes it
+  a premise and not a guess is that none of those ways carries in a
+  pointer the stencil had walked to. A `Value` out of the register file
+  or a cell's slot is a cell's own address or no pointer at all.
+
+  The two other answers hold no value, and a narrow store through either
+  is counted rather than judged. One is a register computed from another
+  by something the list above does not follow -- `add x1, x0, x2`, an
+  `orr`, a 32-bit form that zeroes the upper half, an address `lea` with
+  an index, or a value reloaded off the stack pointer, which is where a
+  stencil spills the interior pointers it walks to. Any of those may
+  point into the middle of a cell, so a displacement from it says
+  nothing about which word a store writes. The other, on arm64 only, is
+  a register the decoder cannot vouch for: the low five bits of an
+  instruction outside the two data-processing groups and the loads and
+  stores, which are `Rd` in those and an FP register, an immediate or a
+  register being read in the others.
+
+  So a mistake has to be of a particular kind to matter: claiming a
+  fresh value for a register that still holds what the stencil walked it
+  to, or missing a write and leaving a stale value. Recording one write
+  too many, or no answer where the decoder is unsure, costs a store off
+  the judged list and nothing else. x86-64 does not escape the question:
+  iced-x86 reports which registers an instruction writes, not what value
+  they are given, so the same three answers are read off the mnemonic
+  there -- a load that is not off `rsp` and a `mov` of an immediate give
+  a fresh value, and everything else that is not followed gives none.
 
   That the arm64 decoder reads destinations right is measured, not
   assumed: `scripts/arm64-decoder-audit.py` dumps what it claims for
   every instruction of every stencil (the build writes the dump when
   `CLOISON_DECODER_DUMP` is set) and diffs it against llvm-mc. Over
   116,374 instructions, 5,871 distinct encodings, the two agree exactly:
-  no register written that the decoder misses, and none recorded that the
-  instruction does not write. The diff found one bug on its first run --
-  a store was taken to write the register it stores from, which forgot a
-  pointer in 625 places, among them every `stp x29, x30, [sp, #-16]!` --
-  and it sizes what giving up costs: 6,296 instructions, all scalar
+  no register written that the decoder misses, and none called a fresh
+  value that the instruction does not write. The diff found one bug on
+  its first run -- a store was taken to write the register it stores
+  from, which claimed a fresh value in 625 places, among them every `stp
+  x29, x30, [sp, #-16]!` -- and it sizes what giving up costs: 6,296
+  instructions, all scalar
   floating-point, where the decoder cannot say whether the destination is
   an FP register or a general one and so vouches for neither. None of
   those 6,296 changes a verdict today, and reclaiming them would mean

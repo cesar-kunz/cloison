@@ -8,10 +8,20 @@
 //! after: so what a function makes, throws or looks up is its own
 //! realm's.
 //!
-//! Until a second realm is made (`$262.createRealm`, a `ShadowRealm`),
-//! there is nothing to check: then every call of a bytecode function goes
-//! through `interp::enter_compiled` (all codes' `calls_left` kept at 0),
-//! which compares realms, and the JIT is off.
+//! Until a second realm is made (`$262.createRealm`, a `ShadowRealm`)
+//! every such comparison holds, the only realm being the current one.
+//! A call of a bytecode function reaches another realm's only through
+//! `interp::enter_compiled`, which swaps the realms around the frame.
+//! What sends it there: the interpreter's frame entries compare the
+//! callee's realm with the current one (`interp`'s `enter!`,
+//! `enter_fast!`, `enter_slow` and `run_new_frame_js`); a tail call to
+//! another realm is refused a step earlier, by `interp::tail_callee`; and
+//! compiled code neither calls nor inlines a callee of another realm,
+//! which `jit`'s `direct_target` and `inlinable` decide as it is compiled
+//! and `CallSite::dispatched` for a site bound after. Compiled code is
+//! entered in its own realm alone (`jit::vm_start`, `jit::vm_run`): so
+//! what it reads of the `Vm` is its realm's, as it was where it was
+//! compiled.
 
 use crate::brand::Args;
 use crate::brand::Fresh;
@@ -356,14 +366,18 @@ pub(crate) fn own_pending_error(vm: &mut Vm) {
 /// A new realm, with its intrinsics: its number.
 pub(crate) fn create(vm: &mut Vm) -> u32 {
     if vm.realms.is_empty() {
-        // The first realm's slot (blank while it is current). Compiled code
-        // would call other realms' functions without switching: no more.
+        // The first realm's slot (blank while it is current). Code compiled
+        // when this was the only realm may have taken that for granted
+        // (`jit::typed_lengths_standard`, say): dropped, to be compiled
+        // again under the rules for several.
         vm.realms.push(Box::new(Realm::blank()));
-        vm.set_tier_back_edges(i64::MAX);
         vm.bump_code_epoch();
-        for c in vm.codes() {
-            c.calls_left.set(0);
-        }
+        // And the lookup tables: an entry of theirs is keyed by a shape,
+        // which names the realm of the chain it was read through -- except
+        // for a primitive cell's, whose properties come from whichever
+        // realm is current (`Vm::realm_primitive` keeps those out from
+        // here on, but the table may hold some already).
+        vm.forget_lookups();
     }
     let r = vm.realms.len() as u32;
     vm.realms.push(Box::new(Realm::blank()));

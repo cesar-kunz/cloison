@@ -176,6 +176,11 @@ cached callee is a bytecode function and:
   [Exceptions](#exceptions)). Generators, async functions, a mapped
   `arguments`, a prologue that exits, and the bytecodes that need a full
   interpreter frame (`Scan::needs_frame`) keep a function out;
+- it is of the calling code's realm: its frame must read its own realm's
+  intrinsics, which the runtime swaps in; inlining it is refused for the
+  same reason (`inlinable`). Both compare the realms directly rather than
+  through `jit::other_realm`, so a native's `realm::NONE` is refused here
+  too, which costs nothing (a native is not called this way);
 - it doesn't read its arguments through its frame (`arguments`, a
   forwarding `apply`: `frame_args`);
 - `this` isn't a possibly `null` or `undefined` value that a sloppy
@@ -270,9 +275,13 @@ call reads the table in its cold path, before calling through the
 runtime. At most `MAX_DISPATCH_SITES` (256) callees get sites.
 
 A callee is dispatched to only if entering it from this site's setup is
-right (`CallSite::dispatched`): it reads at entry no register the setup
-didn't write, has the same strictness for a call without a receiver, and
-doesn't need a receiver boxed that wasn't guarded to be an object. A site
+right (`CallSite::dispatched`): it is of the calling code's realm (the
+realms compared directly, `realm::NONE` included, not through
+`jit::other_realm`, so a native's "the caller's realm" is refused here
+too), reads
+at entry no register the setup didn't write, has the same strictness for
+a call without a receiver, and doesn't need a receiver boxed that wasn't
+guarded to be an object. A site
 bound to one closure doesn't dispatch to a callee that reads its function
 from the header, since the setup writes the bound closure there.
 

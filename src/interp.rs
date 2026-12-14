@@ -367,7 +367,9 @@ macro_rules! handlers {
                     }
                     let left = callee.live().calls_left.get() - 1;
                     callee.live().calls_left.set(left);
-                    if left < 0 {
+                    // (Another realm's callee runs there, which
+                    // `enter_compiled` swaps in: see `realm`.)
+                    if left < 0 || callee.live().realm != (*frame_vm($regs)).realm {
                         let e = enter_compiled(new);
                         match e.kind {
                             ENTER_RETURNED => next!(any, $size, e.acc),
@@ -405,7 +407,11 @@ macro_rules! handlers {
                     }
                     let left = callee.live().calls_left.get() - 1;
                     callee.live().calls_left.set(left);
-                    if left < 0 || !(callee.live().strict || crate::props::is_object(this)) {
+                    if left < 0
+                        || !(callee.live().strict || crate::props::is_object(this))
+                        // (Another realm's: entered there, see `realm`.)
+                        || callee.live().realm != (*frame_vm($regs)).realm
+                    {
                         become enter_slow($pc, Value::UNDEFINED, new, $tag, tbl, ti32)
                     }
                     jump_to!(callee.live().bytecode.as_ptr(), Value::UNDEFINED, new)
@@ -2559,7 +2565,7 @@ handlers! {
         if !callee.live().strict {
             *regs = sloppy_this(frame_vm(regs), *regs);
         }
-        if callee.live().calls_left.get() < 0 {
+        if callee.live().calls_left.get() < 0 || callee.live().realm != (*frame_vm(regs)).realm {
             let caller: *mut Value = header(regs, CALLER);
             let ret: *const u8 = header(regs, RET_PC);
             let e = enter_compiled(regs);
@@ -6150,13 +6156,11 @@ fn enter_compiled(regs: *mut Value) -> Entered {
         let vm = &mut *frame_vm(regs);
         let code = &*frame_code(regs);
         let done = |kind, acc| Entered { kind, regs, pc: std::ptr::null(), acc };
-        // Several realms: no compiled code; a call into another realm runs
-        // its frame there, to its end (see `realm`).
-        if !vm.realms.is_empty() {
-            code.calls_left.set(0);
-            if code.realm == vm.realm || code.realm == crate::realm::NONE {
-                return done(ENTER_INTERPRET, Value::UNDEFINED);
-            }
+        // A call into another realm runs its frame there, to its end: its
+        // caller's registers hold its arguments, and the realms are
+        // swapped around it, so it can't return into the middle of its
+        // caller's instruction (see `realm`).
+        if code.realm != vm.realm && code.realm != crate::realm::NONE {
             if native_stack_low(vm) {
                 vm.error = Some(Error::range_error("Maximum call stack size exceeded"));
                 return done(ENTER_ERROR, Value::EMPTY);
@@ -6167,7 +6171,11 @@ fn enter_compiled(regs: *mut Value) -> Entered {
             let held = vm.held_args.len();
             hold_args(vm, args.0, args.1, outer.0);
             set_header(regs, RET_PC, std::ptr::null::<u8>());
-            let v = run_in_realm(vm, code, regs, Resume { regs, pc: code.bytecode.as_ptr(), acc: Value::UNDEFINED });
+            // (Counted down for this call by the caller.)
+            let left = code.calls_left.get();
+            let flags = (*regs.sub(FLAGS)).to_bits() & CONSTRUCT;
+            let start = Resume { regs, pc: code.bytecode.as_ptr(), acc: Value::UNDEFINED };
+            let v = run_in_realm(vm, code, regs, start, flags, left);
             vm.held_args.truncate(held);
             vm.pending_args = outer;
             return if v == Value::EMPTY { done(ENTER_ERROR, v) } else { done(ENTER_RETURNED, v) };
@@ -6548,22 +6556,41 @@ unsafe fn run_new_frame(vm: &mut Vm, callee: *const Code, new: *mut Value, flags
 /// [`run_new_frame`]'s body.
 unsafe fn run_new_frame_js(vm: &mut Vm, callee: *const Code, new: *mut Value, flags: u64) -> Value {
     unsafe {
-        let mut start = Resume { regs: new, pc: callee.live().bytecode.as_ptr(), acc: Value::UNDEFINED };
-        if !vm.realms.is_empty() {
-            callee.live().calls_left.set(0);
-            return run_in_realm(vm, callee.live(), new, start);
+        let start = Resume { regs: new, pc: callee.live().bytecode.as_ptr(), acc: Value::UNDEFINED };
+        let left = callee.live().calls_left.get() - 1;
+        callee.live().calls_left.set(left);
+        let r = callee.live().realm;
+        if r != vm.realm && r != crate::realm::NONE {
+            return run_in_realm(vm, callee.live(), new, start, flags, left);
         }
+        run_own_frame(vm, callee.live(), new, flags, start, left)
+    }
+}
+
+/// Run the frame `new` of `callee` (its header and registers set) to its
+/// end, in the current realm, which must be `callee`'s: in its compiled
+/// code if it is hot, else in the interpreter. `left` is its call
+/// countdown, decremented for this call already. The result, or `EMPTY`
+/// on an error (left in `vm.error`).
+///
+/// # Safety
+/// As [`run_new_frame`]'s.
+unsafe fn run_own_frame(vm: &mut Vm, callee: &Code, new: *mut Value, flags: u64, start: Resume, left: i32) -> Value {
+    unsafe {
+        let callee: *const Code = callee;
+        let mut start = start;
         // A hot callee runs compiled; an exit resumes in the interpreter.
         // So does one compiled before (for direct calls, say: a function
         // without loops has no countdown, and a site that stopped calling
         // it directly waits for it to compile again), unless its start
-        // can't be entered anymore.
-        let left = callee.live().calls_left.get() - 1;
-        callee.live().calls_left.set(left);
-        if left < 0 {
+        // can't be entered anymore. (Only a frame at its start: a
+        // generator's resumed in the middle of its body is entered by its
+        // loops alone, see `jit::vm_run`.)
+        let fresh = start.pc == callee.live().bytecode.as_ptr();
+        if fresh && left < 0 {
             regrant(callee.live());
         }
-        if left < 0 || !callee.live().calls_interpret.get() && runtime_call_hot(vm, callee.live()) {
+        if fresh && (left < 0 || !callee.live().calls_interpret.get() && runtime_call_hot(vm, callee.live())) {
             match crate::jit::vm_start(vm, callee.live(), new) {
                 // Entered for its runtime countdown, not refused for good:
                 // the next call from the runtime tries again on its own
@@ -6616,11 +6643,18 @@ fn runtime_call_hot(vm: &Vm, code: &Code) -> bool {
 /// Run frame `regs` of `code` from `start` to its end (it returns to
 /// native code) in `code`'s realm: the result, or `EMPTY` with what it
 /// threw made an object of that realm's.
-pub(crate) unsafe fn run_in_realm(vm: &mut Vm, code: &Code, regs: *mut Value, start: Resume) -> Value {
+pub(crate) unsafe fn run_in_realm(
+    vm: &mut Vm,
+    code: &Code,
+    regs: *mut Value,
+    start: Resume,
+    flags: u64,
+    left: i32,
+) -> Value {
     unsafe {
         let r = code.realm;
         if r == vm.realm || r == crate::realm::NONE {
-            return drive(vm, start.pc, start.acc, start.regs);
+            return run_own_frame(vm, code, regs, flags, start, left);
         }
         // A sloppy function's `this` for `undefined`: its own realm's
         // global object (the caller's was passed).
@@ -6629,7 +6663,9 @@ pub(crate) unsafe fn run_in_realm(vm: &mut Vm, code: &Code, regs: *mut Value, st
         if !code.strict && *regs == g && start.pc == code.bytecode.as_ptr() {
             *regs = object_value(vm.global);
         }
-        let v = drive(vm, start.pc, start.acc, start.regs);
+        // (In its realm now: its compiled code may be entered, which reads
+        // that realm's intrinsics.)
+        let v = run_own_frame(vm, code, regs, flags, start, left);
         if v == Value::EMPTY {
             crate::realm::own_pending_error(vm);
         }

@@ -13234,9 +13234,17 @@ impl CallSite {
         // passing them on), which a direct call's frame doesn't have: its
         // exit, made into an interpreter frame with no caller, read some
         // other call's.
+        // Nor another realm's: its frame must read its own realm's
+        // intrinsics, which this code's frame doesn't have, and a sloppy
+        // one's `this` would be this realm's global, written as a
+        // constant. Through the runtime instead, which swaps the realms
+        // around the frame. (`Lowering::direct_target` and `inlinable`
+        // refuse it where the code is compiled; this is the site bound
+        // afterwards, from `cloison_rt_call`.)
         if callee.live().lazy.is_some()
             || callee.live().interpreted && !callee.live().catches_only
             || callee.live().frame_args
+            || callee.live().realm != self.caller.live().realm
         {
             return self;
         }
@@ -17185,6 +17193,10 @@ impl Lowering<'_> {
         // Nor `new` of one that isn't a constructor: the runtime throws.
         site.why = if callee.live().interpreted && !callee.live().catches_only {
             "interpreted"
+        } else if callee.live().realm != self.state.root.live().realm {
+            // (Its frame must read its own realm's intrinsics: called
+            // through the runtime, which swaps them in. See `realm`.)
+            "other_realm"
         } else if self.nullable_this(i, fo) {
             "nullable_this"
         } else if self.frame_args(callee) {
@@ -17787,6 +17799,13 @@ impl Lowering<'_> {
             return false;
         }
         let callee = unsafe { Obj::from_ptr(fo) }.code();
+        // Not another realm's: its body reads that realm's intrinsics,
+        // which this code's frame doesn't have (see `realm`). V8 refuses
+        // the same, for the same reason (`js-inlining.cc`'s
+        // "Disallow cross native-context inlining").
+        if callee.live().realm != self.state.root.live().realm {
+            return false;
+        }
         // Exceptions unwind only through interpreted frames. A function
         // passing its arguments on reads them from its frame's header; one
         // whose registers closures capture keeps them in its own frame.
@@ -20496,6 +20515,14 @@ fn count_entry(code: &crate::vm::Code, pc: usize, r: &VmRun) {
     *EXITS.lock().unwrap().entry(key).or_default() += 1;
 }
 
+/// Whether `code`'s frame would read another realm's intrinsics than the
+/// ones in the `Vm` now, so that it must be entered through the runtime,
+/// which swaps them (see `realm`). `realm::NONE` is the natives' "the
+/// caller's realm", and no bytecode code has it.
+fn other_realm(vm: &crate::vm::Vm, code: &crate::vm::Code) -> bool {
+    code.realm != vm.realm && code.realm != crate::realm::NONE
+}
+
 /// [`vm_run`]. Its frame stays on the native stack while the compiled
 /// code runs, and the code's calls through the runtime enter compiled
 /// code again from here, once a call deep: so all but the entry itself
@@ -20507,7 +20534,9 @@ unsafe fn vm_run_(vm: &mut crate::vm::Vm, code: &crate::vm::Code, regs: *mut Val
     // (A generator's or an async function's start isn't entered: its code
     // would leave at once, at `InitialYield` or `AsyncStart`. Only its
     // loops are.)
-    if pc == 0 && (matches!(code.kind, 4..=6) || interp::native_stack_low(vm)) || !vm.realms.is_empty() {
+    // (Compiled code reads the `Vm`'s intrinsics, which are the current
+    // realm's: it runs in its own realm alone, see `realm`.)
+    if pc == 0 && (matches!(code.kind, 4..=6) || interp::native_stack_low(vm)) || other_realm(vm, code) {
         return VmRun::Interpret;
     }
     unsafe { vm_run_from(vm, code, regs, pc, acc, None) }
@@ -20528,7 +20557,7 @@ pub(crate) unsafe fn vm_start(vm: &mut crate::vm::Vm, code: &crate::vm::Code, re
     }
     #[cfg(feature = "gc-check")]
     crate::brand::may_collect(vm);
-    if interp::native_stack_low(vm) || !vm.realms.is_empty() {
+    if interp::native_stack_low(vm) || other_realm(vm, code) {
         return VmRun::Interpret;
     }
     let fast = code.jit.borrow_mut().as_mut().and_then(|f| unsafe {

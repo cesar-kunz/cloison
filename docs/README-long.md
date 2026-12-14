@@ -189,7 +189,14 @@ without it, from tables generated from Unicode 18
 Realms (`ShadowRealm`, `$262.createRealm`) share the one heap: each
 has its own global object and intrinsics, which a call of another
 realm's function swaps in for the call (`src/realm.rs`). Until a second
-realm is made, nothing checks; after, the JIT is off.
+realm is made every realm test holds, the only realm being the current
+one. After it, the interpreter's frame entries compare the callee's realm
+with the current one, and a tail call into another realm is refused one
+step earlier. Compiled code is entered in its own realm alone, and calls
+or inlines functions of that realm alone, which is decided where it is
+compiled and again for a call site bound afterwards. A call into another
+realm runs its frame there, interpreted or compiled, with the realms
+swapped around it.
 
 Beyond the failures explained above, none is known in test262's main
 suite: the early errors, Unicode's identifier tables and private names

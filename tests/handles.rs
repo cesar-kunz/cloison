@@ -513,6 +513,27 @@ mod raw_context {
     /// value rooted. The borrow checker can't refuse it, as the context
     /// borrows nothing (`cloison::handles`' doctests cover the case it
     /// does refuse, a scope opened through `HandleScope::scope`).
+    /// A scope opened on one that isn't the innermost: its `Drop` would
+    /// put `Vm::host_scopes` back below the scope that really is
+    /// innermost, and the assert that catches an outer scope rooting
+    /// under an inner one would stop firing. (Found by review on
+    /// 2026-12-14: `scope` numbered from its own depth, `on` from the
+    /// VM's count.)
+    #[test]
+    #[should_panic(expected = "opening a scope while a scope opened in it is open")]
+    fn an_outer_scope_opening_a_scope_under_an_inner_one_panics() {
+        let mut vm = Vm::new();
+        vm.enter_raw(|cx| {
+            cx.scope(|a| {
+                cx.scope(|_b| {
+                    a.scope(|c, _| {
+                        let _ = c.array();
+                    });
+                });
+            });
+        });
+    }
+
     #[test]
     #[should_panic(expected = "rooting while a scope opened in it is open")]
     fn an_outer_scope_rooting_under_an_inner_one_panics() {

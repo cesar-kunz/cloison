@@ -4740,10 +4740,27 @@ impl Vm {
         f(self, &many)
     }
 
-    /// [`Vm::host_enter`], `f`, [`Vm::host_leave`].
+    /// [`Vm::host_enter`], `f`, [`Vm::host_leave`], with what a
+    /// conversion threw made the operation's error.
+    ///
+    /// A native tells its caller of a conversion that threw by leaving
+    /// the error in `conv_error` and returning a value anyway
+    /// (`conv_thrown`, see [`Vm::converted`]): `Math.tan(Symbol())`
+    /// returns `NaN`. Every caller inside the engine takes it right after
+    /// the call (the interpreter's call opcodes, `interp::call_function_on`
+    /// for the natives it calls), and so does an operation of the host's
+    /// made between runs ([`Vm::host`]). One made from a host function's
+    /// callback runs with the VM running, where it reaches the native
+    /// through `Vm::call_own`, which passes the value on as it is -- so
+    /// it is taken here, the one place both ways go through. Else the
+    /// call gave `Ok` with the exception left pending, out of reach of
+    /// the host's own error handling, for whatever the engine did next to
+    /// throw: the callback's result was dropped and JavaScript saw the
+    /// TypeError in its place.
     fn host_op<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T>) -> Result<T> {
         self.host_enter();
         let r = f(self);
+        let r = if self.conv_failed() { Err(self.take_conv_error()) } else { r };
         self.host_leave(r)
     }
 

@@ -776,18 +776,36 @@ written once and never replaced, so an object that is live names its box
 and marks it, and the only pointer the engine takes into a box
 (`Vm::host_data_of`) its one caller clones out of at once.
 
-What this does not collect is a cycle that leaves the heap and comes
-back: a payload holding a `Global` of a function that captures the very
-object the payload is on, which is what a listener closing over its own
-node looks like. A `Global`'s slot is a root whatever else reaches it,
-so the marking reaches the function, its upvalue reaches the object, the
-object keeps its box and the box keeps the `Global`. Each collector sees
-a live edge and neither sees the cycle. Breaking it needs a host
-reference the marking follows only when the object holding it is
-reachable (V8's traced references and its unified heap, Servo's tracing
-hooks); until there is one, a binding layer keeps a callback where
-JavaScript can reach it and keeps only the host's own data in the
-payload.
+A reference the host keeps into the heap is of one of two kinds, and
+only one of them can be part of a cycle and still die.
+
+A `Global` is a root: its slot is marked whatever else reaches what it
+names, which is right for a reference the host itself owns — a table of
+its own, what a task holds across a checkpoint. A slot of a host
+object's (`Vm::host_object_with_slots`) is traced from that object
+instead, as any reference between objects is: the slots are a buffer of
+values the object's `aux` word names, which `trace_with` traces where it
+traces a promise's state, so what a slot names is kept while the object
+is reachable and dies with it. The buffer is written into that word once,
+when the object is made, and never replaced, so the marker thread needs
+no discipline of its own for it; a store into a slot is an ordinary slot
+store (`heap::store`), with the shading and card barriers any cell's slot
+takes; and nothing has to be released when the slots die, the buffer
+being a cell swept as any other.
+
+What the second kind collects is the cycle that leaves the heap and
+comes back: a function capturing the very object whose payload or slot holds
+it, which is what a listener closing over its own node looks like. With
+a `Global` for the listener the pair is kept for good — the slot roots
+the listener, its upvalue reaches the object, the object keeps its box,
+the box keeps the `Global`, and each collector sees a live edge where
+neither sees the cycle. With the listener in a slot of that object the
+marking reaches it only through the object, so a pair nothing outside
+names is dead as a whole and dies as a whole. That is the distinction
+the engines a host comes from draw too: V8's traced references against
+its handles, SpiderMonkey's reserved slots against its roots, the slots
+being where Servo's bindings keep a reflector's references into
+JavaScript.
 
 A payload's `Drop` still runs inside a collection, so it may release a
 resource and drop what it holds of the VM's, but not reach the VM or run

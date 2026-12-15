@@ -2207,6 +2207,18 @@ unsafe fn trace_with(v: &mut impl Visit, p: usize, w: u64, lo: usize, hi: usize)
                 }
                 return;
             }
+            Class::Host => {
+                // The slots the host keeps JavaScript values in: a buffer
+                // of values its `aux` word names (the word after `code`,
+                // `Object::host_slots`; null for none), as a promise's
+                // state, traced from the object and no root of
+                // its own -- so what a slot names lives while the object
+                // does and dies with it (see `Vm::host_object_with_slots`).
+                // The word is written once, when the object is made.
+                if within(code + 8) {
+                    v.payload_slot((code + 8) as *mut usize);
+                }
+            }
             Class::Function => {
                 // After the in-object slots it was allocated with, as
                 // `cell_size` has it: the marker thread reads no shape.

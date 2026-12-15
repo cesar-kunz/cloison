@@ -143,7 +143,10 @@ pub enum Class {
     /// An object of the host's, carrying data of the host's: `code` holds
     /// the `cx::HostData` box the VM owns for it, which the marking
     /// follows (`gc::mark_host_data`) and a full one drops when nothing
-    /// holds it (`Vm::prune_host_data`). A plain object in everything
+    /// holds it (`Vm::prune_host_data`). `aux` holds the slots the host
+    /// keeps JavaScript values in, a buffer of values the marking traces
+    /// as it traces a promise's state, or null for none
+    /// (`Vm::host_object_with_slots`). A plain object in everything
     /// JavaScript can see (see `crate::cx`, `Vm::host_object`).
     Host,
 }
@@ -274,10 +277,10 @@ pub const FAR: u8 = 128;
 /// stores with Release; of a host object's `cx::HostData`, `mark`
 /// (atomic, stored), reached through `code` loaded Relaxed, which is
 /// written once when the object is made and never replaced
-/// (`Vm::host_object`). The mutator never takes a `&mut` to a whole
-/// `Code` or `Shape` the marker may be reading: it writes the fields it
-/// changes through raw places (`Vm::load_functions`,
-/// `Shape::dictionary_slots`).
+/// (`Vm::host_object`, whose `aux` word is written once there too). The
+/// mutator never takes a `&mut` to a whole `Code` or `Shape` the marker
+/// may be reading: it writes the fields it changes through raw places
+/// (`Vm::load_functions`, `Shape::dictionary_slots`).
 #[repr(C)]
 pub struct Header {
     pub shape: u64,
@@ -323,8 +326,8 @@ pub const HEADER_WORDS: usize = HEADER_BYTES / 8;
 /// Words between an object's header and its in-object slots, by class:
 /// none for plain objects and arrays (most objects), else `code` (see
 /// [`Class`]), and an `aux` word too for buffers, views, collection
-/// iterators and BigInts (`object::Object::aux`). Indexed by the class's
-/// byte.
+/// iterators, BigInts (`object::Object::aux`) and the host's objects
+/// (`object::Object::host_slots`). Indexed by the class's byte.
 pub const EXTRA_WORDS: [u8; 32] = {
     let mut t = [1u8; 32];
     t[Class::Plain as usize] = 0;
@@ -335,6 +338,7 @@ pub const EXTRA_WORDS: [u8; 32] = {
     t[Class::DataView as usize] = 2;
     t[Class::CollectionIterator as usize] = 2;
     t[Class::BigInt as usize] = 2;
+    t[Class::Host as usize] = 2;
     t
 };
 const _: () = assert!((Class::Host as usize) < 32);

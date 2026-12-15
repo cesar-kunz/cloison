@@ -4615,10 +4615,19 @@ impl Vm {
     /// 2026-12-15). Across callbacks a host keeps a value in a
     /// [`Global`](crate::handles::Global), which the collector updates.
     ///
-    /// (The error it returned is read before this, and vouched for as it
-    /// was handed out: see [`Vm::host_thrown_error`].)
+    /// The error it kept goes the same way, and for the same reason: an
+    /// `Error` is vouched for by the value and tag it was handed out with
+    /// (`host_error`, see [`Vm::host_thrown_error`]), which a moved stamp
+    /// says nothing about, so a callback could keep the error `rethrow`
+    /// gave it, return, let JavaScript collect, and have a later callback
+    /// throw its value -- the same stale read through the other channel
+    /// (the second P1 of the review of 2026-12-15). [`Vm::host_enter`]
+    /// ends both, which is what a host operation does too.
+    ///
+    /// (The callback's own result and error are read before this: the
+    /// trampoline holds this to the end of the call, unwinding included.)
     pub(crate) fn host_returned(&mut self) {
-        self.globals.stamp.set(next_stamp());
+        self.host_enter();
     }
 
     /// The run or operation [`Vm::host_enter`] began ends with `r`: its

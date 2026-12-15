@@ -11954,7 +11954,14 @@ impl Drop for RunState {
         vm.unmovable = self.unmovable;
         vm.handles.truncate(self.handles);
         vm.held_args.truncate(self.held_args);
-        vm.kept_alive.clear();
+        // (ClearKeptObjects, at the end of the job: not at the end of a
+        // run inside one, whose caller is suspended in the frames below
+        // and whose `WeakRef` targets this would stop keeping in the
+        // middle of its job -- found by review on 2026-12-15. The same
+        // boundary the jobs themselves wait for, see `Vm::stack_free`.)
+        if vm.stack_free() {
+            vm.kept_alive.clear();
+        }
         vm.native_limit = self.native_limit;
         if self.outer {
             vm.heap.gc.stack_base = 0;

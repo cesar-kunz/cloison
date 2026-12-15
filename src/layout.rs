@@ -140,6 +140,12 @@ pub enum Class {
     /// A RegExp String Iterator (`matchAll`'s): `code`'s bits are its
     /// state, a hidden array (see `builtins::regexp_string_iterator`).
     RegExpStringIterator,
+    /// An object of the host's, carrying data of the host's: `code` holds
+    /// the `cx::HostData` box the VM owns for it, which the marking
+    /// follows (`gc::mark_host_data`) and a full one drops when nothing
+    /// holds it (`Vm::prune_host_data`). A plain object in everything
+    /// JavaScript can see (see `crate::cx`, `Vm::host_object`).
+    Host,
 }
 
 /// [`Class`] numbers as a header's byte holds them, for patterns.
@@ -254,9 +260,9 @@ pub const FAR: u8 = 128;
 ///   die only in pauses (large cells, `free_large`; young ones, in a
 ///   minor collection) or once marking ended (the sweep, its blocks
 ///   given back to allocation in `absorb_sweep`); shapes, codes,
-///   compiled patterns and compiled code only in pauses
+///   compiled patterns, the host's data and compiled code only in pauses
 ///   (`free_condemned_shapes`, `free_zombies`, `condemn_codes`,
-///   `prune_regexps`, `jit::free_retired`).
+///   `prune_regexps`, `prune_host_data`, `jit::free_retired`).
 ///
 /// Of the Rust data cells point to, the marker reads: of a `Shape`,
 /// `mark` (atomic, which it stores), `proto` and `parent`
@@ -265,7 +271,10 @@ pub const FAR: u8 = 128;
 /// the closure, never changed once loaded) and `mark` (atomic, stored);
 /// of a RegExp's `regexp::Regex`, `mark` (atomic, stored), reached
 /// through `code` loaded with Acquire, which `RegExp.prototype.compile`
-/// stores with Release. The mutator never takes a `&mut` to a whole
+/// stores with Release; of a host object's `cx::HostData`, `mark`
+/// (atomic, stored), reached through `code` loaded Relaxed, which is
+/// written once when the object is made and never replaced
+/// (`Vm::host_object`). The mutator never takes a `&mut` to a whole
 /// `Code` or `Shape` the marker may be reading: it writes the fields it
 /// changes through raw places (`Vm::load_functions`,
 /// `Shape::dictionary_slots`).
@@ -328,7 +337,7 @@ pub const EXTRA_WORDS: [u8; 32] = {
     t[Class::BigInt as usize] = 2;
     t
 };
-const _: () = assert!((Class::RegExpStringIterator as usize) < 32);
+const _: () = assert!((Class::Host as usize) < 32);
 
 /// [`EXTRA_WORDS`] of `class`.
 #[inline(always)]

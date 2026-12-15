@@ -70,6 +70,7 @@ vm::Vm::get_keyed | vm::Vm::get_keyed::{closure} [0b5398a9]	# once, entering the
 vm::Vm::has_property | vm::Vm::has_property::{closure} [57d8befa]	# once, entering the VM (`host`) when it isn't running
 vm::Vm::instance_of | vm::Vm::instance_of::{closure} [298eac71]	# once, entering the VM (`host`) when it isn't running
 vm::Vm::new_string | vm::Vm::new_string_with | vm::Vm::string_too_long [cc7ede60]	# string_too_long makes its short message once
+vm::Vm::set_prototype | vm::Vm::set_prototype::{closure} [15ba828e]	# once, entering the VM (`host`) when it isn't running
 vm::Vm::to_number | vm::Vm::to_number::{closure} [ae183bf6]	# once, entering the VM (`host`) when it isn't running
 vm::number_ascii [f7b620dd]	# once, with -d
 

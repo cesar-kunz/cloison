@@ -1528,3 +1528,458 @@ mod host_functions {
         assert_eq!(got, "42", "the argument the callback read back after the poll");
     }
 }
+
+/// The host's own data on an object and on a function: what a binding
+/// layer wraps its own things in, and the state of a callback that has
+/// no environment of its own (`HandleScope::host_object`,
+/// `host_function_with`, `host_data`).
+mod host_data {
+    use super::*;
+    use cloison::cx::{HostCall, RawCx};
+    use cloison::vm::Result;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A payload that says when it is dropped, and what it holds.
+    struct Probe {
+        name: &'static str,
+        calls: Cell<u32>,
+        dropped: Rc<Cell<u32>>,
+    }
+
+    impl Probe {
+        fn new(name: &'static str, dropped: &Rc<Cell<u32>>) -> Rc<Probe> {
+            Rc::new(Probe { name, calls: Cell::new(0), dropped: Rc::clone(dropped) })
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.dropped.set(self.dropped.get() + 1);
+        }
+    }
+
+    /// A host object is an ordinary object to JavaScript: its class is
+    /// the host's, and nothing about it shows.
+    #[test]
+    fn a_host_object_looks_like_a_plain_object() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        let shown = vm.with_handles(|s| {
+            let o = s.host_object(Probe::new("node", &dropped));
+            let g = s.global_object();
+            let name = s.intern("node");
+            s.set(g, name, o).unwrap();
+            // (Elements too, and far ones: a store past the density a
+            // dense run needs puts them in a table of their own, which a
+            // host object reaches as any other object does.)
+            let src = "[typeof node, Object.prototype.toString.call(node), \
+                       Object.getPrototypeOf(node) === Object.prototype, \
+                       (node.tag = 'set', node.tag), JSON.stringify(node), \
+                       Object.keys(node).join(), \
+                       (node[0] = 'near', node[1e6] = 'far', node[0] + node[1e6]), \
+                       Object.keys(node).length].join(' ')";
+            let r = s.run(&js(src)).unwrap();
+            s.string_of(r)
+        });
+        assert_eq!(shown.as_deref(), Some("object [object Object] true set {\"tag\":\"set\"} tag nearfar 3"));
+    }
+
+    /// The payload goes in and comes back, as the type it was made with
+    /// and no other; anything else carries none.
+    #[test]
+    fn the_host_reads_its_data_back() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        vm.with_handles(|s| {
+            let o = s.host_object(Probe::new("node", &dropped));
+            let got = s.host_data::<Probe>(o).expect("its data");
+            assert_eq!(got.name, "node");
+            // (The same payload, not a copy of it.)
+            got.calls.set(7);
+            assert_eq!(s.host_data::<Probe>(o).unwrap().calls.get(), 7);
+            // (Another type, and another object: nothing.)
+            assert!(s.host_data::<String>(o).is_none(), "a payload of the wrong type");
+            let plain = s.run(&js("({})")).unwrap();
+            assert!(s.host_data::<Probe>(plain).is_none(), "a plain object has no data");
+            let n = s.root(Local::from(1.0));
+            assert!(s.host_data::<Probe>(n).is_none(), "a number has no data");
+            let f = s.host_function("bare", 0, |_, _| Ok(Local::from(1)));
+            assert!(s.host_data::<Probe>(f).is_none(), "a host function made without data");
+        });
+        assert_eq!(dropped.get(), 0, "still held by the VM");
+    }
+
+    /// A host object the host keeps reachable keeps its data, and finds
+    /// it again where an evacuating collection put the object.
+    #[test]
+    fn a_live_host_objects_data_stays() {
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        let dropped = Rc::new(Cell::new(0));
+        let (at, after) = vm.with_handles(|s| {
+            let o = s.host_object(Probe::new("live", &dropped));
+            let at = s.unrooted(o).to_bits();
+            let kept = s.persist(o);
+            s.run(&js(CHURN)).expect("churn");
+            let o = s.local(&kept);
+            assert_eq!(s.host_data::<Probe>(o).expect("its data").name, "live");
+            (at, s.unrooted(o).to_bits())
+        });
+        assert_eq!(dropped.get(), 0, "its object is alive");
+        if moves() {
+            assert_ne!(at, after, "the object moved");
+        }
+    }
+
+    /// A host object nothing holds any more: a full collection finds it
+    /// dead and drops the engine's reference to its payload, which ends
+    /// the payload's life. The one finalizer this API has.
+    #[test]
+    fn a_dead_host_objects_data_is_dropped() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        vm.with_handles(|s| {
+            // (Rooted in a scope of its own, so that nothing holds the
+            // object once it ends -- as nothing holds a binding layer's
+            // wrapper once JavaScript has let it go.)
+            s.scope(|t, _| {
+                let o = t.host_object(Probe::new("gone", &dropped));
+                assert_eq!(t.host_data::<Probe>(o).unwrap().name, "gone");
+            });
+            assert_eq!(dropped.get(), 0, "nothing has collected yet");
+            s.run(&js(CHURN)).expect("churn");
+        });
+        assert_eq!(dropped.get(), 1, "dropped by the collection that found it dead");
+    }
+
+    /// A payload the host still holds a clone of outlives the engine's
+    /// drop: what the host keeps is the host's, which is why the data is
+    /// handed over as an `Rc` and never as a borrow.
+    #[test]
+    fn a_payload_the_host_holds_outlives_the_engines_drop() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        let mine = Probe::new("mine", &dropped);
+        vm.with_handles(|s| {
+            s.scope(|t, _| {
+                t.host_object(Rc::clone(&mine));
+            });
+            s.run(&js(CHURN)).expect("churn");
+        });
+        assert_eq!(dropped.get(), 0, "the host holds it");
+        assert_eq!(Rc::strong_count(&mine), 1, "the engine let its own reference go");
+        mine.calls.set(1);
+        drop(mine);
+        assert_eq!(dropped.get(), 1, "dropped where the host dropped it");
+    }
+
+    /// Many host objects, each with its own payload: those whose objects
+    /// die are dropped and those whose objects live are not, under a
+    /// collection at every safepoint.
+    #[test]
+    fn many_host_objects_keep_their_own_data() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        let kept = vm.with_handles(|s| {
+            let mut kept = Vec::new();
+            for i in 0..200 {
+                s.scope(|t, _| {
+                    let o = t.host_object(Probe::new("one of many", &dropped));
+                    if i % 10 == 0 {
+                        kept.push(t.persist(o));
+                    }
+                });
+            }
+            s.run(&js(CHURN)).expect("churn");
+            for g in &kept {
+                let o = s.local(g);
+                assert_eq!(s.host_data::<Probe>(o).expect("its data").name, "one of many");
+            }
+            kept
+        });
+        assert_eq!(dropped.get(), 180, "the 180 whose objects died");
+        drop(kept);
+    }
+
+    /// `the first argument + the count of this function's own calls`:
+    /// one callback, its state in the function it was called as.
+    fn counts(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+        cx.scope(|s| {
+            let f = s.root(call.callee());
+            let arg = s.root(call.arg(0));
+            let d = s.host_data::<Probe>(f).expect("a callback's own data");
+            d.calls.set(d.calls.get() + 1);
+            let n = s.to_number(arg).map_err(|e| s.owned_error(e))?;
+            Ok(Local::from(n + f64::from(d.calls.get())))
+        })
+    }
+
+    /// Two functions of one callback, each with its own state, told
+    /// apart by the function they were called as -- through a hot loop,
+    /// where compiled code makes the calls.
+    #[test]
+    fn a_host_function_finds_its_own_state() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        let (a, b) = (Probe::new("a", &dropped), Probe::new("b", &dropped));
+        vm.with_handles(|s| {
+            let g = s.global_object();
+            for (name, data) in [("a", &a), ("b", &b)] {
+                let f = s.host_function_with(name, 1, counts, Rc::clone(data));
+                let k = s.intern(name);
+                s.set(g, k, f).expect("set");
+            }
+            // (Its own data, read as it was given, before anything runs.)
+            let f = s.run(&js("a")).unwrap();
+            assert_eq!(s.host_data::<Probe>(f).expect("its data").name, "a");
+            let r = s.run(&js("for (var i = 0, t = 0; i < 100000; i++) t += a(0) + b(0) * 2; t")).expect("runs");
+            // (a: 1..100000, b: twice 1..100000.)
+            assert_eq!(s.display(r), "15000150000");
+            // (And reached every other way a function is: the callee the
+            // trampoline reads is the host's function, not what dispatched
+            // to it.)
+            let r = s
+                .run(&js("[a.call(null, 0), a.apply(null, [0]), a.bind(null)(0), Reflect.apply(a, null, [0]),
+                          [0].map(a)[0], ({get x() { return a(0) }}).x].join()"))
+                .expect("runs");
+            assert_eq!(s.display(r), "100001,100002,100003,100004,100005,100006");
+            // (A getter of the host's own, dispatched as an accessor:
+            // the callee is the property's getter, which no call site
+            // named. The case above reaches `a` by an ordinary call
+            // from inside a getter of JavaScript's, which is a different
+            // path.)
+            let c = Probe::new("c", &dropped);
+            let getter = s.host_function_with("own_name", 0, own_name, Rc::clone(&c));
+            let g = s.global_object();
+            let k = s.intern("getter");
+            s.set(g, k, getter).expect("set");
+            let r = s
+                .run(&js("const o = {}; Object.defineProperty(o, 'x', {get: getter});
+                          [o.x, Object.getOwnPropertyDescriptor(o, 'x').get === getter].join()"))
+                .expect("runs");
+            assert_eq!(s.display(r), "c,true", "the accessor's callee is the host's getter");
+            assert_eq!(c.calls.get(), 1, "called once, through the accessor");
+        });
+        assert_eq!(a.calls.get(), 100_006);
+        assert_eq!(b.calls.get(), 100_000);
+        assert_eq!(dropped.get(), 0, "the host holds both");
+    }
+
+    /// A host function's data dies with the function, which needs no
+    /// collection of the data's own: its code is the function's and is
+    /// freed with it.
+    #[test]
+    fn a_host_functions_data_dies_with_it() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        vm.with_handles(|s| {
+            s.scope(|t, _| {
+                let f = t.host_function_with("gone", 0, counts, Probe::new("gone", &dropped));
+                assert_eq!(t.host_data::<Probe>(f).unwrap().name, "gone");
+            });
+            s.run(&js(CHURN)).expect("churn");
+        });
+        assert_eq!(dropped.get(), 1, "freed with the function's code");
+    }
+
+    /// The payload a binding layer actually writes holds a `Global` of
+    /// the callback it was made with, and releases it when it is
+    /// dropped. `Global::drop` writes that slot, so the drop must happen
+    /// where the collection has stopped reading the heap: done where it
+    /// is taken out, the root-slot check (which a concurrent evacuating
+    /// cycle turns on) found the cells of 200 such slots marked with no
+    /// slot reaching them (found by review on 2026-12-15).
+    ///
+    /// It is also the host-data tests' run of the concurrent cycle, the
+    /// path where the marking epoch the boxes are kept by is subtle.
+    #[test]
+    fn a_payload_releasing_a_global_is_dropped_after_the_collection() {
+        struct Holder {
+            /// Released as this is dropped, which writes its slot.
+            _callback: cloison::vm::Global,
+            dropped: Rc<Cell<u32>>,
+        }
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                self.dropped.set(self.dropped.get() + 1);
+            }
+        }
+        // (Both ways round: the root-slot check alone, where the
+        // collection that prunes is the stop-the-world full one that also
+        // checks -- which is what tripped -- and a concurrent evacuating
+        // cycle, the host-data tests' run of the Start/Final path.)
+        for cycles in [false, true] {
+            let mut vm = Vm::new();
+            if cycles {
+                vm.set_gc_evacuate_cycles();
+            } else {
+                vm.set_gc_slots_check();
+            }
+            let dropped = Rc::new(Cell::new(0));
+            let make = js("(function callback() { return 1 })");
+            vm.with_handles(|s| {
+                for _ in 0..200 {
+                    s.scope(|t, _| {
+                        let f = t.run(&make).expect("the callback");
+                        let held = Holder { _callback: t.persist(f), dropped: Rc::clone(&dropped) };
+                        t.host_object(Rc::new(held));
+                    });
+                }
+                s.run(&js(CHURN)).expect("churn");
+            });
+            assert_eq!(dropped.get(), 200, "cycles {cycles}: every payload dropped, and its global released");
+        }
+    }
+
+    /// What this API cannot collect, and a binding layer's commonest
+    /// shape: a payload holding a `Global` of a callback that captures
+    /// the wrapper the payload belongs to -- a DOM node's listener
+    /// closing over the node. The slot a `Global` holds is a root
+    /// whatever else is reachable, so the marking reaches the callback,
+    /// the callback's upvalue reaches the wrapper, the wrapper keeps its
+    /// box, and the box keeps the `Global`: a cycle through two
+    /// languages, which neither collector can see the whole of. Nothing
+    /// here is wrong; it is the limit of untraced host references, and
+    /// collecting such a cycle needs a reference the marking follows only
+    /// when the wrapper is reachable. Found by review on 2026-12-15.
+    #[test]
+    fn a_payloads_global_that_names_its_own_object_is_kept() {
+        struct Holder {
+            callback: std::cell::RefCell<Option<cloison::vm::Global>>,
+            dropped: Rc<Cell<u32>>,
+        }
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                self.dropped.set(self.dropped.get() + 1);
+            }
+        }
+        // (Both: a callback that captures its wrapper, and one that
+        // captures nothing. Only the capture makes the cycle, so only
+        // the first is kept -- which is what tells the two apart.)
+        for captures in [true, false] {
+            let mut vm = Vm::new();
+            let dropped = Rc::new(Cell::new(0));
+            vm.with_handles(|s| {
+                s.scope(|t, _| {
+                    let held =
+                        Rc::new(Holder { callback: std::cell::RefCell::new(None), dropped: Rc::clone(&dropped) });
+                    let o = t.host_object(Rc::clone(&held));
+                    let g = t.global_object();
+                    let k = t.intern("wrapper");
+                    t.set(g, k, o).expect("set");
+                    // (The wrapper goes into the closure and out of the
+                    // global, so the callback's upvalue is the only way
+                    // to it -- and the payload's `Global`, the only way
+                    // to the callback.)
+                    let src = if captures {
+                        "(function () { const w = globalThis.wrapper; delete globalThis.wrapper;
+                                        return function listener() { return w } })()"
+                    } else {
+                        "delete globalThis.wrapper; (function listener() { return 1 })"
+                    };
+                    let f = t.run(&js(src)).expect("the callback");
+                    *held.callback.borrow_mut() = Some(t.persist(f));
+                });
+                s.run(&js(CHURN)).expect("churn");
+                s.run(&js(CHURN)).expect("churn again");
+            });
+            if captures {
+                assert_eq!(dropped.get(), 0, "the cycle through the callback's upvalue keeps it");
+            } else {
+                assert_eq!(dropped.get(), 1, "no cycle: the wrapper died and its payload with it");
+            }
+        }
+    }
+
+    /// A host object carries its methods on a prototype of the host's,
+    /// which is what a binding layer gives its wrappers
+    /// (`HandleScope::set_prototype`).
+    #[test]
+    fn a_host_object_takes_a_prototype_of_the_hosts() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        let shown = vm.with_handles(|s| {
+            let g = s.global_object();
+            // (A prototype of the host's, with one method of the host's
+            // on it, reading the receiver's data and not its own.)
+            let proto = s.run(&js("globalThis.proto = {}")).unwrap();
+            let m = s.host_function("name", 0, name_of);
+            let k = s.intern("name");
+            s.set(proto, k, m).expect("set");
+            let o = s.host_object(Probe::new("node", &dropped));
+            assert!(s.set_prototype(o, proto).expect("set_prototype"), "it took it");
+            let name = s.intern("node");
+            s.set(g, name, o).unwrap();
+            let src = "[node.name(), Object.getPrototypeOf(node) === proto, \
+                       node instanceof Object, typeof node.name].join(' ')";
+            let r = s.run(&js(src)).unwrap();
+            s.string_of(r)
+        });
+        assert_eq!(shown.as_deref(), Some("node true true function"));
+        assert_eq!(dropped.get(), 0, "the object is the global's");
+    }
+
+    /// The name in this function's own data, taking no arguments: what
+    /// a binding layer installs as an accessor, where the callee comes
+    /// from the property and not from a call site.
+    fn own_name(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+        cx.scope(|s| {
+            let f = s.root(call.callee());
+            let d = s.host_data::<Probe>(f).expect("a callback's own data");
+            d.calls.set(d.calls.get() + 1);
+            let l = s.string(d.name).map_err(|e| s.owned_error(e))?;
+            Ok(s.unrooted(l))
+        })
+    }
+
+    /// The name in the receiver's data: what a binding layer's method
+    /// does, reaching the host's thing through the object it was called
+    /// on.
+    fn name_of(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+        cx.scope(|s| {
+            let this = s.root(call.this());
+            let d = s.host_data::<Probe>(this).expect("the receiver's data");
+            let l = s.string(d.name).map_err(|e| s.owned_error(e))?;
+            Ok(s.unrooted(l))
+        })
+    }
+}
+
+/// An operation that refuses its arguments is still an operation: it
+/// ends the life of the `Local`s and of the error before it, as one that
+/// accepts them does. `set_prototype` checked its two outside the
+/// operation at first, so a refusal left both alive and that one
+/// operation answered `Vm::thrown` with the run's error.
+#[test]
+fn a_refused_set_prototype_is_still_an_operation() {
+    let mut vm = Vm::new();
+    let e = vm.run(&js("throw new RangeError('no')")).unwrap_err();
+    assert!(vm.thrown(&e).is_some(), "the error of the last run");
+    let not_an_object = Local::from(1.0);
+    let null = Local::NULL;
+    let refused = not_an_object.set_prototype(&mut vm, null).unwrap_err();
+    assert!(format!("{refused:?}").contains("not an object"), "refused: {refused:?}");
+    assert!(vm.thrown(&e).is_none(), "the refused operation was an operation of this VM's");
+}
+
+/// `HandleScope::set_prototype` on a proxy: its `setPrototypeOf` trap
+/// runs, as every other operation's traps do.
+#[test]
+fn set_prototype_runs_a_proxys_trap() {
+    let mut vm = Vm::new();
+    let (refused, taken, got) = vm.with_handles(|s| {
+        let no = s.run(&js("new Proxy({}, {setPrototypeOf() { return false }})")).unwrap();
+        let yes = s
+            .run(&js("globalThis.taken = null; new Proxy({}, {setPrototypeOf(t, p) { taken = p; return true }})"))
+            .unwrap();
+        let proto = s.run(&js("({marker: 1})")).unwrap();
+        let refused = s.set_prototype(no, proto).expect("a refusing trap is not an error");
+        let taken = s.set_prototype(yes, proto).expect("an accepting trap");
+        let got = s.run(&js("taken && taken.marker")).unwrap();
+        (refused, taken, s.display(got))
+    });
+    assert!(!refused, "the trap refused, so SetPrototypeOf is false");
+    assert!(taken, "the trap accepted");
+    assert_eq!(got, "1", "the trap was called with the prototype");
+}

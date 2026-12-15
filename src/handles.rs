@@ -562,10 +562,130 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// It is a plain function: not a constructor, and of no realm but
     /// this one's. Each call reaches `f` through the function object, so
     /// one callback may stand behind many functions, telling them apart
-    /// by their properties.
+    /// by their properties or by their data
+    /// ([`HandleScope::host_function_with`]).
     pub fn host_function(&mut self, name: &str, nparams: u32, f: crate::cx::HostFn) -> ScopedLocal<'s> {
         let o = self.vm_mut().host_function(name, f, nparams);
         self.root_value(crate::object::object_value(o.ptr()))
+    }
+
+    /// [`HandleScope::host_function`] carrying `data`: the state of a
+    /// callback, which is a bare `fn` and has no environment of its own.
+    /// It reads it back with [`HandleScope::host_data`] of the function
+    /// it was called as ([`crate::cx::HostCall::callee`]), so one
+    /// callback may stand behind many functions that differ only in
+    /// their data.
+    ///
+    /// The data lives as long as the function's code, which a collection
+    /// frees once no object calls it (two collections after the last one
+    /// died, and longer where the JIT holds that code). Its `Drop` runs
+    /// in that collection, under the same rule as a host object's
+    /// payload: see [`HandleScope::host_object`], which also says what a
+    /// clone the host keeps means.
+    pub fn host_function_with<T: 'static>(
+        &mut self,
+        name: &str,
+        nparams: u32,
+        f: crate::cx::HostFn,
+        data: std::rc::Rc<T>,
+    ) -> ScopedLocal<'s> {
+        let o = self.vm_mut().host_function_with(name, f, nparams, Some(data));
+        self.root_value(crate::object::object_value(o.ptr()))
+    }
+
+    /// An object of the host's carrying `data`, rooted in the scope: what
+    /// a binding layer makes to stand for something of its own (see
+    /// [`crate::cx`]).
+    ///
+    /// To JavaScript it is an ordinary object -- `typeof` "object", not
+    /// callable, properties as any other's -- of `Object.prototype`
+    /// until the host gives it one of its own
+    /// ([`HandleScope::set_prototype`], to carry its methods). What it
+    /// has besides is the payload, which only the host can see and only
+    /// through [`HandleScope::host_data`].
+    ///
+    /// The engine drops its reference to the payload when a full
+    /// collection finds the object dead, which runs the payload's `Drop`
+    /// if the host holds no clone of its own: the one finalizer this API
+    /// has. Two things follow. It runs at the next full collection
+    /// rather than when the object dies, which may be much later and may
+    /// be never. And it runs inside that collection, at its end: the
+    /// payload may release a resource, and may drop what it holds of the
+    /// VM's (a [`crate::vm::Global`], say, which is what a binding
+    /// layer's payload usually holds), but must not reach the VM or run
+    /// JavaScript -- and a `Drop` that panics panics in a collection,
+    /// which a release build (`panic = "abort"`) ends the process for.
+    /// See `Vm::prune_host_data` and "Weak references, finalization" in
+    /// `docs/gc.md`. A host with teardown that needs ordering keeps a
+    /// clone and drops it itself.
+    ///
+    /// One shape of payload is never dropped: one holding a
+    /// [`crate::vm::Global`] of a function that captures this object. A
+    /// `Global`'s slot is a root whether or not anything else reaches it,
+    /// so the marking reaches the function, the function's upvalue
+    /// reaches this object, this object keeps its payload, and the
+    /// payload keeps the `Global` -- a cycle through two languages, of
+    /// which neither collector sees the whole. A listener closing over
+    /// the node it is on is exactly that shape, so a binding layer
+    /// should hold such a callback where JavaScript can reach it (a
+    /// property of the wrapper, a table of its own) and keep in the
+    /// payload only what the host owns. Collecting the cycle needs a
+    /// reference the marking follows only when its holder is reachable,
+    /// which this API does not have yet.
+    ///
+    /// ```
+    /// use std::cell::Cell;
+    /// use std::rc::Rc;
+    ///
+    /// struct Counter(Cell<u32>);
+    ///
+    /// let mut vm = cloison::vm::Vm::new();
+    /// let shown = vm.with_handles(|s| {
+    ///     let counter = Rc::new(Counter(Cell::new(0)));
+    ///     let o = s.host_object(Rc::clone(&counter));
+    ///     // (What the host put there, read back through the object.)
+    ///     s.host_data::<Counter>(o).unwrap().0.set(7);
+    ///     assert_eq!(counter.0.get(), 7);
+    ///     // (And an ordinary object to JavaScript.)
+    ///     let g = s.global_object();
+    ///     let name = s.intern("node");
+    ///     s.set(g, name, o).unwrap();
+    ///     let r = s.run(&cloison::js::compile("node.tag = 'div', typeof node + ' ' + node.tag").unwrap()).unwrap();
+    ///     s.string_of(r)
+    /// });
+    /// assert_eq!(shown.as_deref(), Some("object div"));
+    /// ```
+    pub fn host_object<T: 'static>(&mut self, data: std::rc::Rc<T>) -> ScopedLocal<'s> {
+        let o = self.vm_mut().host_object(data);
+        self.root_value(crate::object::object_value(o.ptr()))
+    }
+
+    /// The payload of a host object ([`HandleScope::host_object`]) or a
+    /// host function ([`HandleScope::host_function_with`]), cloned out:
+    /// `None` for any other value, and for a `T` that is not the type it
+    /// was made with.
+    ///
+    /// Cloned, where a borrow would be shorter-lived than it looks:
+    /// nothing borrowed from the VM leaves a scope's method (see
+    /// [`crate::cx`]), and a reference into the payload would be a
+    /// reference across any JavaScript the host runs next -- which may
+    /// be the collection that drops the engine's own reference. With an
+    /// `Rc` what the host holds is the host's; interior mutability
+    /// (`Cell`, `RefCell`) is the host's own business, as in anything
+    /// else an `Rc` holds.
+    pub fn host_data<T: 'static>(&self, o: ScopedLocal<'s>) -> Option<std::rc::Rc<T>> {
+        let v = self.value(o);
+        self.vm().host_data_of(v).cloned()?.downcast::<T>().ok()
+    }
+
+    /// `Reflect.setPrototypeOf(o, proto)`, `proto` an object or null:
+    /// false where the spec's SetPrototypeOf returns false -- `o` not
+    /// extensible, a cycle, an immutable prototype, or a proxy whose
+    /// `setPrototypeOf` trap refuses (see [`crate::vm::Local::set_prototype`]).
+    pub fn set_prototype(&mut self, o: ScopedLocal<'s>, proto: ScopedLocal<'s>) -> ScopedResult<'s, bool> {
+        let (o, proto) = (self.now(o), self.now(proto));
+        let r = o.set_prototype(self.vm_mut(), proto);
+        self.done(r)
     }
 
     /// `o[name]`.

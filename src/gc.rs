@@ -506,6 +506,11 @@ impl Gc {
         }
     }
 
+    /// See `Vm::set_gc_slots_check`.
+    pub(crate) fn set_slots_check(&mut self) {
+        self.slots_check = true;
+    }
+
     /// See `Vm::set_gc_evacuate_cycles`.
     pub(crate) fn set_evacuate_cycles(&mut self) {
         self.cycles = true;
@@ -986,6 +991,17 @@ unsafe fn mark_function_code(p: usize, w: u64) {
                     mark_regexp(re);
                 }
             }
+            // (Its data, which the VM holds in a box this names: set when
+            // the object was made and never replaced, as a function's
+            // code. Null only in the window between the cell and its box
+            // (`Vm::host_object`), where nothing collects and nothing
+            // reaches the cell. See `Vm::prune_host_data`.)
+            Class::Host => {
+                let d: *const crate::cx::HostData = (*o).code.load().cast();
+                if !d.is_null() {
+                    mark_host_data(d);
+                }
+            }
             _ => {}
         }
     }
@@ -996,6 +1012,13 @@ unsafe fn mark_function_code(p: usize, w: u64) {
 #[inline(always)]
 pub(crate) fn mark_regexp(re: *const crate::regexp::Regex) {
     unsafe { (*re).mark.store(code_epoch(), std::sync::atomic::Ordering::Relaxed) }
+}
+
+/// The host's data at `d` found live in the marking under way, by the
+/// host object holding it (see `Vm::prune_host_data`).
+#[inline(always)]
+pub(crate) fn mark_host_data(d: *const crate::cx::HostData) {
+    unsafe { (*d).mark.store(code_epoch(), std::sync::atomic::Ordering::Relaxed) }
 }
 
 /// If the cell at `p` (header word `w`), marked, is an object: its shape
@@ -2678,6 +2701,9 @@ impl Vm {
         }
         let color = if kind == Collection::Full { self.heap.next_color() } else { self.heap.color };
         let full = matches!(kind, Collection::Full | Collection::Final);
+        // The host's data this collection found dead, dropped at the end
+        // of it rather than where it is taken out (see `prune_host_data`).
+        let mut dead_host_data: Vec<Box<crate::cx::HostData>> = Vec::new();
         self.heap.gc.weak_now = self.heap.gc.weak_kept && !(full && crate::jit::compiling());
         let mode = Mode {
             color,
@@ -2766,6 +2792,7 @@ impl Vm {
             if full {
                 let words = self.stack_words(sp, regs);
                 self.prune_regexps(m.mode, &words);
+                dead_host_data = self.prune_host_data();
                 self.prune_symbols(m.mode);
                 let color = m.mode.color;
                 self.prune_strings(|v| !v.is_cell() || *crate::heap::meta(v.to_bits() as usize) & COLOR == color);
@@ -2922,6 +2949,14 @@ impl Vm {
         self.heap.holes = [0; 3];
         let next = self.heap.gc.budget();
         self.heap.collected(next, full);
+        // The host's dead data, now that this collection has done
+        // everything it reads the heap for: its `Drop` may release a
+        // `Global` of the host's, and `Global::drop` writes its slot,
+        // which under `CLOISON_GC_SLOTS` the root-slot check would then
+        // find no slot for (its cells were marked and live one cycle
+        // more). The marker is still paused here, so nothing of the
+        // collector's runs under it either.
+        drop(dead_host_data);
         // Shaded cells are the marker's to trace.
         if self.heap.gc.marking {
             // (Started for the cycle's start: `collect_from`.)
@@ -4794,6 +4829,51 @@ impl Vm {
         let kept: crate::jit::HashSet<*const crate::regexp::Regex> =
             self.regexps.values().map(|re| &**re as *const crate::regexp::Regex).collect();
         self.regexp_literals.retain(|&(p, f), re| live(p) && live(f) && kept.contains(re));
+    }
+
+    /// After a full marking, before anything is freed or moved: take out
+    /// the host's data no live host object names, for the caller to drop
+    /// once the collection is done with the heap. Dropping it ends the
+    /// payload's life if the host holds no clone of its own -- the one
+    /// finalizer the embedding API has (see [`crate::cx`],
+    /// `Vm::host_object`).
+    ///
+    /// Taken out here and dropped there because the payload's `Drop` is
+    /// the host's code: the natural binding-layer payload holds a
+    /// `Global` of a callback and releases it, and `Global::drop` writes
+    /// that slot, which this collection has already marked from. It is
+    /// dropped at the end of `collect_from` instead, past everything
+    /// that reads the heap (found by review on 2026-12-15: 200 such
+    /// payloads tripped `CLOISON_GC_SLOTS`' root-slot check).
+    ///
+    /// The stacks' words are not consulted, where `prune_regexps`
+    /// consults them for a pattern a builtin holds across user code that
+    /// may replace the object's. Nothing holds one of these boxes that
+    /// way: a host object's `code` word is written once and never
+    /// replaced, so an object that is live names its box and marks it,
+    /// and the only pointer the engine takes into a box
+    /// (`Vm::host_data_of`) is cloned out of at once, by its one caller,
+    /// with nothing between that can collect.
+    ///
+    /// A payload's `Drop` still runs inside a collection, where it may
+    /// release a resource and drop what it holds of the VM's, but not
+    /// reach the VM or run JavaScript -- as a finalizer must in every
+    /// engine a host comes from. A host with teardown that needs
+    /// ordering keeps a clone and drops it where it chooses.
+    // (The box is the point: a host object's `code` word holds its
+    // address, so it must stay where it is while the table grows.)
+    #[expect(clippy::vec_box, reason = "each box's address is held by the object whose data it is")]
+    fn prune_host_data(&mut self) -> Vec<Box<crate::cx::HostData>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let from = self.heap.gc.codes_from;
+        // (The table keeps its allocation and its live boxes where they
+        // are: a host whose wrappers all survive, which is the ordinary
+        // case, pays nothing a collection. `collect` ends the borrow of
+        // the table here, so the dead come back owned. The table is
+        // never given back the memory of a host that had many wrappers
+        // and dropped them, which is a word a wrapper and the price of
+        // not moving the live ones.)
+        self.host_data.extract_if(.., |d| d.mark.load(Relaxed) < from).collect()
     }
 
     /// `CLOISON_GC_SLOTS`, after a full collection stopping the world: mark

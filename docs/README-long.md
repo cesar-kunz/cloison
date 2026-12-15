@@ -293,14 +293,34 @@ That is at the next full collection and not when the object dies, so it
 may be much later and may be never; it runs in a collection, so it must
 release a resource and nothing else, not call back into the VM. A host
 with teardown that needs ordering keeps a clone and drops it where it
-chooses. What a payload must not hold is a `Global` of a function that
-captures the payload's own object: the slot roots the function, the
-function captures the object, and the object keeps the payload, so the
-three keep each other for good. Keep such a callback where JavaScript
-can reach it instead. A host function's data lives as long as the function's code,
+chooses. A host function's data lives as long as the function's code,
 which outlives the function object by two collections (and longer where
 the JIT or another object holds that code), so the same rule applies to
 it.
+
+What a payload must not hold is a `Global` of a function that captures
+the payload's own object: the slot roots the function, the function
+captures the object, and the object keeps the payload, so the three keep
+each other for good. Such a reference goes in a slot of the object
+instead. `s.host_object_with_slots(data, n)` gives an object `n` slots
+of its own for values of JavaScript's, read and written with
+`s.host_slot(o, i)` and `s.set_host_slot(o, i, v)` and counted by
+`s.host_slots(o)`; JavaScript sees no property for them. They are the
+host's second kind of reference into the heap: a `Global` is a root,
+kept whatever else reaches it, which is what a reference the host itself
+owns should be, while a slot is traced from the object holding it, kept
+while that object is reachable and dying with it. So the listener closing
+over the very node whose wrapper holds it — the commonest shape a
+binding layer has — is collected when it is in a slot, and kept for good
+when it is a `Global` in the payload.
+
+```rust
+vm.with_handles(|s| {
+    let node = s.host_object_with_slots(Rc::new(Node { tag: "div".into() }), 1);
+    let listener = s.run(&cloison::js::compile("(function () { return 1 })").unwrap()).unwrap();
+    s.set_host_slot(node, 0, listener);
+});
+```
 
 Under the scopes is the raw context (`cloison::cx`), for a host the VM
 calls back into: a `RawCx` is the VM behind an `UnsafeCell`, held as

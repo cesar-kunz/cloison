@@ -145,6 +145,21 @@
 //! ([`host_data`](crate::handles::HandleScope::host_data)), so one
 //! callback may stand behind many functions that differ only in theirs.
 //!
+//! An object the host makes may carry slots of its own too
+//! ([`host_object_with_slots`](crate::handles::HandleScope::host_object_with_slots)),
+//! which hold values of JavaScript's and nothing else: what the host's
+//! thing refers to — a listener, a cached attribute, the wrapper of
+//! another of its things. They are the host's second kind of reference
+//! into the heap, and the difference from a [`crate::vm::Global`] is
+//! which of them survives a cycle. A `Global` is a root: what it names is
+//! kept whatever else reaches it, which is what a reference the host
+//! itself owns should be. A slot is traced from the object holding it, as
+//! a reference from one object to another is: what it names is kept while
+//! that object is reachable, and dies with it. So a listener closing over
+//! the very node whose wrapper holds it — the commonest shape a binding
+//! layer has — is collected when it is in a slot and kept for good when
+//! it is a `Global` in the payload.
+//!
 //! The payload is handed over, and handed back, as an `Rc`, never as a
 //! borrow. That is this module's first rule (nothing borrowed from the
 //! VM leaves a scope's method), and here it also settles when the

@@ -626,12 +626,11 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// reaches this object, this object keeps its payload, and the
     /// payload keeps the `Global` -- a cycle through two languages, of
     /// which neither collector sees the whole. A listener closing over
-    /// the node it is on is exactly that shape, so a binding layer
-    /// should hold such a callback where JavaScript can reach it (a
-    /// property of the wrapper, a table of its own) and keep in the
-    /// payload only what the host owns. Collecting the cycle needs a
-    /// reference the marking follows only when its holder is reachable,
-    /// which this API does not have yet.
+    /// the node it is on is exactly that shape, and a reference that is
+    /// traced rather than rooted is what collects it: keep such a
+    /// callback in a slot of the wrapper
+    /// ([`HandleScope::host_object_with_slots`]) and only what the host
+    /// owns in the payload.
     ///
     /// ```
     /// use std::cell::Cell;
@@ -658,6 +657,71 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     pub fn host_object<T: 'static>(&mut self, data: std::rc::Rc<T>) -> ScopedLocal<'s> {
         let o = self.vm_mut().host_object(data);
         self.root_value(crate::object::object_value(o.ptr()))
+    }
+
+    /// [`HandleScope::host_object`] with `slots` slots of its own for
+    /// JavaScript values: where a binding layer keeps what its wrapper
+    /// refers to -- a listener, a cached attribute, the wrapper of
+    /// another of the host's things.
+    ///
+    /// A slot is the host's second kind of reference, beside
+    /// [`crate::vm::Global`], and the one that can be part of a cycle
+    /// and still die. A `Global`'s slot is a root: what it names is kept
+    /// whatever else reaches it, which is right for a reference the host
+    /// itself owns (a table of its own, a task's). A host object's slot
+    /// is traced from the object instead, as any reference between
+    /// objects is: what it names is kept while that object is
+    /// reachable, and dies with it. So the shape
+    /// [`HandleScope::host_object`] cannot collect -- a listener
+    /// closing over the node it is on -- is collected when the listener
+    /// sits in a slot of that node's wrapper, the marking reaching it
+    /// only through the wrapper.
+    ///
+    /// They are the host's alone: JavaScript sees no property for them,
+    /// and nothing of the engine's reads one. Their number is fixed here
+    /// and read back with [`HandleScope::host_slots`]; each starts
+    /// `undefined`.
+    ///
+    /// ```
+    /// use std::rc::Rc;
+    /// let mut vm = cloison::vm::Vm::new();
+    /// let kept = vm.with_handles(|s| {
+    ///     let o = s.host_object_with_slots(Rc::new("node"), 2);
+    ///     let f = s.run(&cloison::js::compile("(function l() { return 1 })").unwrap()).unwrap();
+    ///     s.set_host_slot(o, 0, f);
+    ///     s.run(&cloison::js::compile("for (var i = 0; i < 1e5; i++) var x = {i};").unwrap()).unwrap();
+    ///     let l = s.host_slot(o, 0);
+    ///     let r = s.call(l, o, &[]).unwrap();
+    ///     s.display(r)
+    /// });
+    /// assert_eq!(kept, "1");
+    /// ```
+    pub fn host_object_with_slots<T: 'static>(&mut self, data: std::rc::Rc<T>, slots: usize) -> ScopedLocal<'s> {
+        let o = self.vm_mut().host_object_with_slots(data, slots);
+        self.root_value(crate::object::object_value(o.ptr()))
+    }
+
+    /// How many slots of its own `o` has
+    /// ([`HandleScope::host_object_with_slots`]): 0 for a host object
+    /// made without any, and for anything else -- so a host asks this
+    /// before it reads one.
+    pub fn host_slots(&self, o: ScopedLocal<'s>) -> usize {
+        self.vm().host_slots(self.value(o))
+    }
+
+    /// Slot `i` of `o`'s ([`HandleScope::host_object_with_slots`]),
+    /// rooted in the scope. Panics unless `o` is a host object with more
+    /// than `i` slots, as indexing does.
+    pub fn host_slot(&mut self, o: ScopedLocal<'s>, i: usize) -> ScopedLocal<'s> {
+        let v = self.vm().host_slot(self.value(o), i);
+        self.root_value(v)
+    }
+
+    /// Slot `i` of `o`'s set to `v` ([`HandleScope::host_slot`]). Panics
+    /// under the same conditions.
+    pub fn set_host_slot(&mut self, o: ScopedLocal<'s>, i: usize, v: ScopedLocal<'s>) {
+        let (o, v) = (self.value(o), self.value(v));
+        self.vm_mut().set_host_slot(o, i, v);
     }
 
     /// The payload of a host object ([`HandleScope::host_object`]) or a

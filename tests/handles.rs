@@ -1893,6 +1893,10 @@ mod host_data {
     /// when the wrapper is reachable. Found by review on 2026-12-15.
     #[test]
     fn a_payloads_global_that_names_its_own_object_is_kept() {
+        /// The callback, over the wrapper the global names, which it
+        /// takes out of the global as it goes.
+        const CAPTURING: &str = "(function () { const w = globalThis.wrapper; delete globalThis.wrapper;
+                                                return function listener() { return w } })()";
         struct Holder {
             callback: std::cell::RefCell<Option<cloison::vm::Global>>,
             dropped: Rc<Cell<u32>>,
@@ -1921,14 +1925,21 @@ mod host_data {
                     // to it -- and the payload's `Global`, the only way
                     // to the callback.)
                     let src = if captures {
-                        "(function () { const w = globalThis.wrapper; delete globalThis.wrapper;
-                                        return function listener() { return w } })()"
+                        CAPTURING
                     } else {
                         "delete globalThis.wrapper; (function listener() { return 1 })"
                     };
                     let f = t.run(&js(src)).expect("the callback");
                     *held.callback.borrow_mut() = Some(t.persist(f));
                 });
+                // The capturing source again, over the registers the
+                // first run left: a frame's registers outlive its return
+                // and are scanned as roots, so the `w` one of them still
+                // held would keep the wrapper alive whatever the
+                // `Global` did. Cleared, what is left is the cycle (see
+                // `host_slots::a_listener_in_a_slot_dies_with_its_wrapper`,
+                // which collects the same shape through a slot).
+                s.run(&js(CAPTURING)).expect("the registers again");
                 s.run(&js(CHURN)).expect("churn");
                 s.run(&js(CHURN)).expect("churn again");
             });
@@ -2030,4 +2041,405 @@ fn set_prototype_runs_a_proxys_trap() {
     assert!(!refused, "the trap refused, so SetPrototypeOf is false");
     assert!(taken, "the trap accepted");
     assert_eq!(got, "1", "the trap was called with the prototype");
+}
+
+/// The slots of a host object's that hold JavaScript values: the host's
+/// traced reference, beside the root a `Global` is
+/// (`HandleScope::host_object_with_slots`, `host_slot`, `set_host_slot`).
+mod host_slots {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A payload that says when it is dropped.
+    struct Probe {
+        name: &'static str,
+        dropped: Rc<Cell<u32>>,
+    }
+
+    impl Probe {
+        fn new(name: &'static str, dropped: &Rc<Cell<u32>>) -> Rc<Probe> {
+            Rc::new(Probe { name, dropped: Rc::clone(dropped) })
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.dropped.set(self.dropped.get() + 1);
+        }
+    }
+
+    /// What a slot names is kept while the object holding it is, and no
+    /// longer: an inner wrapper nothing else names at all -- its scope
+    /// ended, no property holds it, no `Global` -- survives two full
+    /// collections and comes back out of the slot as itself; the slot
+    /// cleared, the next collection takes it, while the wrapper that held
+    /// it lives on. Nothing of JavaScript's ever named the inner wrapper,
+    /// so the slot is all there was.
+    #[test]
+    fn a_slot_keeps_what_nothing_else_names() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        let name = vm.with_handles(|s| {
+            let o = s.host_object_with_slots(Probe::new("outer", &dropped), 2);
+            let g = s.global_object();
+            let k = s.intern("wrapper");
+            s.set(g, k, o).expect("set");
+            // (Made and put in the slot in a scope of its own, which ends
+            // here: after it the slot is the only reference to it.)
+            s.scope(|t, lift| {
+                let inner = t.host_object(Probe::new("inner", &dropped));
+                t.set_host_slot(lift.lift(o), 0, inner);
+            });
+            s.run(&js(CHURN)).expect("churn");
+            s.run(&js(CHURN)).expect("churn again");
+            assert_eq!(dropped.get(), 0, "the slot keeps the inner wrapper, which nothing else names");
+            // (Read back in a scope of its own, which ends: a root of
+            // this one's would be another way to it.)
+            let name = s.scope(|t, lift| {
+                let back = t.host_slot(lift.lift(o), 0);
+                t.host_data::<Probe>(back).expect("the inner wrapper's payload").name
+            });
+            // (Cleared: the slot was the only way to it.)
+            let nothing = s.root(Local::UNDEFINED);
+            s.set_host_slot(o, 0, nothing);
+            s.run(&js(CHURN)).expect("churn once cleared");
+            s.run(&js(CHURN)).expect("churn once cleared again");
+            assert_eq!(dropped.get(), 1, "the inner wrapper died with the slot that named it");
+            name
+        });
+        assert_eq!(name, "inner", "the slot gave back the object it was set to");
+        drop(vm);
+        assert_eq!(dropped.get(), 2, "and the outer wrapper with its VM");
+    }
+
+    /// Two wrappers naming each other through their slots, and nothing
+    /// else naming either: the cycle dies whole. A slot is traced from
+    /// the object that holds it and is no root of its own, which is the
+    /// whole difference from a `Global` -- two `Global`s in this shape
+    /// keep each other for good, since each slot is a root whatever
+    /// reaches it. Nothing of JavaScript's is in this at all: the cycle
+    /// is of the host's references only.
+    #[test]
+    fn a_cycle_of_slots_dies_whole() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        vm.with_handles(|s| {
+            s.scope(|t, _| {
+                let a = t.host_object_with_slots(Probe::new("a", &dropped), 1);
+                let b = t.host_object_with_slots(Probe::new("b", &dropped), 1);
+                t.set_host_slot(a, 0, b);
+                t.set_host_slot(b, 0, a);
+            });
+            s.run(&js(CHURN)).expect("churn");
+            s.run(&js(CHURN)).expect("churn again");
+        });
+        assert_eq!(dropped.get(), 2, "both payloads dropped: nothing outside the cycle named either");
+    }
+
+    /// The shape untraced host references cannot collect, collected: a
+    /// listener closing over the wrapper it is a slot of -- a DOM node's
+    /// event listener, a binding layer's commonest shape. The marking
+    /// reaches the listener only through the wrapper, and the wrapper
+    /// only through the listener's upvalue, so the pair is dead as a
+    /// whole and dies as a whole. With a `Global` for the listener
+    /// instead of a slot the same pair is kept for good
+    /// (`host_data::a_payloads_global_that_names_its_own_object_is_kept`).
+    #[test]
+    fn a_listener_in_a_slot_dies_with_its_wrapper() {
+        /// The listener, over the wrapper the global names, which it
+        /// takes out of the global as it goes.
+        const LISTENER: &str = "(function () { const w = globalThis.wrapper; delete globalThis.wrapper;
+                                               return function listener() { return w } })()";
+        // (Both: a listener that captures its wrapper, and one that
+        // captures nothing. The capture is what made the cycle, and
+        // neither is kept now.)
+        for captures in [true, false] {
+            let mut vm = Vm::new();
+            let dropped = Rc::new(Cell::new(0));
+            vm.with_handles(|s| {
+                s.scope(|t, _| {
+                    let o = t.host_object_with_slots(Probe::new("node", &dropped), 1);
+                    let g = t.global_object();
+                    let k = t.intern("wrapper");
+                    t.set(g, k, o).expect("set");
+                    // (The wrapper goes into the closure and out of the
+                    // global, so the listener's upvalue is the only way
+                    // to it -- and the wrapper's slot, the only way to
+                    // the listener.)
+                    let src = if captures {
+                        LISTENER
+                    } else {
+                        "delete globalThis.wrapper; (function listener() { return 1 })"
+                    };
+                    let f = t.run(&js(src)).expect("the listener");
+                    t.set_host_slot(o, 0, f);
+                });
+                // The same source again, over the registers the first run
+                // left: a frame's registers outlive its return (the next
+                // run's frames reuse them) and are scanned as roots, so
+                // the `w` the capturing run left in one would keep the
+                // wrapper alive whatever the slots did -- which is what
+                // this run clears, and what makes the two cases
+                // comparable.
+                s.run(&js(LISTENER)).expect("the registers again");
+                s.run(&js(CHURN)).expect("churn");
+                s.run(&js(CHURN)).expect("churn again");
+            });
+            assert_eq!(dropped.get(), 1, "captures {captures}: the wrapper died, and its listener with it");
+        }
+    }
+
+    /// A slot is a slot of a cell, so an evacuation moves what it names
+    /// and rewrites the slot: the object's address read through the slot
+    /// before and after, under each way of evacuating (as
+    /// `a_scoped_local_follows_its_object_as_it_moves`). Read in a scope
+    /// of its own each time, and not kept in this one: a scope's handles
+    /// are rewritable root slots, which a collection updates as it moves
+    /// what they name (`Vm::each_root_slot`), so one would not stop the
+    /// move -- it would be a second way to the object, and the slot would
+    /// no longer be the only thing holding it.
+    #[test]
+    fn a_slot_is_rewritten_by_an_evacuation() {
+        for cycles in [false, true] {
+            let mut vm = Vm::new();
+            if cycles {
+                vm.set_gc_evacuate_cycles();
+            } else {
+                vm.set_gc_evacuate_all();
+            }
+            let dropped = Rc::new(Cell::new(0));
+            let got = vm.with_handles(|s| {
+                let o = s.host_object_with_slots(Probe::new("outer", &dropped), 1);
+                let g = s.global_object();
+                let k = s.intern("wrapper");
+                s.set(g, k, o).expect("set");
+                // (An object of JavaScript's, which the slot alone holds
+                // once its scope has ended.)
+                s.scope(|t, lift| {
+                    let v = t.run(&js("({mark: 'kept'})")).expect("the object");
+                    t.set_host_slot(lift.lift(o), 0, v);
+                });
+                let at = address_in_slot(s, o);
+                for _ in 0..3 {
+                    s.run(&js(CHURN)).expect("churn");
+                }
+                if moves() {
+                    assert_ne!(address_in_slot(s, o), at, "cycles {cycles}: the slot's object never moved");
+                }
+                // (And it is that object still, read where it went.)
+                let back = s.host_slot(o, 0);
+                let mark = s.intern("mark");
+                let r = s.get(back, mark).expect("its property, where it went");
+                s.string_of(r)
+            });
+            assert_eq!(got.as_deref(), Some("kept"), "cycles {cycles}: read through the slot after the collections");
+            vm.verify_heap();
+        }
+    }
+
+    /// A young object stored in the slot of a wrapper that is already old
+    /// survives the next minor collection. The store takes the card
+    /// barrier every slot store takes (`heap::store`), so a collection
+    /// that traces an old cell only where a card names it still finds
+    /// what the slot names; without it the buffer is never scanned, the
+    /// object is unreachable and the slot is left naming freed space.
+    /// `a_slot_keeps_what_nothing_else_names` cannot reach that case: the
+    /// wrapper and what it holds are both young there, and a minor
+    /// collection traces young cells whatever the cards say.
+    ///
+    /// (Under `CLOISON_GC_FULL` every collection is a full one, which
+    /// traces from the roots and needs no card, so there the test passes
+    /// without exercising the barrier.)
+    #[test]
+    fn a_young_object_in_an_old_slot_survives_a_minor_collection() {
+        /// The object the slot is to hold, run twice: once for the slot,
+        /// once over the registers the first run left.
+        const YOUNG: &str = "({mark: 'young'})";
+        let mut vm = Vm::new();
+        // (Collecting often, checking references and poisoning what it
+        // frees: a slot left naming a freed cell then reads as poison
+        // rather than as the bytes that happen to be left there, which is
+        // what makes this test see the barrier's absence at all.)
+        vm.set_gc_verify(1 << 20);
+        let dropped = Rc::new(Cell::new(0));
+        let got = vm.with_handles(|s| {
+            let o = s.host_object_with_slots(Probe::new("outer", &dropped), 1);
+            let g = s.global_object();
+            let k = s.intern("wrapper");
+            s.set(g, k, o).expect("set");
+            // (Both the wrapper and its slots old: a full collection
+            // makes every survivor old, and the global names it.)
+            s.run(&js(CHURN)).expect("churn");
+            // (Young, stored into the old wrapper's slot: this scope
+            // ends, and the same source runs again over the registers
+            // that run left naming it, so the slot is the only way to
+            // it -- a frame's registers outlive its return and are
+            // scanned as roots, which would keep it alive whatever the
+            // barrier did.)
+            s.scope(|t, lift| {
+                let v = t.run(&js(YOUNG)).expect("the object");
+                t.set_host_slot(lift.lift(o), 0, v);
+            });
+            s.run(&js(YOUNG)).expect("the registers again");
+            // (Allocation and no collection of the whole heap: the minor
+            // ones a budget's worth of cells brings on. Then as much
+            // again, to put cells where a minor collection would have
+            // freed this one -- so that a slot naming freed space does
+            // not read as though nothing had happened.)
+            for _ in 0..4 {
+                s.run(&js("for (var i = 0; i < 2e5; i++) var x = {i: [i]};")).expect("minor collections");
+            }
+            let back = s.host_slot(o, 0);
+            let mark = s.intern("mark");
+            let r = s.get(back, mark).expect("its property");
+            s.string_of(r)
+        });
+        assert_eq!(got.as_deref(), Some("young"), "the young object in an old slot survived");
+        vm.verify_heap();
+    }
+
+    /// How many slots an object has, and nothing of them showing to
+    /// JavaScript: no property, no key, no own symbol.
+    #[test]
+    fn slots_count_and_show_nothing_to_javascript() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        let shown = vm.with_handles(|s| {
+            let o = s.host_object_with_slots(Probe::new("node", &dropped), 3);
+            assert_eq!(s.host_slots(o), 3, "the slots it was made with");
+            // (Anything else has none, so a host asks before it reads.)
+            let plain = s.host_object(Probe::new("plain", &dropped));
+            assert_eq!(s.host_slots(plain), 0, "a host object made without slots");
+            let js_object = s.run(&js("({})")).expect("an object");
+            assert_eq!(s.host_slots(js_object), 0, "an object of JavaScript's");
+            let n = s.root(Local::from(1.0));
+            assert_eq!(s.host_slots(n), 0, "a number");
+            // (A value in every slot, which JavaScript must not see.)
+            let f = s.run(&js("(function l() { return 1 })")).expect("a function");
+            for i in 0..3 {
+                s.set_host_slot(o, i, f);
+            }
+            let g = s.global_object();
+            let k = s.intern("node");
+            s.set(g, k, o).expect("set");
+            let src = "[Object.keys(node).length, Object.getOwnPropertyNames(node).length, \
+                       Object.getOwnPropertySymbols(node).length, JSON.stringify(node), \
+                       (node.tag = 'set', Object.keys(node).join())].join(' ')";
+            let r = s.run(&js(src)).expect("the script");
+            s.string_of(r)
+        });
+        assert_eq!(shown.as_deref(), Some("0 0 0 {} tag"));
+    }
+
+    /// The slots are distinct places: each starts `undefined`, each keeps
+    /// what it was given across collections while the others keep theirs,
+    /// and clearing one leaves the rest. An implementation that read or
+    /// wrote slot 0 whatever the index would pass every other test here,
+    /// since they use one slot or give every slot the same value.
+    #[test]
+    fn the_slots_are_independent_places() {
+        /// What slot `i` of `o`'s names, as a string, read in a scope of
+        /// its own so the reading roots nothing afterwards.
+        fn mark_in<'s>(
+            s: &mut cloison::handles::HandleScope<'_, 's>,
+            o: cloison::handles::ScopedLocal<'s>,
+            i: usize,
+        ) -> String {
+            s.scope(|t, lift| {
+                let at = t.host_slot(lift.lift(o), i);
+                let shown = t.display(at);
+                if shown == "undefined" {
+                    return shown;
+                }
+                let mark = t.intern("mark");
+                let v = t.get(at, mark).expect("the object's mark");
+                t.display(v)
+            })
+        }
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        vm.with_handles(|s| {
+            let o = s.host_object_with_slots(Probe::new("node", &dropped), 3);
+            let g = s.global_object();
+            let k = s.intern("wrapper");
+            s.set(g, k, o).expect("set");
+            // (Every slot starts `undefined`: the buffer is made so.)
+            for i in 0..3 {
+                assert_eq!(mark_in(s, o, i), "undefined", "slot {i} before anything was put in it");
+            }
+            // (A distinct object for each, held by its slot alone once
+            // the scope that made it has ended.)
+            for i in 0..3 {
+                s.scope(|t, lift| {
+                    let src = format!("({{mark: 'v{i}'}})");
+                    let v = t.run(&js(&src)).expect("the object");
+                    t.set_host_slot(lift.lift(o), i, v);
+                });
+            }
+            s.run(&js(CHURN)).expect("churn");
+            s.run(&js(CHURN)).expect("churn again");
+            for i in 0..3 {
+                assert_eq!(mark_in(s, o, i), format!("v{i}"), "slot {i} after the collections");
+            }
+            // (One cleared, the others untouched.)
+            let nothing = s.root(Local::UNDEFINED);
+            s.set_host_slot(o, 1, nothing);
+            s.run(&js(CHURN)).expect("churn once cleared");
+            assert_eq!(mark_in(s, o, 0), "v0", "slot 0 after slot 1 was cleared");
+            assert_eq!(mark_in(s, o, 1), "undefined", "the slot that was cleared");
+            assert_eq!(mark_in(s, o, 2), "v2", "slot 2 after slot 1 was cleared");
+        });
+        vm.verify_heap();
+    }
+
+    /// A slot past the ones an object has is a programming error of the
+    /// host's, and says so, as indexing does -- reading it and writing
+    /// it, and on an object that has none at all.
+    #[test]
+    fn a_slot_past_the_end_panics() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        vm.with_handles(|s| {
+            let o = s.host_object_with_slots(Probe::new("node", &dropped), 1);
+            let plain = s.host_object(Probe::new("plain", &dropped));
+            let one = s.root(Local::from(1.0));
+            assert!(catch_unwind(AssertUnwindSafe(|| read(s, o, 1))).is_err(), "read past the end");
+            assert!(catch_unwind(AssertUnwindSafe(|| read(s, plain, 0))).is_err(), "read of one with none");
+            assert!(catch_unwind(AssertUnwindSafe(|| write(s, o, 1, one))).is_err(), "write past the end");
+            // (The slot it does have still works.)
+            s.set_host_slot(o, 0, one);
+            let at = s.host_slot(o, 0);
+            assert_eq!(s.display(at), "1");
+        });
+    }
+
+    /// Where the object in slot 0 of `o`'s is, read in a scope of its
+    /// own so that nothing of the caller's roots it afterwards.
+    fn address_in_slot<'s>(s: &mut cloison::handles::HandleScope<'_, 's>, o: cloison::handles::ScopedLocal<'s>) -> u64 {
+        s.scope(|t, lift| {
+            let at = t.host_slot(lift.lift(o), 0);
+            t.unrooted(at).to_bits()
+        })
+    }
+
+    /// `s.host_slot(o, i)`, for a closure that catches its panic (the
+    /// scope is borrowed mutably, so each takes it in turn).
+    fn read<'s>(
+        s: &mut cloison::handles::HandleScope<'_, 's>,
+        o: cloison::handles::ScopedLocal<'s>,
+        i: usize,
+    ) -> cloison::handles::ScopedLocal<'s> {
+        s.host_slot(o, i)
+    }
+
+    /// `s.set_host_slot(o, i, v)`, as [`read`].
+    fn write<'s>(
+        s: &mut cloison::handles::HandleScope<'_, 's>,
+        o: cloison::handles::ScopedLocal<'s>,
+        i: usize,
+        v: cloison::handles::ScopedLocal<'s>,
+    ) {
+        s.set_host_slot(o, i, v);
+    }
 }

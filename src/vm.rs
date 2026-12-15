@@ -8319,17 +8319,41 @@ impl Vm {
     /// JavaScript, of this realm's `Object.prototype`, whose `code` word
     /// names the box this VM keeps the host's payload in (see
     /// [`crate::cx`], `Class::Host`).
-    #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
     pub(crate) fn host_object(&mut self, data: std::rc::Rc<dyn std::any::Any>) -> Obj {
-        // The cell first, and the box after it: allocating may collect,
-        // and a full collection prunes the boxes nothing names -- which
-        // this one's object would not be yet. Nothing between the two
-        // allocates, so nothing collects with the cell's `code` word
-        // still zero and nothing frees the cell, which no root holds
-        // until the caller roots it (as `intl::install`'s "only calls
-        // that don't collect follow").
+        self.host_object_with_slots(data, 0)
+    }
+
+    /// [`Vm::host_object`] with `slots` slots of its own for JavaScript
+    /// values, which only the host can see ([`Vm::host_slot`]): a buffer
+    /// of values its `aux` word names, as a promise's state, traced from
+    /// the object and no root of its own (`gc::trace_with`'s
+    /// `Class::Host`). So a value a slot names lives while the object
+    /// does and dies with it, where a [`Global`]'s is kept whatever
+    /// reaches it: the two kinds of reference a host holds, a root it
+    /// owns and an edge its object owns.
+    #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
+    pub(crate) fn host_object_with_slots(&mut self, data: std::rc::Rc<dyn std::any::Any>, slots: usize) -> Obj {
+        // The cell first, its slots next, the box last. Nothing between
+        // them but allocation, which asks for a collection and never
+        // makes one (`Heap::alloc_slow` sets `requested`, which the next
+        // safepoint honours), so none runs here: a marking never sees
+        // the cell's words still zero, no full collection prunes the box
+        // for want of an object naming it, and the cell -- which no root
+        // holds until the caller roots it -- is neither freed nor moved
+        // (as `promise::new_promise`'s "only calls that don't collect
+        // follow").
         let op = object_value(self.object_prototype);
         let o = self.new_object_with(Class::Host, op, 4);
+        if slots > 0 {
+            // Its slots, all `undefined`: a cell of its own, which the
+            // object's `aux` word names and the marking traces from the
+            // object (`gc::trace_with`).
+            let st = self.heap.alloc_values(slots);
+            // SAFETY: a host object this made, young, which the marker
+            // skips; the word is never written again (`gc::trace_with`
+            // reads it where it traces a promise's state).
+            unsafe { *crate::object::Object::host_slots(o.ptr()) = st };
+        }
         // (Boxed and kept by the VM: the object holds its address, which
         // must not move as the table grows, and the collector frees it.
         // Made as found live in the marking under way: belt and braces,
@@ -8344,6 +8368,48 @@ impl Vm {
         // never written again (`gc::mark_host_data` reads it Relaxed).
         unsafe { (*o.ptr()).code.init(at.cast::<Code>()) };
         o
+    }
+
+    /// The slots of `v`'s the host keeps JavaScript values in
+    /// ([`Vm::host_object_with_slots`]): the payload of their buffer and
+    /// how many, and `None` for a host object made without any and for
+    /// any other value.
+    fn host_slots_of(&self, v: Value) -> Option<(*mut Value, usize)> {
+        if !crate::props::is_object(v) || Obj::of(v).class() != Class::Host {
+            return None;
+        }
+        // SAFETY: a host object, whose `aux` word holds the payload of
+        // its slots' buffer or null, written when it was made.
+        let st = unsafe { *crate::object::Object::host_slots(Obj::of(v).ptr()) };
+        Some((st, crate::raw::values_cap(st)?))
+    }
+
+    /// How many slots of its own `v` has for the host's JavaScript
+    /// values ([`Vm::host_object_with_slots`]): 0 for anything else.
+    pub(crate) fn host_slots(&self, v: Value) -> usize {
+        self.host_slots_of(v).map_or(0, |(_, n)| n)
+    }
+
+    /// Slot `i` of `v`'s ([`Vm::host_object_with_slots`]). Panics unless
+    /// `v` is a host object with more than `i` slots, as indexing does:
+    /// a host asks how many it gave with [`Vm::host_slots`].
+    pub(crate) fn host_slot(&self, v: Value, i: usize) -> Value {
+        let (st, n) = self.host_slots_of(v).unwrap_or((std::ptr::null_mut(), 0));
+        assert!(i < n, "a host object's slot {i} of {n}");
+        // SAFETY: `i` is within the buffer, whose values this VM owns.
+        unsafe { *st.add(i) }
+    }
+
+    /// Slot `i` of `v`'s set to `x` ([`Vm::host_slot`]): a slot store as
+    /// any other, with the barriers a cell's slot takes.
+    pub(crate) fn set_host_slot(&mut self, v: Value, i: usize, x: Value) {
+        self.check_own(v, "Vm::set_host_slot");
+        self.check_own(x, "Vm::set_host_slot");
+        let (st, n) = self.host_slots_of(v).unwrap_or((std::ptr::null_mut(), 0));
+        assert!(i < n, "a host object's slot {i} of {n}");
+        // SAFETY: `i` is within the buffer, whose header word is the one
+        // before its values (`Heap::alloc_values`, as `promise::put_cell`).
+        unsafe { crate::heap::store(st.cast::<u8>().sub(8), st.add(i), x) };
     }
 
     /// The data the host put on `o`: a host object's

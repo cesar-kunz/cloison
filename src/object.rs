@@ -463,6 +463,23 @@ impl Object {
         }
     }
 
+    /// The address of a host object's `aux` word, which holds the slots
+    /// the host keeps JavaScript values in: the payload of a buffer of
+    /// values (`Heap::alloc_values`, as a promise's state), or null for
+    /// an object made without any. Written once, when the object is
+    /// made (`Vm::host_object_with_slots`), and read by the marker
+    /// thread (`gc::trace_with`'s `Class::Host`): nothing replaces it.
+    ///
+    /// # Safety
+    /// `this` must be a host object.
+    #[inline(always)]
+    pub unsafe fn host_slots(this: *mut Object) -> *mut *mut Value {
+        unsafe {
+            debug_assert_eq!((*this).class, crate::layout::Class::Host);
+            this.cast::<u8>().add(HEADER_BYTES + 8).cast()
+        }
+    }
+
     /// The words of units after a string's `code` (see `heap::cell_size`):
     /// a flat one's, in `code`'s low half; a cons string's (`elems` null),
     /// whose `code` is its right half, none.

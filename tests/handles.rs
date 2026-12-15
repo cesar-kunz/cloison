@@ -1120,4 +1120,33 @@ mod host_functions {
         let message = e.downcast_ref::<String>().map(String::as_str).unwrap_or_default();
         assert!(message.contains("kept past its VM's next run or operation"), "{message}");
     }
+
+    /// The promise jobs a nested run queues, and those waiting from
+    /// before it, run when the outermost run ends, not under the
+    /// callback: a job is a checkpoint of JavaScript having finished,
+    /// and jobs run from the VM stack's base, which a suspended run's
+    /// frames are in (found by review on 2026-12-15: a crash, and
+    /// before that the wrong order).
+    #[test]
+    fn a_nested_runs_jobs_wait_for_the_outer_run() {
+        fn nested(cx: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                s.run(&js("1 + 1")).map_err(|e| s.owned_error(e))?;
+                Ok(Local::UNDEFINED)
+            })
+        }
+        let mut vm = Vm::new();
+        let out = vm.with_handles(|s| {
+            let f = s.host_function("nested", 0, nested);
+            let g = s.global_object();
+            let name = s.intern("nested");
+            s.set(g, name, f).unwrap();
+            s.run(&js("var log = []; Promise.resolve().then(function () { log.push('microtask') }); \
+                 log.push('before'); nested(); log.push('after');"))
+                .unwrap();
+            let r = s.run(&js("log.join(',')")).unwrap();
+            s.string_of(r)
+        });
+        assert_eq!(out.as_deref(), Some("before,after,microtask"));
+    }
 }

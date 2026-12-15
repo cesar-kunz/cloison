@@ -11013,9 +11013,37 @@ fn stale_local(what: &str) -> ! {
 /// The next of the numbers VMs tag their [`Local`]s with (`Globals::stamp`):
 /// each given once in the process, to one VM, so that one compare tells
 /// both the VM and the moment. (Not 0, a primitive's. 2^64 don't run out.)
+///
+/// Taken a block at a time, one atomic to a block, and handed out from
+/// the thread's block: VMs on other threads neither wait for it nor share
+/// its cache line, and the numbers are still each given once, since no
+/// two threads hold the same block. One global counter cost 5 ns a host
+/// call on this 96-core host when four threads each drove a VM of their
+/// own through a loop of them, and 14 ns at sixteen -- found by review on
+/// 2026-12-15, which asked what the stamp a callback's return now moves
+/// would cost there.
 fn next_stamp() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    /// Numbers a thread takes at once (its last is `BLOCK - 1` more than
+    /// its first). A thread that stamps 100 million times a second takes
+    /// a block every half a millisecond.
+    const BLOCK: u64 = 1 << 16;
+    thread_local! {
+        /// The next number this thread hands out, and the end of its
+        /// block: equal when it has none left.
+        static NEXT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    NEXT.with(|c| {
+        let (n, end) = c.get();
+        if n != end {
+            c.set((n + 1, end));
+            return n;
+        }
+        // (From 1, so that no block starts at 0.)
+        static BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let first = BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * BLOCK;
+        c.set((first + 1, first + BLOCK));
+        first
+    })
 }
 
 /// `String(v)` for the values that exist so far, of `vm`'s, without

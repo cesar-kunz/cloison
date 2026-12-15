@@ -726,6 +726,34 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         Error(message, None, 0)
     }
 
+    /// `e` as an [`Error`] that outlives the scope, keeping the value it
+    /// threw: what a host function returns to pass on the exception the
+    /// JavaScript it called threw, which the script then catches as the
+    /// very object it threw (`catch (x) { x === thrown }`).
+    /// [`owned_error`](HandleScope::owned_error) keeps the text instead,
+    /// for a host that wants a diagnostic and no value.
+    ///
+    /// Identity is what makes a thrown value worth passing on: a DOM
+    /// exception, a value a script threw through a binding, anything a
+    /// `catch` compares or reads properties of. The message is the
+    /// error's own, taken without running JavaScript, so this moves no
+    /// stamp.
+    ///
+    /// The value is read back from the slot that roots it and vouched
+    /// for as this VM's (`Vm::host_rethrow`), which is what lets a
+    /// callback's error carry a cell at all. An operation of the host's
+    /// after this takes that back, so a callback does this as the last
+    /// thing it does with the error.
+    pub fn rethrow(&mut self, e: ScopedError<'s>) -> Error {
+        match e.thrown {
+            Some(t) => {
+                let v = self.value(t);
+                self.vm_mut().host_rethrow(e.error.0, v)
+            }
+            None => Error(e.error.0, None, 0),
+        }
+    }
+
     /// `f` given a scope open in this one, whose values are dropped as it
     /// returns or unwinds (for a loop that makes many: the roots of each
     /// round go with it), and `lift` for this one's values there.

@@ -1149,4 +1149,54 @@ mod host_functions {
         });
         assert_eq!(out.as_deref(), Some("before,after,microtask"));
     }
+
+    /// What a callback passes on with `rethrow` is the object JavaScript
+    /// threw, not a copy of its message: a `catch` sees the very value
+    /// (asked for by review on 2026-12-15, for the DOM exceptions an
+    /// embedding's bindings pass through). `owned_error` keeps the text
+    /// instead, which is what it is for.
+    #[test]
+    fn a_callback_rethrows_the_value_javascript_threw() {
+        fn relay(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                let f = s.root(call.arg(0));
+                let undefined = s.root(Local::UNDEFINED);
+                match s.call(f, undefined, &[]) {
+                    Ok(v) => Ok(s.unrooted(v)),
+                    Err(e) => Err(s.rethrow(e)),
+                }
+            })
+        }
+        fn relay_owned(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                let f = s.root(call.arg(0));
+                let undefined = s.root(Local::UNDEFINED);
+                match s.call(f, undefined, &[]) {
+                    Ok(v) => Ok(s.unrooted(v)),
+                    Err(e) => Err(s.owned_error(e)),
+                }
+            })
+        }
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        let out = vm.with_handles(|s| {
+            let g = s.global_object();
+            let f = s.host_function("relay", 1, relay);
+            let a = s.intern("relay");
+            s.set(g, a, f).unwrap();
+            let f = s.host_function("relayOwned", 1, relay_owned);
+            let b = s.intern("relayOwned");
+            s.set(g, b, f).unwrap();
+            // (The callback collects and moves the value it then throws.)
+            let r = s
+                .run(&js("var sentinel = {reason: 42}; var out = []; \
+                     try { relay(function () { for (var i = 0; i < 2e4; i++) var junk = {i: [i]}; throw sentinel }) } \
+                     catch (e) { out.push(e === sentinel ? 'same' : 'lost: ' + e) } \
+                     try { relayOwned(function () { throw sentinel }) } catch (e) { out.push(typeof e) } \
+                     out.join(' | ')"))
+                .unwrap();
+            s.string_of(r)
+        });
+        assert_eq!(out.as_deref(), Some("same | string"));
+    }
 }

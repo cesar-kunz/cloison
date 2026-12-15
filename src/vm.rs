@@ -4550,6 +4550,21 @@ impl Vm {
         }
     }
 
+    /// An [`Error`] for a host callback to return, throwing `v` again:
+    /// vouched for as the error this VM handed the host, so that the
+    /// trampoline keeps the value instead of dropping it (see
+    /// [`Vm::host_thrown_error`]). `v` comes from a root of the host's
+    /// scope, so it is live and where the collector last put it.
+    ///
+    /// An operation of the host's takes the vouching back
+    /// ([`Vm::host_enter`] clears it), as it must: the value may move or
+    /// go while that operation runs, and nothing else would tell.
+    pub(crate) fn host_rethrow(&mut self, message: String, v: Value) -> Error {
+        let stamp = self.globals.stamp.get();
+        self.host_error = Some((v, stamp));
+        Error(message, Some(v), stamp)
+    }
+
     pub(crate) fn host_value(&self, l: Local, what: &str) -> Value {
         if l.v.is_cell() && l.stamp != self.globals.stamp.get() {
             stale_local(what)

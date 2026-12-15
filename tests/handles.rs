@@ -402,6 +402,38 @@ fn joins_cost_nothing_more_under_a_deep_scope() {
     });
 }
 
+/// The receiver a host hands a sloppy function of another realm is the
+/// one the function sees: OrdinaryCallBindThis (10.2.1.2) substitutes a
+/// realm's global object for `undefined` and `null` only, and the realm
+/// is the callee's. Passing this VM's global object is not passing
+/// `undefined`, which the engine used to make of it.
+#[test]
+fn a_hosts_receiver_reaches_a_callee_of_another_realm() {
+    let mut vm = Vm::new();
+    let out = vm.with_handles(|s| {
+        s.run(&js("var other = $262.createRealm();
+                   var f = other.evalScript('(function receiver() { return this })');
+                   var gB = other.evalScript('this');
+                   var gA = this;
+                   function which(v) { return v === gB ? 'global B' : v === gA ? 'global A' : typeof v }"))
+            .expect("runs");
+        let f = s.run(&js("f")).expect("the function");
+        let which = s.run(&js("which")).expect("the test");
+        let undefined = s.root(Local::UNDEFINED);
+        let global = s.global_object();
+        let told: Vec<String> = [undefined, global]
+            .into_iter()
+            .map(|this| {
+                let got = s.call(f, this, &[]).expect("calls");
+                let w = s.call(which, undefined, &[got]).expect("tells");
+                s.string_of(w).expect("a string")
+            })
+            .collect();
+        told.join(",")
+    });
+    assert_eq!(out, "global B,global A", "its own realm's global for undefined, else the receiver passed");
+}
+
 /// What the engine's own rooting module once let the host do with raw
 /// values (it is the crate's now: its doctests check that code outside
 /// can't reach it), done through the host's API, which does it soundly

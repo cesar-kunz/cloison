@@ -363,7 +363,7 @@ macro_rules! handlers {
                     // Sloppy mode: a primitive `this` is boxed (a string, a
                     // symbol or a bigint is a cell).
                     if !callee.live().strict {
-                        *new = sloppy_this(frame_vm($regs), this);
+                        *new = sloppy_this(frame_vm($regs), this, callee.live().realm);
                     }
                     let left = callee.live().calls_left.get() - 1;
                     callee.live().calls_left.set(left);
@@ -2140,11 +2140,9 @@ handlers! {
             }
             let args = reg(pc, 2, regs);
             // Sloppy mode: `this` is the global object; strict: `undefined`.
-            let this = if (*crate::object::Obj::from_ptr(as_object(f)).code()).strict {
-                Value::UNDEFINED
-            } else {
-                object_value((*frame_vm(regs)).global)
-            };
+            let code = crate::object::Obj::from_ptr(as_object(f)).code();
+            let this =
+                if (*code).strict { Value::UNDEFINED } else { sloppy_global(frame_vm(regs), (*code).realm) };
             enter_fast!(fo, this, args, *pc.add(3) as usize, 0, Op::CallUndefined.size())
         }
         tail!(slow_call_undefined, acc)
@@ -2197,7 +2195,8 @@ handlers! {
                 tail!(note_again, Value::UNDEFINED)
             }
             // Sloppy mode: `this` is the global object; strict: `undefined`.
-            let this = if (*fo.code()).strict { Value::UNDEFINED } else { object_value((*frame_vm(regs)).global) };
+            let this =
+                if (*fo.code()).strict { Value::UNDEFINED } else { sloppy_global(frame_vm(regs), (*fo.code()).realm) };
             if !reuse_frame(regs, fo, this, reg(pc, 2, regs), *pc.add(3) as usize) {
                 tail!(call_overflow, Value::EMPTY)
             }
@@ -2214,7 +2213,7 @@ handlers! {
         let left = callee.live().calls_left.get() - 1;
         callee.live().calls_left.set(left);
         if !callee.live().strict {
-            *regs = sloppy_this(frame_vm(regs), *regs);
+            *regs = sloppy_this(frame_vm(regs), *regs, callee.live().realm);
         }
         if left < 0 {
             let caller: *mut Value = header(regs, CALLER);
@@ -2563,7 +2562,7 @@ handlers! {
     fn enter_slow(pc, acc, regs, tag) {
         let callee: *const Code = header(regs, CODE);
         if !callee.live().strict {
-            *regs = sloppy_this(frame_vm(regs), *regs);
+            *regs = sloppy_this(frame_vm(regs), *regs, callee.live().realm);
         }
         if callee.live().calls_left.get() < 0 || callee.live().realm != (*frame_vm(regs)).realm {
             let caller: *mut Value = header(regs, CALLER);
@@ -5207,7 +5206,7 @@ fn call_function_on(vm: &mut Vm, f: Value, this: Value, args: &[Value]) -> crate
         let new = top.add(HEADER);
         write_frame_header(vm, new, callee, std::ptr::null(), maker(vm), 0);
         set_header(new, FUNC, fo);
-        *new = if callee.live().strict { this } else { sloppy_this(vm, this) };
+        *new = if callee.live().strict { this } else { sloppy_this(vm, this, callee.live().realm) };
         let k = args.len().min(callee.live().nparams as usize);
         for i in 0..k {
             *new.add(1 + i) = args[i];
@@ -5520,14 +5519,42 @@ pub(crate) unsafe fn unwrap_apply(vm: *const Vm, f: Value, this: Value) -> Optio
     }
 }
 
-/// The `this` a bytecode function gets for receiver `this`: the global
-/// object for `undefined` or `null`, a wrapper object for another
-/// primitive (sloppy mode; cloison has no strict mode).
-pub(crate) unsafe fn sloppy_this(vm: *mut Vm, this: Value) -> Value {
+/// The `this` a bytecode function of realm `realm` gets for receiver
+/// `this`: that realm's global object for `undefined` or `null`, a
+/// wrapper object of that realm for another primitive (sloppy mode;
+/// cloison has no strict mode).
+///
+/// The callee's realm, not the caller's: OrdinaryCallBindThis (10.2.1.2)
+/// takes the global object and makes the wrapper in the callee's
+/// (steps 3 and 5, both "calleeRealm"), and the difference shows. A
+/// receiver the caller passes is passed on as it is, so a global object
+/// handed to a function of another realm stays that global, where
+/// substituting the callee's for every receiver equal to the caller's
+/// global would lose it (`Reflect.apply(f, globalThis, [])` of another
+/// realm's `f` returned the callee's global).
+pub(crate) unsafe fn sloppy_this(vm: *mut Vm, this: Value, realm: u32) -> Value {
     if crate::props::is_object(this) {
         return this;
     }
-    unsafe { box_this(vm, this) }
+    unsafe { box_this(vm, this, realm) }
+}
+
+/// The global object a sloppy bytecode function of realm `realm` gets
+/// for an `undefined` receiver, which its call passes without making a
+/// value of it ([`sloppy_this`]'s case, inline): its own realm's, the one
+/// running but for a call into another realm.
+///
+/// (One comparison in the call's path: `realm::NONE`, code that runs in
+/// its caller's realm, takes the cold one, which enters no realm for it
+/// and reads the same global object.)
+#[inline(always)]
+pub(crate) unsafe fn sloppy_global(vm: *mut Vm, realm: u32) -> Value {
+    unsafe {
+        if realm == (*vm).realm {
+            return object_value((*vm).global);
+        }
+        box_this(vm, Value::UNDEFINED, realm)
+    }
 }
 
 #[cold]
@@ -5535,13 +5562,18 @@ pub(crate) unsafe fn sloppy_this(vm: *mut Vm, this: Value) -> Value {
 // (The interpreter: its values live in the VM stack, which the collector
 // scans; it allocates directly.)
 #[allow(clippy::disallowed_methods)]
-unsafe fn box_this(vm: *mut Vm, this: Value) -> Value {
+unsafe fn box_this(vm: *mut Vm, this: Value, realm: u32) -> Value {
     unsafe {
-        if this == Value::UNDEFINED || this == Value::NULL {
+        // (Nothing to enter and nothing to put back with one realm, where
+        // `realm` is the one running or `realm::NONE`.)
+        let old = crate::realm::enter(&mut *vm, realm);
+        let v = if this == Value::UNDEFINED || this == Value::NULL {
             object_value((*vm).global)
         } else {
             (*vm).new_wrapper(this)
-        }
+        };
+        crate::realm::enter(&mut *vm, old);
+        v
     }
 }
 
@@ -6431,9 +6463,9 @@ pub(crate) unsafe fn call_from_jit(
             this
         } else if this == Value::UNDEFINED {
             // (A call without a receiver's, inline.)
-            object_value(vm.global)
+            sloppy_global(vm, callee.live().realm)
         } else {
-            sloppy_this(vm, this)
+            sloppy_this(vm, this, callee.live().realm)
         };
         let n = callee.live().nregs as usize;
         if !fits(regs, frame + n, vm.stack_end) {
@@ -6669,13 +6701,12 @@ pub(crate) unsafe fn run_in_realm(
         if r == vm.realm || r == crate::realm::NONE {
             return run_own_frame(vm, code, regs, flags, start, left);
         }
-        // A sloppy function's `this` for `undefined`: its own realm's
-        // global object (the caller's was passed).
-        let g = object_value(vm.global);
+        // (A sloppy function's `this` for `undefined`, and a primitive's
+        // wrapper, are its own realm's already: `sloppy_this` makes them
+        // in the callee's realm, where this used to replace a receiver
+        // equal to the caller's global object -- which an explicit one
+        // can be.)
         let old = crate::realm::enter(vm, r);
-        if !code.strict && *regs == g && start.pc == code.bytecode.as_ptr() {
-            *regs = object_value(vm.global);
-        }
         // (In its realm now: its compiled code may be entered, which reads
         // that realm's intrinsics.)
         let v = run_own_frame(vm, code, regs, flags, start, left);

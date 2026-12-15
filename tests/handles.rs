@@ -1632,6 +1632,54 @@ mod host_data {
         }
     }
 
+    /// Properties a binding layer's object gets from JavaScript are
+    /// keys made at run time, and past `DICTIONARY_AT` of them an object
+    /// goes to dictionary mode -- which until this class existed only a
+    /// plain object could do, every other class keeping its shapes. A
+    /// host object does it too: made of 30,000 keys and emptied again,
+    /// one took 20 seconds and 923 times a plain object's work before
+    /// that, since each key made a shape, a transition and a field cell,
+    /// and each delete past the first rebuilt the list of the rest.
+    /// Dictionary mode leaves the `code` word alone, so the payload
+    /// rides through the change of shape, the deletes' compaction and
+    /// the evacuation after them.
+    #[test]
+    fn a_host_objects_data_survives_dictionary_mode() {
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        let dropped = Rc::new(Cell::new(0));
+        let shown = vm.with_handles(|s| {
+            let o = s.host_object(Probe::new("expando", &dropped));
+            let kept = s.persist(o);
+            let g = s.global_object();
+            let name = s.intern("node");
+            s.set(g, name, o).unwrap();
+            // (Past the threshold, then half of them away and one
+            // more: `dict_remove` compacts where twice the holes pass
+            // the slots, which half of them alone is one short of, so
+            // exactly 200 deletes buried the slots and left them there.)
+            let src = "for (let i = 0; i < 400; ++i) node['k' + i] = i;
+                       for (let i = 0; i < 400; i += 2) delete node['k' + i];
+                       delete node.k3;
+                       node.tag = 'late';
+                       [Object.keys(node).length, node.k1, node.k399,
+                        node.k0 === undefined, node.tag, typeof node].join(' ')";
+            let r = s.run(&js(src)).expect("the churn of keys");
+            let shown = s.string_of(r);
+            // (The payload, through all of that and the collection the
+            // churn below runs, where an evacuation moves the object.)
+            assert_eq!(s.host_data::<Probe>(o).expect("its data").name, "expando");
+            s.run(&js(CHURN)).expect("churn");
+            let o = s.local(&kept);
+            assert_eq!(s.host_data::<Probe>(o).expect("its data after a collection").name, "expando");
+            let r = s.run(&js("[Object.keys(node).length, node.k399].join(' ')")).expect("read back");
+            assert_eq!(s.string_of(r).as_deref(), Some("200 399"), "its properties after the collection");
+            shown
+        });
+        assert_eq!(shown.as_deref(), Some("200 1 399 true late object"));
+        assert_eq!(dropped.get(), 0, "its object is alive");
+    }
+
     /// A host object nothing holds any more: a full collection finds it
     /// dead and drops the engine's reference to its payload, which ends
     /// the payload's life. The one finalizer this API has.

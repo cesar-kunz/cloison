@@ -6636,7 +6636,7 @@ impl Vm {
     /// extensible, sealed, frozen, elements with attributes: rare, and
     /// their shapes are made by `props`).
     fn may_be_dictionary(&self, o: Obj) -> bool {
-        o.class() == Class::Plain
+        matches!(o.class(), Class::Plain | Class::Host)
             && o.flags() & !crate::object::EXTERNAL == 0
             && o != self.global_obj()
             && o != self.global_lexicals_obj()

@@ -131,6 +131,30 @@
 //!   with `panic = "abort"`, which this crate's release profile is,
 //!   cannot do it at all.)
 //!
+//! # The host's own data
+//!
+//! A binding layer's objects stand for something of the host's: a DOM
+//! node, a file, a handle. So an object the host makes carries one
+//! payload of the host's
+//! ([`host_object`](crate::handles::HandleScope::host_object)), and a
+//! function it makes may carry one too
+//! ([`host_function_with`](crate::handles::HandleScope::host_function_with)).
+//! The function's is how a callback — a bare `fn` with no environment —
+//! finds its state: it takes the function it was called as
+//! ([`HostCall::callee`]) and reads its data
+//! ([`host_data`](crate::handles::HandleScope::host_data)), so one
+//! callback may stand behind many functions that differ only in theirs.
+//!
+//! The payload is handed over, and handed back, as an `Rc`, never as a
+//! borrow. That is this module's first rule (nothing borrowed from the
+//! VM leaves a scope's method), and here it also settles when the
+//! payload dies: the engine drops its own reference when the object
+//! naming it does not survive a full marking (`Vm::prune_host_data`,
+//! beside the compiled patterns' `Vm::prune_regexps`), and the host's
+//! `Drop` runs then if the host holds no clone of its own. A host that
+//! wants to change what it put there puts a `Cell` or a `RefCell` in it,
+//! as it would in anything an `Rc` holds.
+//!
 //! A value the host holds is rooted as it always was: in a scope's slot,
 //! in a [`crate::vm::Global`], or in nothing at all if nothing collects
 //! before it is read. The raw context changes how the VM is reached, not
@@ -141,7 +165,10 @@
 //! stamp that makes every outstanding [`crate::vm::Local`] stale, and it
 //! leaves `Vm::callee` naming its own last call.
 
+use std::any::Any;
 use std::cell::UnsafeCell;
+use std::rc::Rc;
+use std::sync::atomic::AtomicU32;
 
 use crate::handles::HandleScope;
 use crate::raw::{Live, ObjectPtr};
@@ -273,8 +300,9 @@ impl Vm {
 /// ```
 pub type HostFn = fn(&RawCx, &HostCall<'_>) -> crate::vm::Result<crate::vm::Local>;
 
-/// What JavaScript called a host function with: its receiver and its
-/// arguments, as [`Local`](crate::vm::Local)s of the VM.
+/// What JavaScript called a host function with: its receiver, its
+/// arguments and the function itself, as
+/// [`Local`](crate::vm::Local)s of the VM.
 ///
 /// They are the call's frame, rooted for as long as it runs, and they
 /// are tagged as the VM's values are *now*: an operation of the host's
@@ -284,10 +312,13 @@ pub type HostFn = fn(&RawCx, &HostCall<'_>) -> crate::vm::Result<crate::vm::Loca
 pub struct HostCall<'a> {
     this: Value,
     args: &'a [Value],
+    /// The function object called: `Vm::callee` as the call is made (see
+    /// [`HostCall::callee`]).
+    callee: Value,
     /// What the VM's values are tagged with (`Vm::stamp`) as the call
-    /// is made, so that [`HostCall::this`] and [`HostCall::arg`] give
-    /// `Local`s this VM accepts until the callback's first operation and
-    /// not after it.
+    /// is made, so that [`HostCall::this`], [`HostCall::arg`] and
+    /// [`HostCall::callee`] give `Local`s this VM accepts until the
+    /// callback's first operation and not after it.
     ///
     /// Deliberately strict: where the arguments lie in the VM stack a
     /// collection updates those words, so reading one again would be
@@ -321,6 +352,14 @@ impl HostCall<'_> {
         Local::tagged(self.this, self.stamp)
     }
 
+    /// The function being called: what the host made, so what carries
+    /// its data ([`crate::handles::HandleScope::host_data`]). It is how
+    /// a callback finds its own state, and the reason one callback may
+    /// stand behind many functions.
+    pub fn callee(&self) -> Local {
+        Local::tagged(self.callee, self.stamp)
+    }
+
     /// How many arguments the call passed.
     pub fn len(&self) -> usize {
         self.args.len()
@@ -347,8 +386,9 @@ impl HostCall<'_> {
 /// own `&mut Vm`, which it gives up for the call — the contract of this
 /// module, held at the one place the host crosses into the VM.
 pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_>) -> crate::vm::Result<Value> {
-    let f = vm.callee_obj().code().live().host.expect("a host function's callback");
-    let call = HostCall { this, args: a.slice(), stamp: vm.stamp() };
+    let callee = vm.callee_obj();
+    let f = callee.code().live().host.expect("a host function's callback");
+    let call = HostCall { this, args: a.slice(), callee: crate::object::object_value(callee.ptr()), stamp: vm.stamp() };
     let p: *mut Vm = vm;
     /// The call, ended as the callback returns or unwinds: what it was
     /// handed, what it made and the error it was given stop being this
@@ -383,4 +423,19 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
         Ok(l) => Ok(vm.host_value(l, "a host function's result")),
         Err(e) => Err(vm.host_thrown_error(e)),
     }
+}
+
+/// A host's data, as the VM holds it for the object naming it
+/// ([`Class::Host`](crate::layout::Class::Host)): boxed, so the address
+/// in that object's `code` word stays put while the VM's table of them
+/// grows, and marked where a compiled pattern is (`Vm::prune_host_data`).
+pub(crate) struct HostData {
+    /// The marking it was last found live in, by a host object holding
+    /// it (as a `Code`'s and a `regexp::Regex`'s `mark`, and written by
+    /// the marker thread too): a full marking that does not find it
+    /// drops it.
+    pub(crate) mark: AtomicU32,
+    /// What the host put there, which the host may hold a clone of (see
+    /// the [module](self)).
+    pub(crate) data: Rc<dyn Any>,
 }

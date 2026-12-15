@@ -311,8 +311,8 @@ does not.
   runs. It reads cells and writes the metadata, the mark queues and the
   block lists; of the Rust data cells point to it reads only a shape's
   `mark`, `proto` and `parent` (in a marking that collects shapes), a
-  function's `Code::upvalues` length and `mark`, and a `Regex`'s `mark`,
-  storing the `mark`s (atomics). It never reads a `Vm` field or an
+  function's `Code::upvalues` length and `mark`, a `Regex`'s `mark` and
+  a host object's `cx::HostData::mark`, storing the `mark`s (atomics). It never reads a `Vm` field or an
   inline cache. What it reads while the mutator writes is accessed
   atomically on both sides (Relaxed: the plain instructions on x86-64
   and arm64), as "The header word" and "The other words" at
@@ -753,8 +753,52 @@ unregister tokens, whose cleanup callback is never called (as the spec
 allows). Rust-side resources reachable from cells
 (`Regex` boxes) are freed after a full marking, in its final pause
 (`Vm::prune_regexps`), once no live `RegExp` uses them, none was used
-during the marking and no frame holds one; nothing else needs a
-finalizer.
+during the marking and no frame holds one.
+
+The host's data is freed the same way, and it is the one finalizer the
+embedding API has. An object the host made (`Class::Host`,
+`Vm::host_object`) names a box of `Vm::host_data`, which the marking
+follows and marks (`gc::mark_host_data`, where a `RegExp`'s pattern is
+marked). `Vm::prune_host_data` takes out the boxes the marking did not
+reach, in the same pause, and `collect_from` drops them at its end, once
+nothing of the collection reads the heap any more: the payload's `Drop`
+is the host's code, and the binding layer's usual payload holds a
+`Global` of a callback and releases it, which writes a root slot this
+collection has already marked from (dropped where they are taken out,
+200 such payloads tripped `CLOISON_GC_SLOTS`' root-slot check).
+Dropping the box drops the engine's `Rc` of the payload, and the host's
+`Drop` runs then if the host holds no clone of its own.
+
+The stacks' words are not consulted, where the patterns' are for one a
+builtin holds across user code that may replace the object's. Nothing
+holds one of these boxes that way: a host object's `code` word is
+written once and never replaced, so an object that is live names its box
+and marks it, and the only pointer the engine takes into a box
+(`Vm::host_data_of`) its one caller clones out of at once.
+
+What this does not collect is a cycle that leaves the heap and comes
+back: a payload holding a `Global` of a function that captures the very
+object the payload is on, which is what a listener closing over its own
+node looks like. A `Global`'s slot is a root whatever else reaches it,
+so the marking reaches the function, its upvalue reaches the object, the
+object keeps its box and the box keeps the `Global`. Each collector sees
+a live edge and neither sees the cycle. Breaking it needs a host
+reference the marking follows only when the object holding it is
+reachable (V8's traced references and its unified heap, Servo's tracing
+hooks); until there is one, a binding layer keeps a callback where
+JavaScript can reach it and keeps only the host's own data in the
+payload.
+
+A payload's `Drop` still runs inside a collection, so it may release a
+resource and drop what it holds of the VM's, but not reach the VM or run
+JavaScript — as a finalizer must in the engines a host comes from. A
+host function's data is not in these boxes: it lives in the function's
+own `Code`, so it is dropped when that code is freed, two collections
+after the function died (`condemn_codes` condemns it, the next
+`Collection::Start` or `Collection::Full` frees it) and inside a pause
+just the same, under the same rule.
+
+Nothing else needs a finalizer.
 
 ### Interaction with the JIT
 

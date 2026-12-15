@@ -254,9 +254,53 @@ Which to use:
 A thrown value is a `ScopedLocal` too (`e.thrown()`). A function of the
 host's is registered with `s.host_function(name, nparams, f)`, where `f`
 is a `cx::HostFn`: it is called with a context and its call
-(`HostCall`'s receiver and arguments, as `Local`s of the frame), opens
-its own scopes on that context, and may call back into JavaScript, which
-may call it again.
+(`HostCall`'s receiver, arguments and callee, as `Local`s of the frame),
+opens its own scopes on that context, and may call back into JavaScript,
+which may call it again.
+
+A host that binds things of its own to JavaScript puts them on its
+objects. `s.host_object(data)` makes an object carrying one payload of
+the host's -- a plain object to JavaScript, of `Object.prototype` until
+the host gives it one of its own (`s.set_prototype(o, proto)`) to carry
+its methods -- and `s.host_data::<T>(o)` reads the payload back. A host
+function may carry one too (`s.host_function_with(name, nparams, f,
+data)`), which is how a callback, a bare `fn` with no environment of its
+own, finds its state: through the function it was called as
+(`call.callee()`), so one callback may stand behind many functions that
+differ only in their data.
+
+```rust
+use std::rc::Rc;
+
+struct Node { tag: String }
+
+vm.with_handles(|s| {
+    let node = s.host_object(Rc::new(Node { tag: "div".into() }));
+    assert_eq!(s.host_data::<Node>(node).unwrap().tag, "div");
+});
+```
+
+The payload is handed over, and handed back, as an `Rc`, never as a
+borrow: nothing borrowed from the VM leaves a scope's method, and a
+reference into the payload would be one across whatever JavaScript the
+host runs next. What the host wants to change in it, it puts in a `Cell`
+or a `RefCell`, as in anything else an `Rc` holds.
+
+A host object's payload is the one thing the engine finalizes. The
+engine drops its reference when a full collection finds the object dead,
+which runs the payload's `Drop` if the host holds no clone of its own.
+That is at the next full collection and not when the object dies, so it
+may be much later and may be never; it runs in a collection, so it must
+release a resource and nothing else, not call back into the VM. A host
+with teardown that needs ordering keeps a clone and drops it where it
+chooses. What a payload must not hold is a `Global` of a function that
+captures the payload's own object: the slot roots the function, the
+function captures the object, and the object keeps the payload, so the
+three keep each other for good. Keep such a callback where JavaScript
+can reach it instead. A host function's data lives as long as the function's code,
+which outlives the function object by two collections (and longer where
+the JIT or another object holds that code), so the same rule applies to
+it.
 
 Under the scopes is the raw context (`cloison::cx`), for a host the VM
 calls back into: a `RawCx` is the VM behind an `UnsafeCell`, held as

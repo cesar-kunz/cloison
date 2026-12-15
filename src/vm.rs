@@ -522,6 +522,18 @@ pub struct Code {
     /// (see [`crate::cx`]).
     // gc: rust (a Rust function)
     pub(crate) host: Option<crate::cx::HostFn>,
+    /// The data the host put on the function
+    /// ([`Vm::host_function_with`]), which its callback reads through
+    /// the function it was called as (`crate::cx::HostCall::callee`).
+    /// It lives here, and not in a box of `Vm::host_data`, because a
+    /// host function's `Code` is its own and is freed once no object
+    /// calls it (see [`Code::pinned`]): nothing of the collector's is
+    /// needed to end its life. `condemn_codes` condemns the code and the
+    /// next full collection frees it, so the payload's `Drop` runs in a
+    /// pause too, under the rule
+    /// [`crate::handles::HandleScope::host_object`] lays down.
+    // gc: rust (the host's own data)
+    pub(crate) host_data: Option<std::rc::Rc<dyn std::any::Any>>,
     /// A native that `new` may call (`Array`, `Object`): it makes its own
     /// object.
     pub constructs: bool,
@@ -1446,6 +1458,12 @@ pub struct Vm {
     /// outer frame's, which is why the count is the VM's and not a borrow.
     // gc: none (a count of scopes)
     pub(crate) host_scopes: usize,
+    /// The data the host put on its objects (`Vm::host_object`), one box
+    /// per object, which that object's `code` word points to: a full
+    /// marking drops the ones it doesn't reach, and the host's `Drop`
+    /// runs then (`Vm::prune_host_data`, as `Vm::prune_regexps`).
+    // gc: pruned prune_host_data
+    pub(crate) host_data: Vec<Box<crate::cx::HostData>>,
     /// The values the host keeps as [`Global`]s: roots.
     // gc: root mark_roots, each_root_slot
     pub(crate) globals: std::rc::Rc<Globals>,
@@ -2126,6 +2144,7 @@ impl Vm {
             no_collect: 0,
             joins: Vec::new(),
             host_scopes: 0,
+            host_data: Vec::new(),
             globals: Default::default(),
             host_error: None,
             unmovable: 0,
@@ -6406,6 +6425,19 @@ impl Vm {
     /// `delete obj[key]`: an element becomes a hole; a property is
     /// removed, the object getting a shape of its own without it (see
     /// [`Vm::delete_named`]). False for what can't be deleted.
+    /// `obj.[[SetPrototypeOf]](proto)` for the host, `proto` an object or
+    /// null: whether it was set (see [`Local::set_prototype`]). Enters
+    /// the VM as the other operations of the host's do, since a proxy's
+    /// `setPrototypeOf` trap is JavaScript and needs a stack to run on.
+    pub(crate) fn set_prototype(&mut self, obj: Value, proto: Value) -> Result<bool> {
+        if !self.running() {
+            return self.host(&[obj, proto], &[], |vm| vm.set_prototype(obj, proto));
+        }
+        self.check_own(obj, "Vm::set_prototype");
+        self.check_own(proto, "Vm::set_prototype");
+        crate::proxy::set_prototype_of(self, Obj::of(obj), proto)
+    }
+
     pub(crate) fn delete_property(&mut self, obj: Value, key: Value) -> Result<bool> {
         if !self.running() {
             return self.host(&[obj, key], &[], |vm| vm.delete_property(obj, key));
@@ -8258,6 +8290,20 @@ impl Vm {
     /// trampoline is not among them), so every call of it goes through
     /// `Vm::callee`, which the trampoline reads.
     pub(crate) fn host_function(&mut self, name: &str, f: crate::cx::HostFn, nparams: u32) -> Obj {
+        self.host_function_with(name, f, nparams, None)
+    }
+
+    /// [`Vm::host_function`] carrying `data`, which its callback reads
+    /// back through the function it was called as
+    /// (`crate::cx::HostCall::callee`, [`Vm::host_data_of`]): the state
+    /// of a callback that has no environment of its own.
+    pub(crate) fn host_function_with(
+        &mut self,
+        name: &str,
+        f: crate::cx::HostFn,
+        nparams: u32,
+        data: Option<std::rc::Rc<dyn std::any::Any>>,
+    ) -> Obj {
         // (From outside the crate, so bounded here: `nregs` is `1 +
         // nparams` and `Function.length` an `i32`, which `u32::MAX`
         // overflowed in a debug build and made negative in a release one.
@@ -8265,14 +8311,64 @@ impl Vm {
         debug_assert!(nparams <= 255, "a host function's arity is at most 255, not {nparams}");
         let nparams = nparams.min(255);
         let trampoline = crate::cx::host_trampoline as NativeFn;
-        let code = self.native_code_with(name, trampoline, nparams, crate::jit::Ty::Any, false, false, Some(f));
+        let code = self.native_code_with(name, trampoline, nparams, crate::jit::Ty::Any, false, false, Some(f), data);
         self.native_object(code)
+    }
+
+    /// An object of the host's carrying `data`: a plain object to
+    /// JavaScript, of this realm's `Object.prototype`, whose `code` word
+    /// names the box this VM keeps the host's payload in (see
+    /// [`crate::cx`], `Class::Host`).
+    #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
+    pub(crate) fn host_object(&mut self, data: std::rc::Rc<dyn std::any::Any>) -> Obj {
+        // The cell first, and the box after it: allocating may collect,
+        // and a full collection prunes the boxes nothing names -- which
+        // this one's object would not be yet. Nothing between the two
+        // allocates, so nothing collects with the cell's `code` word
+        // still zero and nothing frees the cell, which no root holds
+        // until the caller roots it (as `intl::install`'s "only calls
+        // that don't collect follow").
+        let op = object_value(self.object_prototype);
+        let o = self.new_object_with(Class::Host, op, 4);
+        // (Boxed and kept by the VM: the object holds its address, which
+        // must not move as the table grows, and the collector frees it.
+        // Made as found live in the marking under way: belt and braces,
+        // since a marking that prunes is a complete one and marks every
+        // live object's box, but it costs a word and it means a box is
+        // never younger than the epoch it would be judged by.)
+        let box_ =
+            Box::new(crate::cx::HostData { mark: std::sync::atomic::AtomicU32::new(crate::gc::code_epoch()), data });
+        let at: *const crate::cx::HostData = &*box_;
+        self.host_data.push(box_);
+        // SAFETY: a new cell, young, which the marker skips; the word is
+        // never written again (`gc::mark_host_data` reads it Relaxed).
+        unsafe { (*o.ptr()).code.init(at.cast::<Code>()) };
+        o
+    }
+
+    /// The data the host put on `o`: a host object's
+    /// ([`Vm::host_object`]) or a host function's
+    /// ([`Vm::host_function_with`]), and `None` for any other value.
+    pub(crate) fn host_data_of(&self, v: Value) -> Option<&std::rc::Rc<dyn std::any::Any>> {
+        if !crate::props::is_object(v) {
+            return None;
+        }
+        let o = Obj::of(v);
+        match o.class() {
+            // SAFETY: a host object's `code` word is the address of a box
+            // this VM owns and keeps alive (nothing takes one out of
+            // `host_data` but a full collection, which first finds this
+            // object dead), set when it was made and never written again.
+            Class::Host => Some(unsafe { &(*o.code().cast::<crate::cx::HostData>()).data }),
+            Class::Native => o.code().live().host_data.as_ref(),
+            _ => None,
+        }
     }
 
     /// test262's `$262.IsHTMLDDA`: a native function `f` whose object has
     /// the [[IsHTMLDDA]] internal slot (see `js::set_html_dda`).
     pub(crate) fn html_dda_function(&mut self, f: NativeFn) -> Obj {
-        let code = self.native_code_with("IsHTMLDDA", f, 0, crate::jit::Ty::Any, false, true, None);
+        let code = self.native_code_with("IsHTMLDDA", f, 0, crate::jit::Ty::Any, false, true, None, None);
         self.native_object(code)
     }
 
@@ -8294,7 +8390,7 @@ impl Vm {
         ret: crate::jit::Ty,
         constructs: bool,
     ) -> *const Code {
-        self.native_code_with(name, f, nparams, ret, constructs, false, None)
+        self.native_code_with(name, f, nparams, ret, constructs, false, None, None)
     }
 
     /// A native function's code, [`Code::html_dda`] as `html_dda` says
@@ -8309,6 +8405,7 @@ impl Vm {
         constructs: bool,
         html_dda: bool,
         host: Option<crate::cx::HostFn>,
+        host_data: Option<std::rc::Rc<dyn std::any::Any>>,
     ) -> *const Code {
         self.add_code(Code {
             name: name.to_string(),
@@ -8338,6 +8435,7 @@ impl Vm {
             ic_misses: Cell::new(0),
             native: Some(f),
             host,
+            host_data,
             constructs,
             // (The built-ins' accessors' getters, named so, only read: an
             // Intl collator's `compare` makes its function once. The
@@ -9252,6 +9350,7 @@ impl Vm {
                     ic_misses: Cell::new(0),
                     native: None,
                     host: None,
+                    host_data: None,
                     constructs: false,
                     reads_only: false,
                     html_dda: false,
@@ -9902,6 +10001,15 @@ impl Vm {
     pub fn set_gc_verify(&mut self, bytes: usize) {
         self.heap.gc.verify = bytes;
         self.heap.budget = self.heap.gc.budget();
+    }
+
+    /// After every full collection stopping the world, mark again from
+    /// the roots' slots and pins alone and panic on a cell the collection
+    /// marked that this does not reach, as `CLOISON_GC_SLOTS` does (for
+    /// tests, and for a host whose data releases roots of its own: see
+    /// `Vm::prune_host_data`).
+    pub fn set_gc_slots_check(&mut self) {
+        self.heap.gc.set_slots_check();
     }
 
     /// Every full collection due a concurrent cycle, each moving what it
@@ -11531,6 +11639,7 @@ pub(crate) fn number_ascii(d: f64) -> NumBuf {
 /// [`get_keyed`](Local::get_keyed), [`set_keyed`](Local::set_keyed),
 /// [`has_property`](Local::has_property),
 /// [`delete_property`](Local::delete_property),
+/// [`set_prototype`](Local::set_prototype),
 /// [`instance_of`](Local::instance_of),
 /// [`for_in_keys`](Local::for_in_keys), [`to_number`](Local::to_number),
 /// [`call_other`](Local::call_other),
@@ -11731,6 +11840,32 @@ impl Local {
     pub fn delete_property(self, vm: &mut Vm, key: Local) -> Result<bool> {
         let (o, k) = (vm.host_value(self, "Local::delete_property"), vm.host_value(key, "Local::delete_property"));
         vm.host_op(|vm| vm.delete_property(o, k))
+    }
+
+    /// `Reflect.setPrototypeOf(self, proto)`: false where the spec's
+    /// SetPrototypeOf returns false -- `self` not extensible, a cycle,
+    /// an immutable prototype (`Object.prototype`'s), or a proxy whose
+    /// `setPrototypeOf` trap refuses -- and a TypeError if `self` is no
+    /// object or `proto` is neither an object nor null.
+    /// `Reflect`'s, not `Object.setPrototypeOf`'s, which throws where
+    /// this returns false and returns its argument where this throws.
+    pub fn set_prototype(self, vm: &mut Vm, proto: Local) -> Result<bool> {
+        let (o, p) = (vm.host_value(self, "Local::set_prototype"), vm.host_value(proto, "Local::set_prototype"));
+        // (Inside the operation, as every other check of an operation's
+        // is: an argument it refuses is still an operation of the host's,
+        // and it ends the life of the `Local`s and of the last error as
+        // one it accepted does. Checked outside, a refusal left both
+        // alive and this one operation answered `Vm::thrown` with the
+        // error before it.)
+        vm.host_op(|vm| {
+            if !crate::props::is_object(o) {
+                return Err(Error::type_error(format!("{} is not an object", crate::vm::shown(o))));
+            }
+            if !(p.is_null() || crate::props::is_object(p)) {
+                return Err(Error::type_error("Object prototype may only be an Object or null"));
+            }
+            vm.set_prototype(o, p)
+        })
     }
 
     /// `self instanceof f`.

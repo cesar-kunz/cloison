@@ -363,8 +363,12 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
     // callback made it and then ran something, another VM's if it came
     // from elsewhere. An error's thrown value is checked the same way,
     // and dropped rather than refused: see `Vm::host_thrown_error`.)
-    match r {
+    let r = match r {
         Ok(l) => Ok(vm.host_value(l, "a host function's result")),
         Err(e) => Err(vm.host_thrown_error(e)),
-    }
+    };
+    // The callback is done, and what it held stops being this VM's: see
+    // `Vm::host_returned` for why returning to JavaScript must say so.
+    vm.host_returned();
+    r
 }

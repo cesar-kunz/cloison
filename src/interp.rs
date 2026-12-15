@@ -5990,9 +5990,16 @@ pub unsafe fn run_from(code: &[u8], pc: usize, acc: Value, regs: &mut [Value]) -
     }
 }
 
-/// Run `code`, a module's top-level code, in a fresh frame at the base of
-/// `vm`'s stack, with the global object as `this`. Returns the completion
-/// value.
+/// Run `code`, a module's top-level code, in a fresh frame at the free top
+/// of `vm`'s stack, with the global object as `this`. Returns the
+/// completion value.
+///
+/// The free top is the stack's base between runs (`native_top` null), and
+/// above the frames of a run already going on: a host callback runs a
+/// script of its own through here, and a frame at the base would overwrite
+/// the registers and the headers of the frames it was called from (found
+/// by review, 2026-12-15; `run_script_at` has always placed `eval`'s frame
+/// this way).
 ///
 /// # Safety
 /// `code` must have been loaded into `vm` and be well formed, as for
@@ -6001,10 +6008,11 @@ pub unsafe fn run_from(code: &[u8], pc: usize, acc: Value, regs: &mut [Value]) -
 pub unsafe fn run_script(vm: &mut Vm, code: *const Code) -> Result<Value, Error> {
     unsafe {
         let n = code.live().nregs as usize;
-        if !fits(vm.stack.as_ptr(), HEADER + n, vm.stack_end) {
+        let top = if vm.native_top.is_null() { vm.stack.as_mut_ptr() } else { vm.native_top };
+        if !fits(top, HEADER + n, vm.stack_end) || native_stack_low(vm) {
             return Err(Error::range_error("Maximum call stack size exceeded"));
         }
-        let regs = vm.stack.as_mut_ptr().add(HEADER);
+        let regs = top.add(HEADER);
         // (Its own: none if it must stay interpreted, as with exception
         // handlers.)
         *regs.sub(BUDGET) = Value::from_bits(code.live().loop_budget.get() as u64);
@@ -6021,7 +6029,12 @@ pub unsafe fn run_script(vm: &mut Vm, code: *const Code) -> Result<Value, Error>
         for i in 1..n {
             *regs.add(i) = Value::UNDEFINED;
         }
+        // (As `run_script_with`: the frames this drives set it at their
+        // own calls, and nothing may place a frame over this one.)
+        let saved = vm.native_top;
+        vm.native_top = std::ptr::null_mut();
         let v = drive(vm, code.live().bytecode.as_ptr(), Value::UNDEFINED, regs);
+        vm.native_top = saved;
         match vm.error.take() {
             Some(e) => Err(e),
             None => Ok(v),

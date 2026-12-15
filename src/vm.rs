@@ -11824,7 +11824,13 @@ impl RunState {
         let saved = (vm.native_top, vm.native_limit, vm.unmovable, vm.handles.len(), vm.eval_depth, vm.realm);
         let held = (vm.held_atoms.len(), vm.holding, vm.held_serial);
         let call = (vm.pending_args, vm.new_target, vm.native_new_target, vm.constructing, vm.callee);
-        vm.native_limit = crate::stack::limit(here, crate::interp::NATIVE_STACK);
+        // (A run inside one keeps the limit the outer run set: the native
+        // stack is the one stack, and a fresh budget taken from deeper in
+        // it is no budget at all. Zero is "no run yet": what the outermost
+        // puts back as it ends.)
+        if vm.native_limit == 0 {
+            vm.native_limit = crate::stack::limit(here, crate::interp::NATIVE_STACK);
+        }
         if outer {
             vm.heap.gc.stack_base = here & !7;
             vm.host_enter();

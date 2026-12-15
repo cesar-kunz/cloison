@@ -65,7 +65,9 @@ jobs:
       # rooted otherwise (`Vm::rooted`) makes its script crash or differ.
       # Each script runs interpreted and compiled (see tests/scripts.rs),
       # its Scopes checked (`gc-check`). The five marked `// stress slow:`
-      # (80% of the time) are left to the nightly run.
+      # (80% of the time) are left to the nightly run. The embedding's
+      # suite runs here too: what a host keeps across a collection is the
+      # same question, and some of its tests only ask it in this mode.
       CLOISON_GC_NO_NATIVE_ROOTS: drop
       CLOISON_GC_STRESS: "1"
       CLOISON_GC_STW: "1"
@@ -73,7 +75,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install || rustup show
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release --features gc-check --test scripts
+      - run: cargo test --release --features gc-check --test scripts --test handles
 
   gc-hazards:
     name: GC hazards

@@ -11,6 +11,15 @@ fn js(src: &str) -> cloison::asm::Checked {
 /// JavaScript that allocates, and collects in full twice.
 const CHURN: &str = "for (var i = 0; i < 2e5; i++) var x = {i: [i]}; $262.gc(); $262.gc();";
 
+/// Whether cells move at all: `CLOISON_GC_NO_NATIVE_ROOTS=drop`, which
+/// CI runs this suite under as well, turns evacuation off (nothing is
+/// pinned there, so nothing may move), and the tests that watch an
+/// object travel have nothing to watch. What they check of it after the
+/// move they still check.
+fn moves() -> bool {
+    std::env::var("CLOISON_GC_NO_NATIVE_ROOTS").as_deref() != Ok("drop")
+}
+
 /// An object only a scoped local holds is moved by an evacuating
 /// collection (its address before and after, the instrumentation), and
 /// read where it went: its fields, and its identity (a function marks
@@ -39,7 +48,9 @@ fn a_scoped_local_follows_its_object_as_it_moves() {
             for _ in 0..3 {
                 s.run(&js(CHURN)).unwrap();
             }
-            assert_ne!(s.unrooted(o).to_bits(), at, "cycles {cycles}: not moved");
+            if moves() {
+                assert_ne!(s.unrooted(o).to_bits(), at, "cycles {cycles}: not moved");
+            }
             let (tag, n, mark) = (s.intern("tag"), s.intern("n"), s.intern("mark"));
             let t = s.get(o, tag).unwrap();
             assert_eq!(s.display(t), "held");
@@ -213,7 +224,9 @@ fn thrown_values_are_scoped_locals() {
         let thrown = e.thrown().unwrap();
         let at = s.unrooted(thrown).to_bits();
         s.run(&js(CHURN)).unwrap();
-        assert_ne!(s.unrooted(thrown).to_bits(), at, "not moved");
+        if moves() {
+            assert_ne!(s.unrooted(thrown).to_bits(), at, "not moved");
+        }
         let code = s.intern("code");
         let c = s.get(thrown, code).unwrap();
         assert_eq!(s.to_number(c).unwrap(), 7.0);
@@ -1251,5 +1264,46 @@ mod host_functions {
             s.string_of(r)
         });
         assert_eq!(out.as_deref(), Some("string"), "the kept error's value is not thrown");
+    }
+
+    /// A run inside a run is no job boundary: the `WeakRef` targets the
+    /// job is keeping (ClearKeptObjects) stay kept across a callback's
+    /// nested run, which used to clear them in the middle of its caller's
+    /// job (found by review on 2026-12-15).
+    ///
+    /// The target is made inside a function, so no register of a frame
+    /// still running holds it, and the check is the one `drop` mode makes
+    /// (`CLOISON_GC_NO_NATIVE_ROOTS=drop`, which CI runs this suite
+    /// under): where a native stack word pins what it held, as it does by
+    /// default, both answers are "kept" whatever the fix.
+    #[test]
+    fn a_nested_run_keeps_the_jobs_weakref_targets() {
+        fn nested(cx: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                s.run(&js("1 + 1")).map_err(|e| s.owned_error(e))?;
+                Ok(Local::UNDEFINED)
+            })
+        }
+        /// `kept` or `collected`, `nest` rounds of a nested run between
+        /// the target's `WeakRef` and the collections.
+        fn after(nest: bool) -> Option<String> {
+            let mut vm = Vm::new();
+            vm.with_handles(|s| {
+                let f = s.host_function("nested", 0, nested);
+                let g = s.global_object();
+                let name = s.intern("nested");
+                s.set(g, name, f).unwrap();
+                let call = if nest { "nested();" } else { "" };
+                let src = format!(
+                    "function make() {{ return new WeakRef({{value: 42}}) }} var a = make(); {call} \
+                     for (var i = 0; i < 1e5; i++) var junk = {{i: [i]}}; $262.gc(); $262.gc(); \
+                     a.deref() === undefined ? 'collected' : 'kept'"
+                );
+                let r = s.run(&js(&src)).unwrap();
+                s.string_of(r)
+            })
+        }
+        assert_eq!(after(false).as_deref(), Some("kept"), "the job keeps its own target");
+        assert_eq!(after(true).as_deref(), Some("kept"), "a nested run leaves the job's targets alone");
     }
 }

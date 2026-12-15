@@ -1306,4 +1306,65 @@ mod host_functions {
         assert_eq!(after(false).as_deref(), Some("kept"), "the job keeps its own target");
         assert_eq!(after(true).as_deref(), Some("kept"), "a nested run leaves the job's targets alone");
     }
+    /// A conversion that throws inside a native the callback calls is the
+    /// callback's error, not an exception left pending behind a value.
+    ///
+    /// A native tells its caller of one by leaving the error aside and
+    /// returning a value anyway (`Math.tan(Symbol())` gives `NaN`,
+    /// `String.fromCharCode(Symbol())` a string), for the caller to take
+    /// right after the call; the engine's own callers do, and so now does
+    /// every operation of the host's. Before, a call made from a callback
+    /// gave `Ok` with the TypeError pending: out of reach of the host's
+    /// error handling, and thrown by whatever the engine did next -- so
+    /// the callback's own result was dropped and JavaScript saw the
+    /// TypeError in its place.
+    #[test]
+    fn a_conversions_exception_is_the_callbacks_error() {
+        /// Calls `arg(0)` with `arg(1)`: what it threw, as a string.
+        fn caught(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                let f = s.root(call.arg(0));
+                let a = s.root(call.arg(1));
+                let undefined = s.root(Local::UNDEFINED);
+                let told = match s.call(f, undefined, &[a]) {
+                    Ok(v) => format!("returned {}", s.display(v)),
+                    Err(e) => format!("caught {}", s.error_message(&e)),
+                };
+                let l = s.string(&told).map_err(|e| s.owned_error(e))?;
+                Ok(s.unrooted(l))
+            })
+        }
+        /// The same call, its error handled: 42 either way.
+        fn answers(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                let f = s.root(call.arg(0));
+                let a = s.root(call.arg(1));
+                let undefined = s.root(Local::UNDEFINED);
+                let _ = s.call(f, undefined, &[a]);
+                Ok(Local::from(42.0))
+            })
+        }
+        let mut vm = Vm::new();
+        let out = vm.with_handles(|s| {
+            let g = s.global_object();
+            for (name, f) in [("caught", caught as cloison::cx::HostFn), ("answers", answers)] {
+                let h = s.host_function(name, 2, f);
+                let k = s.intern(name);
+                s.set(g, k, h).expect("set");
+            }
+            let r = s
+                .run(&js("var out = [];
+                          out.push(caught(Math.tan, Symbol()));
+                          out.push(caught(String.fromCharCode, Symbol()));
+                          out.push(caught(String.fromCharCode, {valueOf: function () { throw 'sentinel' }}));
+                          out.push(answers(String.fromCharCode, Symbol()));
+                          // Nothing of theirs is left to throw here.
+                          out.push(1 + 1);
+                          out.join(' | ')"))
+                .expect("runs");
+            s.display(r)
+        });
+        let number = "caught TypeError: Cannot convert a Symbol value to a number";
+        assert_eq!(out, format!("{number} | {number} | caught sentinel | 42 | 2"));
+    }
 }

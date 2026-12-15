@@ -350,6 +350,22 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
     let f = vm.callee_obj().code().live().host.expect("a host function's callback");
     let call = HostCall { this, args: a.slice(), stamp: vm.stamp() };
     let p: *mut Vm = vm;
+    /// The call, ended as the callback returns or unwinds: what it was
+    /// handed, what it made and the error it was given stop being this
+    /// VM's (`Vm::host_returned`). A panic of the host's is not to be
+    /// caught (see this module's rules), but a VM that outlives one must
+    /// not hand its stale values out either.
+    struct Called(*mut Vm);
+    impl Drop for Called {
+        fn drop(&mut self) {
+            // SAFETY: the VM this trampoline was called with, alive for
+            // the call this outlives; the callback has returned, so
+            // nothing of its own holds it.
+            unsafe { &mut *self.0 }.host_returned();
+        }
+    }
+    // (Dropped after the call's result is read, below: declared first.)
+    let _called = Called(p);
     // SAFETY: the VM is alive and entered (a native of its own is
     // running); the context descends from the `&mut Vm` this was called
     // with, which is not used again, so this layer adds no second root
@@ -363,12 +379,8 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
     // callback made it and then ran something, another VM's if it came
     // from elsewhere. An error's thrown value is checked the same way,
     // and dropped rather than refused: see `Vm::host_thrown_error`.)
-    let r = match r {
+    match r {
         Ok(l) => Ok(vm.host_value(l, "a host function's result")),
         Err(e) => Err(vm.host_thrown_error(e)),
-    };
-    // The callback is done, and what it held stops being this VM's: see
-    // `Vm::host_returned` for why returning to JavaScript must say so.
-    vm.host_returned();
-    r
+    }
 }

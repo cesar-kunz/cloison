@@ -1199,4 +1199,57 @@ mod host_functions {
         });
         assert_eq!(out.as_deref(), Some("same | string"));
     }
+
+    /// An `Error` a callback keeps is no more this VM's than a [`Local`]
+    /// it keeps: a callback that takes the error `rethrow` gave it,
+    /// returns, lets JavaScript collect and has a later callback throw it
+    /// used to throw the value at its old address -- the stale read of
+    /// the callback-return fix, through the error channel the rethrow
+    /// opened (found by review on 2026-12-15, a crash). The message
+    /// survives, which is what a host that wants more keeps a `Global`
+    /// for.
+    #[test]
+    fn an_errors_life_ends_with_its_callback_too() {
+        use std::cell::RefCell;
+        thread_local! {
+            static SAVED: RefCell<Option<Error>> = const { RefCell::new(None) };
+        }
+        /// Calls what it is given, keeps what that threw, returns well.
+        fn keep(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                let f = s.root(call.arg(0));
+                let undefined = s.root(Local::UNDEFINED);
+                match s.call(f, undefined, &[]) {
+                    Ok(_) => Ok(Local::UNDEFINED),
+                    Err(e) => {
+                        let err = s.rethrow(e);
+                        SAVED.with(|c| *c.borrow_mut() = Some(err));
+                        Ok(Local::UNDEFINED)
+                    }
+                }
+            })
+        }
+        /// Throws it, a collection later.
+        fn replay(_: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            Err(SAVED.with(|c| c.borrow_mut().take()).expect("the error the first callback kept"))
+        }
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        let out = vm.with_handles(|s| {
+            let g = s.global_object();
+            let f = s.host_function("keep", 1, keep);
+            let a = s.intern("keep");
+            s.set(g, a, f).unwrap();
+            let f = s.host_function("replay", 0, replay);
+            let b = s.intern("replay");
+            s.set(g, b, f).unwrap();
+            let r = s
+                .run(&js("var out; keep(function () { throw {reason: 42} }); \
+                     for (var i = 0; i < 1e5; i++) var junk = {i: [i, i]}; $262.gc(); $262.gc(); \
+                     try { replay() } catch (e) { out = typeof e } out"))
+                .unwrap();
+            s.string_of(r)
+        });
+        assert_eq!(out.as_deref(), Some("string"), "the kept error's value is not thrown");
+    }
 }

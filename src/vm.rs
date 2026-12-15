@@ -1100,6 +1100,28 @@ pub struct Vm {
     // gc: kept prune_atoms
     pub(crate) held_atoms: Vec<Atom>,
     pub(crate) holding: bool,
+    /// Whether an execution of JavaScript is running: a run of the host's,
+    /// or a call the runtime or the host makes into JavaScript from a
+    /// native (`Vm::run_js`, which every entry from native code into
+    /// bytecode or compiled code goes through). False is "no JavaScript is
+    /// suspended below", the boundary a promise job is a checkpoint of
+    /// (see `Vm::js_finished`). Nested entries put back what they found,
+    /// so it is the outermost that clears it.
+    pub(crate) in_js: bool,
+    /// Whether a microtask checkpoint is running: the promise jobs
+    /// (`promise::run_jobs`), and an event loop's poll of the async
+    /// waiters, which settles their promises. A job runs a native of the
+    /// host's with no JavaScript below it (a promise handler, a
+    /// thenable's `then`), and without this a run that native makes would
+    /// reach a checkpoint of its own -- nothing is suspended below it, so
+    /// `Vm::in_js` is false -- and drain the queue from the front under
+    /// the drain already running it: the jobs it has taken are blanked
+    /// there and skipped, the ones it hasn't run before the job running
+    /// them has returned, and `promise::run_jobs` ends by emptying the
+    /// queue, which drops what the outer drain's jobs queue after that.
+    /// Nested drains put back what they found, as `Vm::in_js` does (see
+    /// `Vm::draining`).
+    pub(crate) draining_jobs: bool,
     /// The running native's activation, and each atom's last to take it
     /// (one takes it once).
     // gc: none (a serial number)
@@ -2011,6 +2033,8 @@ impl Vm {
             atoms_free: Vec::new(),
             held_atoms: Vec::new(),
             holding: false,
+            in_js: false,
+            draining_jobs: false,
             held_serial: 0,
             held_next: 0,
             held_by: Vec::new(),
@@ -2631,8 +2655,14 @@ impl Vm {
         // (Nor is the interpreter's runtime call running: see
         // `interp::active_frame_of`.)
         let top = std::mem::replace(&mut self.interp_top, std::ptr::null_mut());
+        // (JavaScript is running: what is below it is suspended until it
+        // ends. See `Vm::in_js`. Put back as it was, so that the
+        // outermost entry is the one that clears it and a panic unwinding
+        // out of a run or a host entry leaves it right -- `RunState` and
+        // `Vm::host` put theirs back too.)
+        let js = std::mem::replace(&mut self.in_js, true);
         let r = f(self);
-        (self.holding, self.interp_top) = (was, top);
+        (self.holding, self.interp_top, self.in_js) = (was, top, js);
         r
     }
 
@@ -4788,6 +4818,7 @@ impl Vm {
             top: *mut Value,
             limit: usize,
             handles: usize,
+            in_js: bool,
             outer: bool,
         }
         impl Drop for Entered {
@@ -4803,6 +4834,9 @@ impl Vm {
                     }
                     vm.native_top = self.top;
                     vm.native_limit = self.limit;
+                    // (As `RunState`: the JavaScript this operation ran
+                    // has ended, whether it returned or is unwinding.)
+                    vm.in_js = self.in_js;
                     vm.unmovable -= 1;
                     vm.handles.truncate(self.handles);
                     vm.conv_redo = false;
@@ -4821,8 +4855,14 @@ impl Vm {
             if outer {
                 (*vm).host_enter();
             }
-            let _entered =
-                Entered { vm, top: (*vm).native_top, limit: (*vm).native_limit, handles: (*vm).handles.len(), outer };
+            let _entered = Entered {
+                vm,
+                top: (*vm).native_top,
+                limit: (*vm).native_limit,
+                handles: (*vm).handles.len(),
+                in_js: (*vm).in_js,
+                outer,
+            };
             (*vm).unmovable += 1;
             (*vm).handles.extend_from_slice(roots);
             (*vm).handles.extend_from_slice(args);
@@ -9332,10 +9372,9 @@ impl Vm {
         // and the outermost's event loop until no async waiter is left.
         // A run inside a run queues them for the outer one instead: its
         // caller is suspended below, so a job running here would run
-        // before the JavaScript that queued it had finished, and would
-        // run from the stack's base, over the frames it is suspended in
-        // (a crash, found by review on 2026-12-15).
-        let r = r.and_then(|v| if vm.stack_free() { vm.jobs_keeping(v, event_loop) } else { Ok(v) });
+        // before the JavaScript that queued it had finished (found by
+        // review on 2026-12-15).
+        let r = r.and_then(|v| if vm.can_checkpoint() { vm.jobs_keeping(v, event_loop) } else { Ok(v) });
         vm.no_pending_error(r)
     }
 
@@ -9403,18 +9442,32 @@ impl Vm {
             r
         });
         // (As a run's, and for the same reason: see `run_script`.)
-        let r = r.and_then(|v| if vm.stack_free() { vm.jobs_keeping(v, event_loop) } else { Ok(v) });
+        let r = r.and_then(|v| if vm.can_checkpoint() { vm.jobs_keeping(v, event_loop) } else { Ok(v) });
         vm.no_pending_error(r)
     }
 
-    /// Whether the VM stack is free below: no frames of a run are
-    /// suspended in it, which is so between runs (`native_top` null) and
-    /// where the host enters the VM from outside one (its base). The jobs
-    /// a run queued run only then: they run from the base
-    /// (`Vm::run_jobs`), and a job is a checkpoint of JavaScript having
-    /// finished, not of a host callback's nested run having finished.
-    fn stack_free(&self) -> bool {
-        self.native_top.is_null() || self.native_top.cast_const() == self.stack.as_ptr()
+    /// Whether no execution of JavaScript is suspended below this point
+    /// (`Vm::in_js`): a promise job is a checkpoint of JavaScript
+    /// having finished, not of a host callback's nested run having
+    /// finished, whose caller is suspended in the frames below and has
+    /// its own job to end.
+    ///
+    /// The count, not the VM stack's free top: a host operation's
+    /// arguments go on the stack too (`interp::with_args_on_stack`), and
+    /// reading the top made a nested run's jobs wait for an outer run
+    /// that doesn't exist when the host called the callback itself with
+    /// an argument, and run where it called it with none.
+    fn js_finished(&self) -> bool {
+        !self.in_js
+    }
+
+    /// Whether a microtask checkpoint may run here: JavaScript has
+    /// finished ([`Vm::js_finished`]) and no checkpoint is running
+    /// already ([`Vm::draining_jobs`]), the two apart because a job runs
+    /// a native of the host's with no JavaScript below it, where the
+    /// first says yes and the second no.
+    fn can_checkpoint(&self) -> bool {
+        self.js_finished() && !self.draining_jobs
     }
 
     /// After the outermost run's value `v`, the jobs it queued
@@ -9423,9 +9476,8 @@ impl Vm {
     /// base (`RunState::new`'s `here`), so no word of it pins `v`, which a
     /// collection may move.
     ///
-    /// Only the outermost run's: the jobs run from the VM stack's base
-    /// (`Vm::run_jobs`), which is a run's own frames while one is going
-    /// on, and a job is a checkpoint JavaScript has finished.
+    /// Only the outermost run's, and not one inside a job (see
+    /// [`Vm::can_checkpoint`]).
     fn jobs_keeping(&mut self, v: Value, event_loop: bool) -> Result<Value> {
         let at = self.handles.len();
         let _held = self.root_scope(&[v]);
@@ -9487,13 +9539,28 @@ impl Vm {
         }
     }
 
-    /// Run the promise jobs queued (see `promise::run_jobs`): the VM stack
-    /// is free, so they run from its base.
+    /// Run the promise jobs queued (see `promise::run_jobs`).
     fn run_jobs(&mut self) -> Result<()> {
+        self.draining(crate::promise::run_jobs)
+    }
+
+    /// Run `f`, a microtask checkpoint's work (the promise jobs, and the
+    /// poll that settles the async waiters' promises): its frames from
+    /// the VM stack's free top, and no checkpoint of its own under it
+    /// (see [`Vm::draining_jobs`]).
+    ///
+    /// The free top is the stack's base between runs, and above a host
+    /// operation's arguments where one of those called the callback whose
+    /// run queued these jobs. Not the base itself, which would be the
+    /// arguments' own words (found by review on 2026-12-15, for the poll
+    /// as well as the jobs). Both put back as they were: a panic
+    /// unwinding out of a job leaves them to `RunState`.
+    fn draining<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T>) -> Result<T> {
         let saved = self.native_top;
-        self.native_top = self.stack.as_mut_ptr();
-        let r = crate::promise::run_jobs(self);
-        self.native_top = saved;
+        self.native_top = if saved.is_null() { self.stack.as_mut_ptr() } else { saved };
+        let was = std::mem::replace(&mut self.draining_jobs, true);
+        let r = f(self);
+        (self.native_top, self.draining_jobs) = (saved, was);
         r
     }
 
@@ -9508,11 +9575,7 @@ impl Vm {
                 return Ok(());
             }
             crate::shared::idle(self);
-            let saved = self.native_top;
-            self.native_top = self.stack.as_mut_ptr();
-            let r = crate::shared::poll(self);
-            self.native_top = saved;
-            r?;
+            self.draining(crate::shared::poll)?;
         }
     }
 
@@ -11912,6 +11975,8 @@ struct RunState {
     outer: bool,
     native_top: *mut Value,
     native_limit: usize,
+    in_js: bool,
+    draining_jobs: bool,
     unmovable: u32,
     handles: usize,
     held_args: usize,
@@ -11930,6 +11995,7 @@ impl RunState {
     /// limit from there, and if it is the outermost, its base.
     fn new(vm: &mut Vm, here: usize) -> RunState {
         let outer = vm.heap.gc.stack_base == 0;
+        let (in_js, draining_jobs) = (vm.in_js, vm.draining_jobs);
         let saved = (vm.native_top, vm.native_limit, vm.unmovable, vm.handles.len(), vm.eval_depth, vm.realm);
         let held = (vm.held_atoms.len(), vm.holding, vm.held_serial);
         let call = (vm.pending_args, vm.new_target, vm.native_new_target, vm.constructing, vm.callee);
@@ -11949,6 +12015,8 @@ impl RunState {
             outer,
             native_top: saved.0,
             native_limit: saved.1,
+            in_js,
+            draining_jobs,
             unmovable: saved.2,
             handles: saved.3,
             held_args: vm.held_args.len(),
@@ -11997,14 +12065,18 @@ impl Drop for RunState {
         debug_assert!(std::thread::panicking() || (vm.unmovable == self.unmovable && vm.native_top == self.native_top));
         vm.native_top = self.native_top;
         vm.unmovable = self.unmovable;
+        // (The run's own executions have ended, whether it returned or is
+        // unwinding: see `Vm::run_js`. A panic unwinding out of a job's
+        // drain leaves `Vm::draining` nothing to put back, so this does.)
+        (vm.in_js, vm.draining_jobs) = (self.in_js, self.draining_jobs);
         vm.handles.truncate(self.handles);
         vm.held_args.truncate(self.held_args);
         // (ClearKeptObjects, at the end of the job: not at the end of a
         // run inside one, whose caller is suspended in the frames below
         // and whose `WeakRef` targets this would stop keeping in the
         // middle of its job -- found by review on 2026-12-15. The same
-        // boundary the jobs themselves wait for, see `Vm::stack_free`.)
-        if vm.stack_free() {
+        // boundary the jobs themselves wait for, see `Vm::js_finished`.)
+        if vm.can_checkpoint() {
             vm.kept_alive.clear();
         }
         vm.native_limit = self.native_limit;

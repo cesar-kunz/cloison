@@ -1338,6 +1338,7 @@ mod host_functions {
         assert_eq!(after(false).as_deref(), Some("kept"), "the job keeps its own target");
         assert_eq!(after(true).as_deref(), Some("kept"), "a nested run leaves the job's targets alone");
     }
+
     /// A conversion that throws inside a native the callback calls is the
     /// callback's error, not an exception left pending behind a value.
     ///
@@ -1398,5 +1399,132 @@ mod host_functions {
         });
         let number = "caught TypeError: Cannot convert a Symbol value to a number";
         assert_eq!(out, format!("{number} | {number} | caught sentinel | 42 | 2"));
+    }
+
+    /// The jobs a callback's nested run queues wait for the same moment
+    /// whether or not the host called the callback with an argument.
+    ///
+    /// They wait for the JavaScript that queued them to have finished,
+    /// which is the run itself where the host called the callback, and
+    /// the outer run where JavaScript did. Reading the VM stack's free
+    /// top instead made that answer the host operation's arguments: with
+    /// one, the stack was not at its base, the run's jobs waited for an
+    /// outer run that doesn't exist, and nothing ran them.
+    #[test]
+    fn a_nested_runs_jobs_dont_wait_on_an_argument() {
+        fn nested(cx: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                s.run(&js("log.push('before');
+                           Promise.resolve().then(function () { log.push('microtask') });
+                           log.push('after')"))
+                    .map_err(|e| s.owned_error(e))?;
+                // (In a second run: the first's value is computed before
+                // its jobs run.)
+                let l = s.run(&js("log.join(',')")).map_err(|e| s.owned_error(e))?;
+                Ok(s.unrooted(l))
+            })
+        }
+        /// The log the callback read, called with `argc` arguments.
+        fn log(argc: usize) -> String {
+            let mut vm = Vm::new();
+            vm.with_handles(|s| {
+                let f = s.host_function("nested", 1, nested);
+                let g = s.global_object();
+                let name = s.intern("nested");
+                s.set(g, name, f).expect("set");
+                s.run(&js("var log = []")).expect("runs");
+                let undefined = s.root(Local::UNDEFINED);
+                let args = vec![undefined; argc];
+                let r = s.call(f, undefined, &args).expect("calls");
+                s.string_of(r).expect("a string")
+            })
+        }
+        assert_eq!(log(0), "before,after,microtask", "no argument");
+        assert_eq!(log(1), "before,after,microtask", "one argument, on the VM stack below the run");
+    }
+
+    /// A promise job runs a native of the host's directly, with nothing
+    /// of JavaScript's suspended below it, and a run that native makes
+    /// doesn't drain the job queue a second time under the drain running
+    /// it: the jobs queued behind it run after its own job has returned,
+    /// and the one its result queues isn't dropped with the queue. A
+    /// handler, and a thenable's `then` (found by review on 2026-12-15).
+    #[test]
+    fn a_jobs_nested_run_doesnt_drain_the_queue() {
+        /// Two runs of its own, and nothing else: a handler's.
+        fn handler(cx: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                s.run(&js("log.push('host-start')")).map_err(|e| s.owned_error(e))?;
+                s.run(&js("log.push('host-end')")).map_err(|e| s.owned_error(e))?;
+                Ok(Local::UNDEFINED)
+            })
+        }
+        /// The same, resolving the promise as a thenable's `then` does
+        /// (its first argument, rooted before the runs).
+        fn thener(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                let resolve = s.root(call.arg(0));
+                s.run(&js("log.push('host-start')")).map_err(|e| s.owned_error(e))?;
+                s.run(&js("log.push('host-end')")).map_err(|e| s.owned_error(e))?;
+                let undefined = s.root(Local::UNDEFINED);
+                s.call(resolve, undefined, &[]).map_err(|e| s.owned_error(e))?;
+                Ok(Local::UNDEFINED)
+            })
+        }
+        /// The log `queue` leaves, `host` its host function.
+        fn log(queue: &str, host: cloison::cx::HostFn) -> String {
+            let mut vm = Vm::new();
+            vm.with_handles(|s| {
+                let f = s.host_function("host", 1, host);
+                let g = s.global_object();
+                let name = s.intern("host");
+                s.set(g, name, f).expect("set");
+                s.run(&js(queue)).expect("runs");
+                let r = s.run(&js("log.join(',')")).expect("runs");
+                s.string_of(r).expect("a string")
+            })
+        }
+        const EXPECTED: &str = "host-start,host-end,second,continuation";
+        let handled = log(
+            "var log = [];
+             Promise.resolve().then(host).then(function () { log.push('continuation') });
+             Promise.resolve().then(function () { log.push('second') });",
+            handler,
+        );
+        assert_eq!(handled, EXPECTED, "a handler of the host's");
+        let thened = log(
+            "var log = [];
+             Promise.resolve({then: host}).then(function () { log.push('continuation') });
+             Promise.resolve().then(function () { log.push('second') });",
+            thener,
+        );
+        assert_eq!(thened, EXPECTED, "a thenable's then of the host's");
+    }
+
+    /// An event loop's poll settles the async waiters' promises from the
+    /// VM stack's free top, as the jobs run: a host operation suspended
+    /// below has its arguments at the base, which the promises' resolving
+    /// functions would be called over (found by review on 2026-12-15).
+    #[test]
+    fn an_async_waiters_poll_keeps_a_callbacks_arguments() {
+        fn echo(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                // (A waiter that times out, so the run's event loop polls
+                // it; its promise's job runs under the callback.)
+                s.run(&js("Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1)"))
+                    .map_err(|e| s.owned_error(e))?;
+                let arg = s.root(call.arg(0));
+                Ok(s.unrooted(arg))
+            })
+        }
+        let mut vm = Vm::new();
+        let got = vm.with_handles(|s| {
+            let f = s.host_function("echo", 1, echo);
+            let undefined = s.root(Local::UNDEFINED);
+            let arg = s.root(Local::from(42.0));
+            let r = s.call(f, undefined, &[arg]).expect("calls");
+            s.display(r)
+        });
+        assert_eq!(got, "42", "the argument the callback read back after the poll");
     }
 }

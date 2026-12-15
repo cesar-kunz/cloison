@@ -1079,4 +1079,45 @@ mod host_functions {
         });
         assert_eq!(n, 42.0);
     }
+
+    /// A [`Local`] a callback puts away is not this VM's in the next
+    /// callback: the JavaScript between them collects and moves cells
+    /// and moves no stamp, so the check that tells a host its value is
+    /// stale had nothing to go on and the read went to where the cell
+    /// used to be (found by review on 2026-12-15: a crash, from safe
+    /// code with no `unsafe` in the host).
+    #[test]
+    fn a_locals_life_ends_with_its_callback() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        thread_local! {
+            static SAVED: std::cell::Cell<Option<Local>> = const { std::cell::Cell::new(None) };
+        }
+        fn save(_: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            SAVED.with(|c| c.set(Some(call.arg(0))));
+            Ok(Local::UNDEFINED)
+        }
+        fn restore(_: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            Ok(SAVED.with(|c| c.get()).expect("the value the first callback saved"))
+        }
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        let mut both = || {
+            vm.with_handles(|s| {
+                let g = s.global_object();
+                let f = s.host_function("save", 1, save);
+                let a = s.intern("save");
+                s.set(g, a, f).unwrap();
+                let f = s.host_function("restore", 0, restore);
+                let b = s.intern("restore");
+                s.set(g, b, f).unwrap();
+                s.run(&js(
+                    "save({value: 42}); for (var i = 0; i < 1e5; i++) var junk = {i: [i, i, i]}; restore().value",
+                ))
+                .unwrap();
+            });
+        };
+        let e = catch_unwind(AssertUnwindSafe(&mut both)).expect_err("the stale Local is refused");
+        let message = e.downcast_ref::<String>().map(String::as_str).unwrap_or_default();
+        assert!(message.contains("kept past its VM's next run or operation"), "{message}");
+    }
 }

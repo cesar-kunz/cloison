@@ -4586,6 +4586,26 @@ impl Vm {
         self.host_error = None;
     }
 
+    /// A host function's callback has returned, its result already read
+    /// ([`crate::cx::host_trampoline`]): the [`Local`]s it was handed and
+    /// the ones it made stop being this VM's, as they do when an
+    /// operation of the host's runs ([`Vm::host_enter`]).
+    ///
+    /// The JavaScript that resumes here allocates, collects and moves
+    /// cells, and moves no stamp of its own, so a `Local` a callback put
+    /// away -- in a `static`, in the embedding's own state -- would still
+    /// be tagged as this VM's in the next callback, and its value read
+    /// wherever the cell used to be: a stale read reachable from safe
+    /// code, with no `unsafe` anywhere in the host (a P1 of the review of
+    /// 2026-12-15). Across callbacks a host keeps a value in a
+    /// [`Global`](crate::handles::Global), which the collector updates.
+    ///
+    /// (The error it returned is read before this, and vouched for as it
+    /// was handed out: see [`Vm::host_thrown_error`].)
+    pub(crate) fn host_returned(&mut self) {
+        self.globals.stamp.set(next_stamp());
+    }
+
     /// The run or operation [`Vm::host_enter`] began ends with `r`: its
     /// error is the one [`Vm::uncaught_message`] reads the value of.
     fn host_leave<T>(&mut self, mut r: Result<T>) -> Result<T> {

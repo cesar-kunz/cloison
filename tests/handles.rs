@@ -1045,4 +1045,38 @@ mod host_functions {
         });
         assert_eq!(shown.as_deref(), Some("function addN 1"));
     }
+
+    /// A host callback running a script of its own, while the JavaScript
+    /// that called it waits: its frame goes above the frames waiting,
+    /// which it used to overwrite from the stack's base, registers,
+    /// headers and all (found by review on 2026-12-15; a crash here
+    /// without the fix, and before it a caller reading values the nested
+    /// run had written over).
+    #[test]
+    fn a_nested_run_keeps_the_callers_frames() {
+        /// Runs a script that calls, so its frames pile on the caller's.
+        fn nested(cx: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                let deep = js("(function deep(d) { var a = {value: d}; var b = {value: d + 1}; \
+                               var c = {value: d + 2}; if (d > 0) deep(d - 1); \
+                               return a.value + b.value + c.value; })(6)");
+                s.run(&deep).map_err(|e| s.owned_error(e))?;
+                Ok(Local::UNDEFINED)
+            })
+        }
+        let mut vm = Vm::new();
+        let n = vm.with_handles(|s| {
+            let f = s.host_function("nested", 0, nested);
+            let g = s.global_object();
+            let name = s.intern("nested");
+            s.set(g, name, f).unwrap();
+            let r = s
+                .run(&js("function outer(a, b, c) { var x = {value: a}; var y = {value: b}; \
+                          var z = {value: c}; nested(); return x.value + y.value + z.value; } \
+                          outer(10, 20, 12)"))
+                .unwrap();
+            s.to_number(r).unwrap()
+        });
+        assert_eq!(n, 42.0);
+    }
 }

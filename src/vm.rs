@@ -9283,14 +9283,18 @@ impl Vm {
         }
         let here = 0u8;
         let entered = RunState::new(self, &raw const here as usize);
-        let outer = entered.outer;
         // (Through `entered`'s pointer from here: its drop writes through
         // it.)
         let vm = unsafe { &mut *entered.vm };
         let r = unsafe { crate::interp::run_script(vm, code) };
         // The script done, the promise jobs it queued run (and theirs),
         // and the outermost's event loop until no async waiter is left.
-        let r = r.and_then(|v| vm.jobs_keeping(v, outer && event_loop));
+        // A run inside a run queues them for the outer one instead: its
+        // caller is suspended below, so a job running here would run
+        // before the JavaScript that queued it had finished, and would
+        // run from the stack's base, over the frames it is suspended in
+        // (a crash, found by review on 2026-12-15).
+        let r = r.and_then(|v| if vm.stack_free() { vm.jobs_keeping(v, event_loop) } else { Ok(v) });
         vm.no_pending_error(r)
     }
 
@@ -9357,18 +9361,34 @@ impl Vm {
             vm.native_top = saved;
             r
         });
-        let r = r.and_then(|v| vm.jobs_keeping(v, event_loop));
+        // (As a run's, and for the same reason: see `run_script`.)
+        let r = r.and_then(|v| if vm.stack_free() { vm.jobs_keeping(v, event_loop) } else { Ok(v) });
         vm.no_pending_error(r)
     }
 
-    /// After a run's value `v`, the jobs it queued (`outer`: and the event
-    /// loop), `v` rooted meanwhile and read back from its handle: the
-    /// run's frame is above the native stack's base (`RunState::new`'s
-    /// `here`), so no word of it pins `v`, which a collection may move.
-    fn jobs_keeping(&mut self, v: Value, outer: bool) -> Result<Value> {
+    /// Whether the VM stack is free below: no frames of a run are
+    /// suspended in it, which is so between runs (`native_top` null) and
+    /// where the host enters the VM from outside one (its base). The jobs
+    /// a run queued run only then: they run from the base
+    /// (`Vm::run_jobs`), and a job is a checkpoint of JavaScript having
+    /// finished, not of a host callback's nested run having finished.
+    fn stack_free(&self) -> bool {
+        self.native_top.is_null() || self.native_top.cast_const() == self.stack.as_ptr()
+    }
+
+    /// After the outermost run's value `v`, the jobs it queued
+    /// (`event_loop`: and the event loop), `v` rooted meanwhile and read
+    /// back from its handle: the run's frame is above the native stack's
+    /// base (`RunState::new`'s `here`), so no word of it pins `v`, which a
+    /// collection may move.
+    ///
+    /// Only the outermost run's: the jobs run from the VM stack's base
+    /// (`Vm::run_jobs`), which is a run's own frames while one is going
+    /// on, and a job is a checkpoint JavaScript has finished.
+    fn jobs_keeping(&mut self, v: Value, event_loop: bool) -> Result<Value> {
         let at = self.handles.len();
         let _held = self.root_scope(&[v]);
-        if outer { self.run_event_loop() } else { self.run_jobs() }?;
+        if event_loop { self.run_event_loop() } else { self.run_jobs() }?;
         Ok(self.handles[at])
     }
 

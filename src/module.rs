@@ -304,9 +304,9 @@ fn resolve_path(referrer: &str, specifier: &str) -> String {
 /// refuses one refuses the import, which is how it keeps `import()`
 /// inside a tree of its own.
 fn resolve_module(vm: &Vm, referrer: &str, specifier: &str) -> Result<String> {
-    if specifier == HOST_SOURCE {
-        return Ok(HOST_SOURCE.into());
-    }
+    // (`HOST_SOURCE` is handled by `resolve_path`, the default loader's
+    // half: a host that installed one owns the whole key namespace, so
+    // the engine reserves no specifier inside it.)
     match vm.modules.loader.clone() {
         Some(l) => l
             .resolve(referrer, specifier)
@@ -369,7 +369,10 @@ fn load(vm: &mut Vm, path: &str, kind: Kind) -> Result<usize> {
     // (A graph as deep as the native stack allows: past it, a RangeError.
     // So for linking and evaluating, which recurse as deep.)
     check_stack()?;
-    let kind = if path == HOST_SOURCE { Kind::HostSource } else { kind };
+    // (Only the default loader's: a host's key is its own, and one that
+    // happens to read `<module source>` names a module of the host's,
+    // not the engine's synthetic one.)
+    let kind = if path == HOST_SOURCE && vm.modules.loader.is_none() { Kind::HostSource } else { kind };
     if let Some(&m) = vm.modules.by_path.get(&(path.to_string(), kind)) {
         return Ok(m);
     }

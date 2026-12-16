@@ -13635,6 +13635,27 @@ mod host_module_loader {
         assert_eq!(run(l, "main"), Ok("got 5".into()));
     }
 
+    /// The engine reserves no specifier inside the host's namespace:
+    /// `<module source>`, which the default loader keeps for its
+    /// synthetic source-phase module, is the host's to map like any
+    /// other once a loader is installed.
+    #[test]
+    fn the_synthetic_source_specifier_is_the_hosts_too() {
+        let l = InMemory::new(
+            &[
+                ("k/main", "import { v } from '<module source>'; globalThis.result = v"),
+                ("k/<module source>", "export const v = 9"),
+            ],
+            &[],
+        );
+        assert_eq!(run(Rc::clone(&l), "main"), Ok("9".into()));
+        assert!(
+            l.asked.borrow().contains(&("k/main".to_string(), "<module source>".to_string())),
+            "the loader was asked for it: {:?}",
+            l.asked.borrow()
+        );
+    }
+
     /// Without a loader the filesystem answers, as it always has.
     #[test]
     fn no_loader_means_the_filesystem() {

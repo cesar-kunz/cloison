@@ -13502,3 +13502,146 @@ fn string_fill_starts_from_zeros() {
         }
     }
 }
+
+/// A module loader of the host's (`Vm::set_module_loader`): it resolves
+/// every specifier and reads every module, so a graph need touch no
+/// file, and a specifier it refuses is an import that fails.
+mod host_module_loader {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    /// Modules by key, with the resolutions it was asked for.
+    struct InMemory {
+        files: HashMap<String, String>,
+        asked: RefCell<Vec<(String, String)>>,
+        /// Specifiers to refuse, however they resolve.
+        refuse: &'static [&'static str],
+    }
+
+    impl InMemory {
+        fn new(files: &[(&str, &str)], refuse: &'static [&'static str]) -> Rc<InMemory> {
+            Rc::new(InMemory {
+                files: files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                asked: RefCell::new(Vec::new()),
+                refuse,
+            })
+        }
+    }
+
+    impl cloison::vm::ModuleLoader for InMemory {
+        fn resolve(&self, referrer: &str, specifier: &str) -> Result<String, String> {
+            self.asked.borrow_mut().push((referrer.to_string(), specifier.to_string()));
+            if self.refuse.contains(&specifier) {
+                return Err("outside the tree".into());
+            }
+            // Keys are the host's own and deliberately unlike the
+            // specifier, so a test cannot pass by the engine's path
+            // resolution happening to land on the same name.
+            let key = format!("k/{specifier}");
+            match self.files.contains_key(&key) {
+                true => Ok(key),
+                false => Err(format!("no module named '{specifier}'")),
+            }
+        }
+
+        fn load(&self, key: &str) -> Result<Vec<u8>, String> {
+            match self.files.get(key) {
+                Some(t) => Ok(t.clone().into_bytes()),
+                None => Err(format!("no module at '{key}'")),
+            }
+        }
+    }
+
+    /// `globalThis.result` after running `main` through `loader`.
+    fn run(loader: Rc<InMemory>, main: &str) -> Result<String, String> {
+        let mut vm = Vm::new();
+        vm.set_module_loader(loader);
+        let r = vm.run_module(main);
+        vm.verify_heap();
+        match r {
+            Ok(()) => {
+                let a = vm.intern("result");
+                let g = vm.global_object();
+                Ok(display(g.get(&mut vm, a).unwrap(), &vm))
+            }
+            Err(cloison::vm::ModuleError::Early(m)) => Err(format!("early: {m}")),
+            Err(cloison::vm::ModuleError::Thrown(e)) => Err(vm.uncaught_message(&e)),
+        }
+    }
+
+    /// A graph of three modules, none of them a file, with a cycle's
+    /// live bindings and a re-export resolved through the host's keys.
+    #[test]
+    fn a_graph_loads_with_no_file_behind_it() {
+        let l = InMemory::new(
+            &[
+                ("k/main", "import { n, twice } from 'mid'; globalThis.result = n + ',' + twice()"),
+                (
+                    "k/mid",
+                    "export { n } from 'leaf'; import { n } from 'leaf'; export function twice() { return n * 2 }",
+                ),
+                ("k/leaf", "export const n = 21"),
+            ],
+            &[],
+        );
+        assert_eq!(run(Rc::clone(&l), "main"), Ok("21,42".into()));
+        // The engine asked for each specifier, naming who imported it.
+        let asked = l.asked.borrow().clone();
+        assert_eq!(
+            asked,
+            vec![
+                (".".to_string(), "main".to_string()),
+                ("k/main".to_string(), "mid".to_string()),
+                ("k/mid".to_string(), "leaf".to_string()),
+            ],
+            "each specifier asked for once, naming the key of whoever imported it"
+        );
+    }
+
+    /// A specifier the host refuses is an import that fails, which is
+    /// how a host keeps `import` inside a tree of its own.
+    #[test]
+    fn a_refused_specifier_fails_the_import() {
+        let l = InMemory::new(
+            &[("k/main", "import '../outside'; globalThis.result = 'ran'"), ("k/../outside", "globalThis.x = 1")],
+            &["../outside"],
+        );
+        let e = run(l, "main").unwrap_err();
+        // (A TypeError, as a module the engine cannot read has always
+        // been: `module::early` keeps only a SyntaxError as an early
+        // error, and a refusal is not one.)
+        assert!(e.starts_with("TypeError: Cannot resolve module '../outside' from 'k/main'"), "{e}");
+        assert!(e.contains("outside the tree"), "the host's own reason: {e}");
+    }
+
+    /// A dynamic import goes through the loader too, and its rejection
+    /// is the host's reason.
+    #[test]
+    fn a_dynamic_import_asks_the_loader() {
+        let l = InMemory::new(
+            &[
+                (
+                    "k/main",
+                    "globalThis.result = 'pending'; \
+                 import('late').then(m => { globalThis.result = 'got ' + m.v }); \
+                 import('nowhere').catch(e => { globalThis.result2 = e.message })",
+                ),
+                ("k/late", "export const v = 5"),
+            ],
+            &[],
+        );
+        assert_eq!(run(l, "main"), Ok("got 5".into()));
+    }
+
+    /// Without a loader the filesystem answers, as it always has.
+    #[test]
+    fn no_loader_means_the_filesystem() {
+        let dir = module_dir(
+            "host-loader-default",
+            &[("main.mjs", "import { n } from './dep.mjs'; globalThis.result = n"), ("dep.mjs", "export const n = 3")],
+        );
+        assert_eq!(run_module(&dir, "main.mjs"), Ok("3".into()));
+    }
+}

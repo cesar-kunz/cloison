@@ -274,6 +274,22 @@ pub struct Gc {
     /// A full collection is due for memory outside the heap (shared
     /// buffers' blocks: see `shared`), whose dead owners only it finds.
     pub(crate) external_full: bool,
+    /// Off-heap bytes attributed to live host objects (`HostData::external_bytes`).
+    /// Kept as `u128` so extreme per-object values never saturate and drop
+    /// another wrapper's bytes on subtraction.
+    // gc: none (a byte count)
+    pub(crate) host_external_attached: u128,
+    /// Off-heap bytes reported by the host without a specific wrapper
+    /// (`Vm::adjust_external_bytes`). Kept as `u128` like
+    /// `host_external_attached` so extreme positive adjustments never
+    /// saturate and lose bytes on subsequent subtraction.
+    // gc: none (a byte count)
+    pub(crate) host_external_unattached: u128,
+    /// Total live host external bytes above which a full collection runs
+    /// (starts at [`FULL_MIN`], doubles on trigger, and lowers as dead
+    /// wrappers or removed bytes reduce the total).
+    // gc: none (a byte count)
+    pub(crate) host_external_at: u128,
     /// A concurrent full collection is marking.
     pub(crate) marking: bool,
     /// A collection (`Vm::collect_from`) began and hasn't ended: while one
@@ -462,6 +478,7 @@ impl Gc {
             nursery: std::env::var("CLOISON_GC_NURSERY").ok().map_or(NURSERY_MIN, |s| nursery_setting(&s)),
             nursery_fixed: env("CLOISON_GC_NURSERY"),
             full_at: FULL_MIN,
+            host_external_at: FULL_MIN as u128,
             growth: std::env::var("CLOISON_GC_GROWTH").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(GROWTH),
             marker_retry_every: MARKER_RETRY,
             threads: std::env::var("CLOISON_GC_THREADS")
@@ -956,6 +973,37 @@ impl Gc {
     /// finished, not left to the marker (see `Vm::collect`).
     fn code_outgrown(&self) -> bool {
         CODE_BYTES.with(|c| c.get()) > 2 * self.code_room
+    }
+
+    /// Exact total live off-heap bytes accounted for by the host
+    /// (attached to host objects plus unattached VM-wide bytes).
+    fn host_external_exact(&self) -> u128 {
+        self.host_external_attached.saturating_add(self.host_external_unattached)
+    }
+
+    /// Total live off-heap bytes accounted for by the host, clamped to
+    /// `usize::MAX` for public reporting.
+    pub(crate) fn host_external(&self) -> usize {
+        self.host_external_exact().min(usize::MAX as u128) as usize
+    }
+
+    /// Lower the external-bytes collection threshold once live external
+    /// bytes have fallen, without dropping below [`FULL_MIN`].
+    pub(crate) fn lower_host_external_at(&mut self) {
+        self.host_external_at =
+            self.host_external_at.min(self.host_external_exact().saturating_mul(2).max(FULL_MIN as u128));
+    }
+
+    /// Record a host-external threshold crossing, doubling the next
+    /// threshold to avoid continuous collections when bytes stay live.
+    /// Returns `true` if the threshold was crossed.
+    pub(crate) fn check_host_external(&mut self) -> bool {
+        let total = self.host_external_exact();
+        if total < self.host_external_at {
+            return false;
+        }
+        self.host_external_at = total.saturating_mul(2).max(FULL_MIN as u128);
+        true
     }
 }
 
@@ -2589,6 +2637,54 @@ impl Vm {
         self.heap.finish_sweep();
     }
 
+    /// A full collection requested by the host (`Vm::collect_garbage`
+    /// or crossing the external-bytes threshold), working both inside a
+    /// run and between runs (where `stack_base` is 0). Always advances
+    /// the host stamp on exit or unwind so no `Local` captured during
+    /// collection (e.g. from a finalizer in a two-pass collection) stays
+    /// valid afterwards.
+    #[inline(never)]
+    pub(crate) fn collect_full_for_host(&mut self) {
+        if self.poisoned() {
+            return;
+        }
+        /// Restores `stack_base` (when outermost), pauses the marker, and
+        /// advances the host stamp on return or unwind.
+        struct HostCollect {
+            vm: *mut Vm,
+            outer: bool,
+        }
+        impl Drop for HostCollect {
+            fn drop(&mut self) {
+                // SAFETY: `self.vm` is the VM this call entered with,
+                // alive for the call; no heap cells are touched if
+                // unwinding out of a poisoned collection.
+                unsafe {
+                    let vm = &mut *self.vm;
+                    if self.outer {
+                        vm.kept_alive.clear();
+                        vm.heap.gc.stack_base = 0;
+                        vm.pause_marker();
+                    }
+                    vm.host_returned();
+                }
+            }
+        }
+        let outer = self.heap.gc.stack_base == 0;
+        let here = 0u8;
+        let vm: *mut Vm = self;
+        let _guard = HostCollect { vm, outer };
+        // SAFETY: `vm` is the sole root for this call (`self` is not used
+        // again); when `outer`, `here` is a stack local with no VM frames
+        // above it.
+        unsafe {
+            if outer {
+                std::ptr::write_volatile(&raw mut (*vm).heap.gc.stack_base, &raw const here as usize & !7);
+            }
+            (*vm).collect_full_now();
+        }
+    }
+
     /// Enough shapes, or field cells, made for a full collection (see
     /// [`SHAPE_FULL_MIN`], [`CELL_FULL_MIN`]).
     pub(crate) fn shapes_full(&self) -> bool {
@@ -2668,6 +2764,9 @@ impl Vm {
         self.short_strings.fill(Value::EMPTY);
         self.split_cache.fill((0, 0, Value::EMPTY));
         if matches!(kind, Collection::Start | Collection::Full) {
+            if kind == Collection::Full {
+                self.heap.gc.external_full = false;
+            }
             self.heap.finish_sweep();
             // The cells that could still refer to them are swept.
             self.condemned.clear();
@@ -2932,6 +3031,15 @@ impl Vm {
             );
             if full {
                 self.heap.gc.report_room();
+                if self.heap.gc.host_external() > 0 {
+                    eprintln!(
+                        "  host external: {} KiB live ({} KiB attached, {} KiB unattached), next full at {} KiB",
+                        self.heap.gc.host_external() >> 10,
+                        self.heap.gc.host_external_attached >> 10,
+                        self.heap.gc.host_external_unattached >> 10,
+                        self.heap.gc.host_external_at >> 10,
+                    );
+                }
             }
             if self.heap.gc.shape_phases.any {
                 self.heap.gc.shape_phases.report();
@@ -2994,7 +3102,7 @@ impl Vm {
             mk.unpause();
         }
         self.heap.gc.shade = shade;
-        if self.heap.gc.stress {
+        if self.heap.gc.stress || (!self.heap.gc.marking && self.heap.gc.external_full) {
             self.heap.requested.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.heap.gc.unfinished = false;
@@ -4892,7 +5000,16 @@ impl Vm {
         // never given back the memory of a host that had many wrappers
         // and dropped them, which is a word a wrapper and the price of
         // not moving the live ones.)
-        self.host_data.extract_if(.., |d| d.mark.load(Relaxed) < from).collect()
+        let dead: Vec<Box<crate::cx::HostData>> =
+            self.host_data.extract_if(.., |d| d.mark.load(Relaxed) < from).collect();
+        if !dead.is_empty() {
+            let freed: u128 = dead.iter().map(|d| d.external_bytes.get() as u128).sum();
+            if freed > 0 {
+                self.heap.gc.host_external_attached -= freed;
+                self.heap.gc.lower_host_external_at();
+            }
+        }
+        dead
     }
 
     /// `CLOISON_GC_SLOTS`, after a full collection stopping the world: mark
@@ -5959,9 +6076,162 @@ mod tests {
             assert_eq!(e, expected, "jit: {jit}");
             assert!(vm.poisoned());
             assert_eq!(vm.run_raw(&crate::js::compile("1").unwrap()).unwrap_err().0, expected);
+            vm.collect_garbage();
+            assert_eq!(finalized.get(), 0, "jit: {jit}: collect_garbage is a no-op on a poisoned VM");
             drop(vm);
             assert_eq!(finalized.get(), 0, "jit: {jit}: finalizer must not run on a poisoned VM");
         }
+    }
+
+    /// A pending `external_full` request set while a concurrent marking
+    /// cycle is already underway (e.g., from `SharedArrayBuffer`
+    /// allocations during marking) must survive `Collection::Final` so the
+    /// next safepoint still runs the full collection it asked for.
+    #[test]
+    fn external_full_set_during_marking_survives_final_pause() {
+        let mut vm = Vm::new();
+        if vm.heap.gc.stw || vm.heap.gc.always_full || !vm.heap.has_marker() {
+            return;
+        }
+        let here = 0u8;
+        vm.heap.gc.stack_base = &raw const here as usize & !7;
+        vm.heap.gc.cycles = true;
+        vm.collect(std::ptr::null_mut());
+        vm.heap.gc.cycles = false;
+        assert!(vm.heap.gc.marking, "concurrent marking cycle started");
+        // Set `external_full` while marking is underway (e.g., from a
+        // SharedArrayBuffer crossing its threshold during marking).
+        vm.heap.gc.external_full = true;
+        // Finish the concurrent cycle via `Collection::Final`.
+        if let Some(m) = &vm.heap.gc.marker {
+            m.pause();
+            m.shared.state().done = true;
+        }
+        vm.collect(std::ptr::null_mut());
+        assert!(!vm.heap.gc.marking, "final pause finished the cycle");
+        assert!(vm.heap.gc.external_full, "external_full set during marking survived Collection::Final");
+        assert!(
+            vm.heap.requested.load(std::sync::atomic::Ordering::Relaxed),
+            "requested reasserted while external_full remains pending"
+        );
+        // A normal safepoint must now honour the pending external_full request
+        // and start the requested collection.
+        vm.safepoint(std::ptr::null_mut());
+        assert!(!vm.heap.gc.external_full, "safepoint consumed pending external_full");
+        assert!(vm.heap.gc.marking, "safepoint started the requested full collection");
+        vm.heap.gc.stack_base = 0;
+        vm.pause_marker();
+    }
+
+    /// An explicit stop-the-world `Collection::Full` (`vm.collect_garbage()`)
+    /// marks the whole heap anew and therefore consumes a pending
+    /// `external_full` request, so the next ordinary safepoint does not
+    /// trigger an unnecessary follow-up collection.
+    #[test]
+    fn explicit_full_collection_consumes_pending_external_full() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut vm = Vm::new();
+        vm.heap.gc.stress = false;
+        vm.heap.gc.external_full = true;
+        vm.heap.requested.store(true, Relaxed);
+        vm.collect_garbage();
+        assert!(!vm.heap.gc.external_full, "Collection::Full consumed external_full");
+        assert!(!vm.heap.requested.load(Relaxed), "requested cleared after Collection::Full");
+        let count = vm.heap.gc.count;
+        let here = 0u8;
+        vm.heap.gc.stack_base = &raw const here as usize & !7;
+        vm.safepoint(std::ptr::null_mut());
+        vm.heap.gc.stack_base = 0;
+        assert_eq!(vm.heap.gc.count, count, "subsequent safepoint did not trigger an extra collection");
+    }
+
+    /// A `Local` captured through `Global::local()` inside a finalizer
+    /// during `Collection::Final` (the first pass of a two-pass
+    /// `collect_garbage()` when concurrent marking is underway) must be
+    /// rejected as stale after the subsequent `Collection::Full` may have
+    /// evacuated the referenced object.
+    #[test]
+    fn finalizer_captured_local_is_stale_after_two_pass_collection() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Spy {
+            target: crate::vm::Global,
+            captured: Rc<Cell<Option<crate::vm::Local>>>,
+        }
+        fn spy_finalize(_: &crate::cx::FinalizeCx<'_>, h: &crate::cx::FinalizeHandle<'_>) {
+            let spy = h.data::<Spy>().unwrap();
+            spy.captured.set(Some(spy.target.local()));
+        }
+
+        let mut vm = Vm::new();
+        if vm.heap.gc.stw || vm.heap.gc.always_full || !vm.heap.has_marker() {
+            return;
+        }
+        if vm.heap.gc.no_native_roots != NoNative::Drop {
+            vm.heap.gc.evacuate = Evacuate::All;
+        }
+        let captured = Rc::new(Cell::new(None));
+        let target_g = vm.with_handles(|s| {
+            let target = s.host_object(Rc::new(77u32));
+            s.persist(target)
+        });
+        // Promote `target` to old space via a full collection, then create
+        // `dying` so `Collection::Final` reaps it.
+        vm.collect_garbage();
+        vm.with_handles(|s| {
+            s.scope(|t, _| {
+                t.host_object_with_finalizer(
+                    Rc::new(Spy { target: target_g.clone(), captured: Rc::clone(&captured) }),
+                    0,
+                    spy_finalize,
+                );
+            });
+        });
+
+        // Start a concurrent marking cycle (with `dying` already dead).
+        let here = 0u8;
+        vm.heap.gc.stack_base = &raw const here as usize & !7;
+        vm.heap.gc.cycles = true;
+        vm.collect(std::ptr::null_mut());
+        vm.heap.gc.cycles = false;
+        assert!(vm.heap.gc.marking, "concurrent marking cycle started");
+        // Finish prepping the concurrent cycle so `collect_garbage()` runs
+        // two passes (`Collection::Final` followed by `Collection::Full`).
+        if let Some(m) = &vm.heap.gc.marker {
+            m.pause();
+            m.shared.state().done = true;
+        }
+        vm.heap.gc.stack_base = 0;
+        vm.pause_marker();
+
+        // Two-pass collection: Pass 1 (`Collection::Final`) finalizes `dying`
+        // (capturing `target_g.local()`); Pass 2 (`Collection::Full`) follows
+        // immediately in the same `collect_garbage()` call.
+        vm.collect_garbage();
+
+        let stolen = captured.take().expect("finalizer ran in Collection::Final and captured Local");
+        // Immediately after the two-pass `collect_garbage()`, `stolen` must
+        // already be rejected as stale (stamp advanced after the finalizer).
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vm.with_handles(|s| {
+                let _ = s.root(stolen);
+            });
+        }));
+        assert!(rejected.is_err(), "Local captured in finalizer during two-pass collection must be rejected as stale");
+        // Confirm `target` actually evacuates across subsequent full collections
+        // and `stolen` remains stale.
+        vm.collect_garbage();
+        vm.collect_garbage();
+        if vm.heap.gc.no_native_roots != NoNative::Drop {
+            assert_ne!(
+                target_g.local().value().to_bits(),
+                stolen.value().to_bits(),
+                "target evacuated after finalizer captured Local"
+            );
+        }
+        drop(target_g);
+        vm.verify_heap();
     }
 
     /// No thread of the collector's to be had, as under a limit of threads

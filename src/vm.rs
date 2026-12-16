@@ -8376,6 +8376,7 @@ impl Vm {
             mark: std::sync::atomic::AtomicU32::new(crate::gc::code_epoch()),
             data,
             finalize,
+            external_bytes: std::cell::Cell::new(0),
         });
         let at: *const crate::cx::HostData = &*box_;
         self.host_data.push(box_);
@@ -8389,6 +8390,129 @@ impl Vm {
     /// ([`crate::cx::HostFinalizer`]).
     pub fn is_finalizing(&self) -> bool {
         self.heap.gc.in_finalize > 0
+    }
+
+    /// Total live off-heap bytes currently accounted for on this VM
+    /// (both bytes attached to host objects and unattached bytes).
+    pub fn external_bytes(&self) -> usize {
+        self.heap.gc.host_external()
+    }
+
+    /// Adjust the VM's unattached off-heap byte count by `delta` (clamped
+    /// at zero) and return the VM's new total [`external_bytes`](Self::external_bytes).
+    ///
+    /// Positive adjustments may trigger a full collection once the VM's
+    /// external-bytes threshold is reached. Moves the host stamp so any
+    /// unrooted [`Local`] held across this call becomes stale. The host
+    /// is responsible for reporting honest sizes: inaccurate counts can
+    /// distort collection pacing in either direction (underreporting
+    /// delays collection, and overreporting live memory raises the
+    /// geometric threshold for subsequent garbage), though they cannot
+    /// compromise memory safety.
+    pub fn adjust_external_bytes(&mut self, delta: isize) -> usize {
+        if delta >= 0 {
+            self.heap.gc.host_external_unattached = self.heap.gc.host_external_unattached.saturating_add(delta as u128);
+            self.maybe_collect_host_external();
+        } else {
+            self.host_enter();
+            self.heap.gc.host_external_unattached =
+                self.heap.gc.host_external_unattached.saturating_sub(delta.unsigned_abs() as u128);
+            self.heap.gc.lower_host_external_at();
+        }
+        self.external_bytes()
+    }
+
+    /// Run a full garbage collection now, reclaiming unreachable cells
+    /// and finalizing dead host objects. Moves the host stamp so any
+    /// unrooted [`Local`] held across this call becomes stale. Does
+    /// nothing if the VM is [`poisoned`](Self::poisoned).
+    pub fn collect_garbage(&mut self) {
+        self.host_enter();
+        self.collect_full_for_host();
+    }
+
+    /// Move the host stamp and run a full collection if live host
+    /// external bytes have reached `host_external_at`.
+    fn maybe_collect_host_external(&mut self) {
+        self.host_enter();
+        if self.heap.gc.check_host_external() {
+            self.collect_full_for_host();
+        }
+    }
+
+    /// The `HostData` box of a `Class::Host` object, or `None` for
+    /// anything else.
+    fn host_box_of(&self, v: Value) -> Option<&crate::cx::HostData> {
+        if !crate::props::is_object(v) {
+            return None;
+        }
+        let o = Obj::of(v);
+        match o.class() {
+            // SAFETY: a host object's `code` word is the address of a box
+            // this VM owns and keeps alive (nothing takes one out of
+            // `host_data` but a full collection, which first finds this
+            // object dead), set when it was made and never written again.
+            Class::Host => Some(unsafe { &*o.code().cast::<crate::cx::HostData>() }),
+            _ => None,
+        }
+    }
+
+    /// External bytes currently attributed to host object `v` (0 for
+    /// anything else).
+    pub(crate) fn host_external_bytes(&self, v: Value) -> usize {
+        self.host_box_of(v).map_or(0, |d| d.external_bytes.get())
+    }
+
+    /// Attribute `bytes` more off-heap bytes to host object `v`, pacing
+    /// full collections. Panics if `v` is not a host object.
+    pub(crate) fn add_host_external_bytes(&mut self, v: Value, bytes: usize) {
+        self.check_own(v, "Vm::add_host_external_bytes");
+        let delta = {
+            let d = self.host_box_of(v).expect("Vm::add_host_external_bytes: not a host object");
+            let old = d.external_bytes.get();
+            let new = old.saturating_add(bytes);
+            d.external_bytes.set(new);
+            new - old
+        };
+        self.heap.gc.host_external_attached += delta as u128;
+        self.maybe_collect_host_external();
+    }
+
+    /// Credit back up to `bytes` off-heap bytes from host object `v`
+    /// (clamped to `v`'s recorded count). Panics if `v` is not a host
+    /// object. Never collects.
+    pub(crate) fn remove_host_external_bytes(&mut self, v: Value, bytes: usize) {
+        self.check_own(v, "Vm::remove_host_external_bytes");
+        let removed = {
+            let d = self.host_box_of(v).expect("Vm::remove_host_external_bytes: not a host object");
+            let old = d.external_bytes.get();
+            let removed = old.min(bytes);
+            d.external_bytes.set(old - removed);
+            removed
+        };
+        self.heap.gc.host_external_attached -= removed as u128;
+        self.heap.gc.lower_host_external_at();
+    }
+
+    /// Set the off-heap bytes attributed to host object `v` to `bytes`,
+    /// pacing full collections if the count grew. Panics if `v` is not a
+    /// host object.
+    pub(crate) fn set_host_external_bytes(&mut self, v: Value, bytes: usize) {
+        self.check_own(v, "Vm::set_host_external_bytes");
+        let old = {
+            let d = self.host_box_of(v).expect("Vm::set_host_external_bytes: not a host object");
+            let old = d.external_bytes.get();
+            d.external_bytes.set(bytes);
+            old
+        };
+        if bytes >= old {
+            self.heap.gc.host_external_attached += (bytes - old) as u128;
+            self.maybe_collect_host_external();
+        } else {
+            self.host_enter();
+            self.heap.gc.host_external_attached -= (old - bytes) as u128;
+            self.heap.gc.lower_host_external_at();
+        }
     }
 
     /// The slots of `v`'s the host keeps JavaScript values in
@@ -8437,16 +8561,14 @@ impl Vm {
     /// ([`Vm::host_object`]) or a host function's
     /// ([`Vm::host_function_with`]), and `None` for any other value.
     pub(crate) fn host_data_of(&self, v: Value) -> Option<&std::rc::Rc<dyn std::any::Any>> {
+        if let Some(d) = self.host_box_of(v) {
+            return Some(&d.data);
+        }
         if !crate::props::is_object(v) {
             return None;
         }
         let o = Obj::of(v);
         match o.class() {
-            // SAFETY: a host object's `code` word is the address of a box
-            // this VM owns and keeps alive (nothing takes one out of
-            // `host_data` but a full collection, which first finds this
-            // object dead), set when it was made and never written again.
-            Class::Host => Some(unsafe { &(*o.code().cast::<crate::cx::HostData>()).data }),
             Class::Native => o.code().live().host_data.as_ref(),
             _ => None,
         }
@@ -12364,6 +12486,7 @@ impl Drop for Vm {
         self.heap.gc.marker = None;
         if !poisoned {
             let dead = std::mem::take(&mut self.host_data);
+            self.heap.gc.host_external_attached = 0;
             self.finalize_host_data(dead);
         }
     }

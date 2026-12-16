@@ -2904,3 +2904,363 @@ mod host_finalizer {
         assert_eq!(dropped.get(), 2, "both payloads dropped once");
     }
 }
+
+/// Reported external memory accounting and explicit host GC
+/// (`HandleScope::add_host_external_bytes`, `remove_host_external_bytes`,
+/// `set_host_external_bytes`, `adjust_external_bytes`, `collect_garbage`).
+mod host_external_bytes {
+    use super::*;
+    use cloison::cx::{FinalizeCx, FinalizeHandle, HostCall, RawCx};
+    use cloison::vm::Result;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Payload {
+        finalized: Rc<Cell<u32>>,
+        dropped: Rc<Cell<u32>>,
+        saw_bytes: Rc<Cell<usize>>,
+        saw_remaining_below: Rc<Cell<bool>>,
+    }
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            self.dropped.set(self.dropped.get() + 1);
+        }
+    }
+
+    fn on_finalize(cx: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+        let p = h.data::<Payload>().unwrap();
+        p.finalized.set(p.finalized.get() + 1);
+        p.saw_bytes.set(h.external_bytes());
+        if cx.external_bytes() < (64 << 20) {
+            p.saw_remaining_below.set(true);
+        }
+    }
+
+    /// Core E10 / external-memory witness: a host creating and dropping
+    /// many wrappers declaring large off-heap payloads reclaims them
+    /// automatically without compiling, allocating or running any JavaScript.
+    #[test]
+    fn reported_external_bytes_alone_reclaim_dead_payloads_without_javascript() {
+        let mut vm = Vm::new();
+        let finalized = Rc::new(Cell::new(0));
+        let dropped = Rc::new(Cell::new(0));
+        let saw_bytes = Rc::new(Cell::new(0));
+        let saw_remaining_below = Rc::new(Cell::new(false));
+        let mut peak = 0usize;
+
+        vm.with_handles(|s| {
+            for _ in 0..200 {
+                s.scope(|t, _| {
+                    let o = t.host_object_with_finalizer(
+                        Rc::new(Payload {
+                            finalized: Rc::clone(&finalized),
+                            dropped: Rc::clone(&dropped),
+                            saw_bytes: Rc::clone(&saw_bytes),
+                            saw_remaining_below: Rc::clone(&saw_remaining_below),
+                        }),
+                        0,
+                        on_finalize,
+                    );
+                    t.add_host_external_bytes(o, 1 << 20);
+                    assert_eq!(t.host_external_bytes(o), 1 << 20);
+                    peak = peak.max(t.external_bytes());
+                });
+            }
+            // At least two 64 MiB crossings happened during the 200 MiB loop
+            // with zero JavaScript ever executed.
+            assert!(
+                dropped.get() >= 120,
+                "expected dead payloads reclaimed automatically without JS, got {}",
+                dropped.get()
+            );
+            assert!(
+                s.external_bytes() < (64 << 20),
+                "accounted external bytes stayed bounded below threshold, got {}",
+                s.external_bytes()
+            );
+            assert_eq!(saw_bytes.get(), 1 << 20, "finalizer saw dead object's attributed bytes");
+            assert!(saw_remaining_below.get(), "dead bytes were credited back before finalizer ran");
+
+            s.collect_garbage();
+            assert_eq!(finalized.get(), 200, "all 200 wrappers finalized");
+            assert_eq!(dropped.get(), 200, "all 200 payloads dropped");
+            assert_eq!(s.external_bytes(), 0, "all attached external bytes credited back");
+        });
+        assert!(peak <= (64 << 20), "peak external bytes stayed bounded around threshold: {peak}");
+        vm.verify_heap();
+    }
+
+    /// External bytes reported from inside a host callback called by
+    /// JavaScript trigger collection while the JS loop runs (the nested
+    /// `stack_base != 0` path).
+    #[test]
+    fn reported_external_bytes_inside_js_callback_reclaim_dead_wrappers() {
+        struct Factory {
+            dropped: Rc<Cell<u32>>,
+        }
+        struct Item {
+            dropped: Rc<Cell<u32>>,
+        }
+        impl Drop for Item {
+            fn drop(&mut self) {
+                self.dropped.set(self.dropped.get() + 1);
+            }
+        }
+        fn make(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            cx.scope(|s| {
+                let f = s.root(call.callee());
+                let fac = s.host_data::<Factory>(f).unwrap();
+                let o = s.host_object(Rc::new(Item { dropped: Rc::clone(&fac.dropped) }));
+                s.add_host_external_bytes(o, 2 << 20);
+                Ok(s.unrooted(o))
+            })
+        }
+
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        vm.with_handles(|s| {
+            let f = s.host_function_with("make", 0, make, Rc::new(Factory { dropped: Rc::clone(&dropped) }));
+            let g = s.global_object();
+            let k = s.intern("make");
+            s.set(g, k, f).unwrap();
+            // 100 calls * 2 MiB = 200 MiB with no JS object allocation.
+            s.run(&js("for (let i = 0; i < 100; i++) make();")).unwrap();
+            assert!(
+                dropped.get() >= 60,
+                "dead wrappers reclaimed during JS loop via external bytes, got {}",
+                dropped.get()
+            );
+            assert!(s.external_bytes() < (64 << 20));
+            s.collect_garbage();
+        });
+        assert_eq!(dropped.get(), 100);
+        assert_eq!(vm.external_bytes(), 0);
+        vm.verify_heap();
+    }
+
+    /// `remove_host_external_bytes` clamps to the object's own count
+    /// without stealing another wrapper's bytes; `set_host_external_bytes`
+    /// grows and shrinks cleanly; shrinking lowers the threshold back down;
+    /// and non-host values return 0 / panic on mutation.
+    #[test]
+    fn remove_and_set_external_bytes_clamp_and_lower_threshold() {
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        struct Track(Rc<Cell<u32>>);
+        impl Drop for Track {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        vm.with_handles(|s| {
+            let a = s.host_object(Rc::new(1u32));
+            let b = s.host_object(Rc::new(2u32));
+            let plain = s.run(&js("({})")).unwrap();
+            let num = s.root(Local::from(5));
+
+            assert_eq!(s.host_external_bytes(plain), 0);
+            assert_eq!(s.host_external_bytes(num), 0);
+            assert!(catch_unwind(AssertUnwindSafe(|| s.add_host_external_bytes(plain, 16))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| s.remove_host_external_bytes(plain, 16))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| s.set_host_external_bytes(num, 16))).is_err());
+
+            s.add_host_external_bytes(a, 100);
+            s.add_host_external_bytes(b, 250);
+            assert_eq!(s.host_external_bytes(a), 100);
+            assert_eq!(s.host_external_bytes(b), 250);
+            assert_eq!(s.external_bytes(), 350);
+
+            // Over-removing from `a` clamps `a` to 0 and leaves `b` intact.
+            s.remove_host_external_bytes(a, 9_999);
+            assert_eq!(s.host_external_bytes(a), 0);
+            assert_eq!(s.host_external_bytes(b), 250);
+            assert_eq!(s.external_bytes(), 250);
+
+            // Spike `a` past 64 MiB (raising the threshold), then shrink it back to 0.
+            s.set_host_external_bytes(a, 100 << 20);
+            assert_eq!(s.host_external_bytes(a), 100 << 20);
+            s.set_host_external_bytes(a, 0);
+            s.set_host_external_bytes(b, 0);
+            assert_eq!(s.external_bytes(), 0);
+
+            // Because shrinking lowered the threshold back to 64 MiB,
+            // 70 MiB of dead wrappers must now trigger collection again.
+            for _ in 0..70 {
+                s.scope(|t, _| {
+                    let o = t.host_object(Rc::new(Track(Rc::clone(&dropped))));
+                    t.add_host_external_bytes(o, 1 << 20);
+                });
+            }
+            assert!(dropped.get() >= 60, "lowered threshold triggered collection, got {}", dropped.get());
+
+            // Extreme per-object counts (`usize::MAX`) must not saturate
+            // the aggregate and drop another wrapper's bytes when cleared.
+            s.set_host_external_bytes(a, usize::MAX);
+            s.set_host_external_bytes(b, 1024);
+            s.set_host_external_bytes(a, 0);
+            assert_eq!(s.host_external_bytes(b), 1024);
+            assert_eq!(s.external_bytes(), 1024, "clearing usize::MAX wrapper preserved b's 1024 bytes");
+        });
+    }
+
+    /// Unattached `adjust_external_bytes` drives collection on its own,
+    /// clamps negative deltas (including `isize::MIN`) at zero, and never
+    /// interferes with attached wrapper accounting.
+    #[test]
+    fn unattached_adjust_external_bytes_drives_collection_and_clamps() {
+        struct Track(Rc<Cell<u32>>);
+        impl Drop for Track {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let mut vm = Vm::new();
+        let dropped = Rc::new(Cell::new(0));
+        vm.with_handles(|s| {
+            let live = s.host_object(Rc::new(1u32));
+            s.add_host_external_bytes(live, 128);
+            s.scope(|t, _| {
+                // Dead wrapper with 0 attached bytes of its own.
+                t.host_object(Rc::new(Track(Rc::clone(&dropped))));
+            });
+            assert_eq!(dropped.get(), 0);
+            // Positive unattached adjustment crosses the 64 MiB threshold and collects it.
+            let total = s.adjust_external_bytes(80 << 20);
+            assert_eq!(total, (80 << 20) + 128);
+            assert_eq!(dropped.get(), 1, "unattached external bytes triggered collection of dead wrapper");
+
+            // Large negative adjustments clamp unattached bytes at 0 and preserve attached bytes.
+            assert_eq!(s.adjust_external_bytes(-(100 << 20)), 128);
+            assert_eq!(s.adjust_external_bytes(isize::MIN), 128);
+            assert_eq!(s.host_external_bytes(live), 128);
+
+            // Extreme unattached adjustments use a wider aggregate and do not
+            // lose bytes on saturation past `usize::MAX`.
+            s.adjust_external_bytes(isize::MAX);
+            s.adjust_external_bytes(isize::MAX);
+            s.adjust_external_bytes(1024);
+            s.adjust_external_bytes(-isize::MAX);
+            assert_eq!(s.adjust_external_bytes(-isize::MAX), 1024 + 128);
+            assert_eq!(s.adjust_external_bytes(-1024), 128);
+        });
+    }
+
+    /// Operations that may collect (`add_host_external_bytes`,
+    /// `set_host_external_bytes`, `adjust_external_bytes`,
+    /// `collect_garbage`) always move the host stamp so an unrooted
+    /// `Local` taken before them is refused afterwards, even below threshold.
+    #[test]
+    fn external_bytes_and_gc_invalidate_unrooted_locals() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let o = s.host_object(Rc::new(1u32));
+
+            let stale = s.unrooted(o);
+            s.add_host_external_bytes(o, 1);
+            assert!(catch_unwind(AssertUnwindSafe(|| s.root(stale))).is_err(), "add invalidated Local");
+
+            let stale = s.unrooted(o);
+            s.set_host_external_bytes(o, 2);
+            assert!(catch_unwind(AssertUnwindSafe(|| s.root(stale))).is_err(), "set invalidated Local");
+
+            let stale = s.unrooted(o);
+            s.adjust_external_bytes(1);
+            assert!(catch_unwind(AssertUnwindSafe(|| s.root(stale))).is_err(), "adjust invalidated Local");
+
+            let stale = s.unrooted(o);
+            s.collect_garbage();
+            assert!(catch_unwind(AssertUnwindSafe(|| s.root(stale))).is_err(), "collect_garbage invalidated Local");
+        });
+    }
+
+    /// `Vm::collect_garbage` works directly between runs under full
+    /// evacuation and root-slot checking, moving live wrappers and
+    /// reclaiming dead ones.
+    #[test]
+    fn collect_garbage_evacuates_live_and_reclaims_dead_between_runs() {
+        struct Track(Rc<Cell<u32>>);
+        impl Drop for Track {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        vm.set_gc_slots_check();
+        let dropped = Rc::new(Cell::new(0));
+        let live_g = vm.with_handles(|s| {
+            let live = s.host_object_with_slots(Rc::new(42u32), 1);
+            let inner = s.host_object(Rc::new(99u32));
+            s.set_host_slot(live, 0, inner);
+            s.add_host_external_bytes(live, 512);
+            s.scope(|t, _| {
+                let dead = t.host_object(Rc::new(Track(Rc::clone(&dropped))));
+                t.add_host_external_bytes(dead, 1024);
+            });
+            s.persist(live)
+        });
+        let before_addr = live_g.local().value().to_bits();
+        // First full collection reclaims the dead wrapper and promotes `live`;
+        // `Evacuate::All` alternates even and odd block parities, so two more
+        // full collections guarantee `live`'s block is chosen and evacuated.
+        vm.collect_garbage();
+        assert_eq!(dropped.get(), 1, "dead wrapper reclaimed between runs");
+        assert_eq!(vm.external_bytes(), 512, "only live wrapper's bytes remain");
+        vm.collect_garbage();
+        vm.collect_garbage();
+        let after_addr = live_g.local().value().to_bits();
+        if moves() {
+            assert_ne!(before_addr, after_addr, "live wrapper moved during between-runs evacuation");
+        }
+        vm.with_handles(|s| {
+            let live = s.local(&live_g);
+            assert_eq!(*s.host_data::<u32>(live).unwrap(), 42);
+            let slot = s.host_slot(live, 0);
+            assert_eq!(*s.host_data::<u32>(slot).unwrap(), 99);
+        });
+        drop(live_g);
+        vm.verify_heap();
+    }
+
+    /// A `Local` captured via `Global::local()` inside a finalizer during
+    /// an ordinary JS-triggered collection (`$262.gc()`, outside
+    /// `collect_full_for_host`) must be rejected as stale once the
+    /// finalizer pass ends (independently exercising `Finish::drop`'s
+    /// stamp advance).
+    #[test]
+    fn finalizer_captured_local_during_js_gc_is_rejected_as_stale() {
+        struct Spy {
+            target: cloison::vm::Global,
+            captured: Rc<Cell<Option<Local>>>,
+        }
+        fn spy_finalize(_: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let spy = h.data::<Spy>().unwrap();
+            spy.captured.set(Some(spy.target.local()));
+        }
+
+        let mut vm = Vm::new();
+        let captured = Rc::new(Cell::new(None));
+        vm.with_handles(|s| {
+            let target = s.host_object(Rc::new(123u32));
+            let target_g = s.persist(target);
+            s.scope(|t, _| {
+                t.host_object_with_finalizer(
+                    Rc::new(Spy { target: target_g.clone(), captured: Rc::clone(&captured) }),
+                    0,
+                    spy_finalize,
+                );
+            });
+            // Trigger collection strictly through JS (`$262.gc()`), never
+            // entering `collect_full_for_host`.
+            s.run(&js("$262.gc()")).unwrap();
+            let stolen = captured.take().expect("finalizer ran during JS GC and captured Local");
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| s.root(stolen))).is_err(),
+                "Local captured inside finalizer during JS GC must be rejected as stale"
+            );
+            drop(target_g);
+        });
+    }
+}

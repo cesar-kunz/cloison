@@ -786,8 +786,25 @@ While `Gc::in_finalize` is non-zero, `Heap::alloc` panics in debug and
 `cx::FinalizeCx` (not a `RawCx`, so it cannot open a scope or run
 JavaScript) and a `cx::FinalizeHandle` (holding only the dead box's
 payload, never the dead cell's address, so the cell cannot be
-resurrected). Through `FinalizeCx`, a hook may read host data or clear
-a host slot on a live `Global` of the same VM without allocating.
+resurrected). Through `FinalizeCx`, a hook may read host data or clear a host slot on a live
+`Global` of the same VM without allocating.
+
+Off-heap memory held behind host payloads paces full collections in the
+same way as `SharedArrayBuffer` blocks (`src/shared.rs`): each
+`cx::HostData` carries `external_bytes: Cell<usize>`, updated by
+`HandleScope::add_host_external_bytes`, `remove_host_external_bytes`, and
+`set_host_external_bytes` (with VM-wide unattached adjustments via
+`Vm::adjust_external_bytes` / `HandleScope::adjust_external_bytes`).
+`Gc::host_external_at` starts at `FULL_MIN` (64 MiB), doubles when
+crossed (triggering a full collection immediately via
+`Vm::collect_full_for_host`, whether inside a run or between runs, so
+large dead payloads are reclaimed even with no JavaScript allocations),
+and lowers back toward `max(2 * live, FULL_MIN)` as dead boxes are
+pruned in `Vm::prune_host_data` or bytes are removed. The host is
+responsible for the reported counts: the numbers only pace collections
+and cannot affect memory safety. `Vm::collect_garbage` /
+`HandleScope::collect_garbage` exposes an explicit full collection on
+demand.
 
 The stacks' words are not consulted, where the patterns' are for one a
 builtin holds across user code that may replace the object's. Nothing

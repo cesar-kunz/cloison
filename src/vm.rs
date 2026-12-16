@@ -8384,7 +8384,9 @@ impl Vm {
     /// set on its code, which is what `intrinsics::is_constructor` reads
     /// for a `Class::Native` object, so `new` reaches the callback
     /// instead of failing. The callback is told by
-    /// `crate::cx::HostCall::is_construct` and must return an object.
+    /// `crate::cx::HostCall::is_construct`, and is given the instance as
+    /// `this`: what it returns is `new`'s value only if it is an object,
+    /// and the instance otherwise.
     pub(crate) fn host_constructor_with(
         &mut self,
         name: &str,

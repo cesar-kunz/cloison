@@ -422,10 +422,11 @@ impl HostCall<'_> {
 
     /// `new.target`: the constructor `new` named -- this function, or
     /// the subclass whose `super()` reached it -- and `undefined` for an
-    /// ordinary call. Its `prototype` is what the object a constructor
-    /// returns is given by the engine, so a callback that returns a
-    /// plain object need not read this at all; one that makes its object
-    /// from a subclass's prototype itself does.
+    /// ordinary call. Its `prototype` is already on the instance the
+    /// call carries as [`HostCall::this`], so a callback that fills that
+    /// in and returns it need not read this at all; one that makes an
+    /// object of its own, which overrides the instance, reads it to give
+    /// that object the right prototype.
     pub fn new_target(&self) -> Local {
         if self.new_target == Value::EMPTY { Local::UNDEFINED } else { Local::tagged(self.new_target, self.stamp) }
     }

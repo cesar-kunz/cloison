@@ -755,19 +755,39 @@ allows). Rust-side resources reachable from cells
 (`Vm::prune_regexps`), once no live `RegExp` uses them, none was used
 during the marking and no frame holds one.
 
-The host's data is freed the same way, and it is the one finalizer the
-embedding API has. An object the host made (`Class::Host`,
-`Vm::host_object`) names a box of `Vm::host_data`, which the marking
-follows and marks (`gc::mark_host_data`, where a `RegExp`'s pattern is
-marked). `Vm::prune_host_data` takes out the boxes the marking did not
-reach, in the same pause, and `collect_from` drops them at its end, once
-nothing of the collection reads the heap any more: the payload's `Drop`
-is the host's code, and the binding layer's usual payload holds a
-`Global` of a callback and releases it, which writes a root slot this
-collection has already marked from (dropped where they are taken out,
-200 such payloads tripped `CLOISON_GC_SLOTS`' root-slot check).
-Dropping the box drops the engine's `Rc` of the payload, and the host's
-`Drop` runs then if the host holds no clone of its own.
+The host's data is freed the same way, and an object the host made
+(`Class::Host`, `Vm::host_object`, `Vm::host_object_with_slots`,
+`HandleScope::host_object_with_finalizer`) names a box of
+`Vm::host_data`, which the marking follows and marks
+(`gc::mark_host_data`, where a `RegExp`'s pattern is marked).
+`Vm::prune_host_data` takes out the boxes the marking did not reach, in
+the same pause, and `collect_from` hands them to `Vm::finalize_host_data`
+at its end — after weak references are cleared, after evacuation and
+sweep start, while the marker/sweeper thread is still paused, and before
+the mutator can allocate again. Any remaining live host objects run the
+same pass on `Vm::drop` (after unbinding JIT versions, pausing the
+marker thread, and checking `Vm::poisoned()` so neither an aborted
+collection nor a marker-thread panic runs finalizers on a damaged heap).
+
+`Vm::finalize_host_data` raises `Gc::in_finalize` across both the hooks
+and the payload drops, runs each box's optional `cx::HostFinalizer` once
+on the VM's owner thread (keeping all dead boxes owned until every hook
+returns), and then drops the boxes so each payload's `Drop` runs if the
+host holds no clone of its own. The hook runs when the JavaScript
+wrapper dies even if the host still keeps an `Rc` clone of the payload.
+Running at the end of `collect_from` also avoids tripping
+`CLOISON_GC_SLOTS`' root-slot check when a hook or payload `Drop`
+releases a `Global` (dropped where boxes are taken out, 200 such
+payloads tripped the check).
+
+While `Gc::in_finalize` is non-zero, `Heap::alloc` panics in debug and
+`gc-check` builds, and `Vm::collect_from`, `HandleScope::on`, and
+`Vm::host_enter` panic unconditionally. A hook receives a
+`cx::FinalizeCx` (not a `RawCx`, so it cannot open a scope or run
+JavaScript) and a `cx::FinalizeHandle` (holding only the dead box's
+payload, never the dead cell's address, so the cell cannot be
+resurrected). Through `FinalizeCx`, a hook may read host data or clear
+a host slot on a live `Global` of the same VM without allocating.
 
 The stacks' words are not consulted, where the patterns' are for one a
 builtin holds across user code that may replace the object's. Nothing
@@ -807,14 +827,15 @@ its handles, SpiderMonkey's reserved slots against its roots, the slots
 being where Servo's bindings keep a reflector's references into
 JavaScript.
 
-A payload's `Drop` still runs inside a collection, so it may release a
-resource and drop what it holds of the VM's, but not reach the VM or run
-JavaScript — as a finalizer must in the engines a host comes from. A
-host function's data is not in these boxes: it lives in the function's
-own `Code`, so it is dropped when that code is freed, two collections
-after the function died (`condemn_codes` condemns it, the next
-`Collection::Start` or `Collection::Full` frees it) and inside a pause
-just the same, under the same rule.
+A finalizer hook and a payload's `Drop` both run at the end of a
+collection under `Gc::in_finalize`, so they may release resources, drop
+`Global`s, and clear host slots on live `Global`s through `FinalizeCx`,
+but may not allocate in the GC heap, resurrect the dead cell, or run
+JavaScript. A host function's data is not in these boxes: it lives in
+the function's own `Code`, so it is dropped when that code is freed, two
+collections after the function died (`condemn_codes` condemns it, the
+next `Collection::Start` or `Collection::Full` frees it) and inside a
+pause just the same, under the same rule.
 
 Nothing else needs a finalizer.
 

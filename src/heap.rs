@@ -547,6 +547,8 @@ impl Heap {
     /// write all a collection may read.
     #[inline]
     pub(crate) fn alloc(&mut self, bytes: usize) -> *mut u8 {
+        #[cfg(any(debug_assertions, feature = "gc-check"))]
+        assert_eq!(self.gc.in_finalize, 0, "allocation inside a host finalizer");
         debug_assert!(bytes.is_multiple_of(GRANULE) && bytes > 0);
         let p = self.ptr;
         // (Past `LARGE`, a cell of its own blocks: in a small block, a card

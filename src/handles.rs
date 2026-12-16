@@ -386,6 +386,7 @@ impl HandleScope<'_, '_> {
     pub(crate) fn on<R>(cx: &RawCx, f: impl for<'s> FnOnce(&mut HandleScope<'_, 's>) -> R) -> R {
         // SAFETY: nothing of the VM's runs between here and the call.
         let vm = unsafe { cx.vm_mut() };
+        assert_eq!(vm.heap.gc.in_finalize, 0, "HandleScope opened inside a host finalizer");
         let (base, depth) = (vm.handles.len(), vm.host_scopes + 1);
         vm.host_scopes = depth;
         f(&mut HandleScope { cx, base, depth, brand: PhantomData })
@@ -698,6 +699,49 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// ```
     pub fn host_object_with_slots<T: 'static>(&mut self, data: std::rc::Rc<T>, slots: usize) -> ScopedLocal<'s> {
         let o = self.vm_mut().host_object_with_slots(data, slots);
+        self.root_value(crate::object::object_value(o.ptr()))
+    }
+
+    /// [`HandleScope::host_object_with_slots`] with an owner-thread
+    /// finalizer (`finalize`), run once when a full collection finds
+    /// the object dead (and on [`Vm::drop`] if it is still live).
+    ///
+    /// Unlike the payload's `Drop`, `finalize` runs when the JavaScript
+    /// wrapper dies even if the host still holds an `Rc` clone of
+    /// `data`, and receives a [`crate::cx::FinalizeCx`] that can
+    /// inspect or clear host slots on live [`Global`]s of the same VM
+    /// without allocating or running script (see
+    /// [`crate::cx::HostFinalizer`]).
+    ///
+    /// ```
+    /// use std::cell::Cell;
+    /// use std::rc::Rc;
+    /// use cloison::cx::{FinalizeCx, FinalizeHandle};
+    ///
+    /// struct Node { finalized: Cell<u32> }
+    ///
+    /// fn on_finalize(_: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+    ///     let n = h.data::<Node>().unwrap();
+    ///     n.finalized.set(n.finalized.get() + 1);
+    /// }
+    ///
+    /// let mut vm = cloison::vm::Vm::new();
+    /// let node = Rc::new(Node { finalized: Cell::new(0) });
+    /// vm.with_handles(|s| {
+    ///     s.scope(|t, _| {
+    ///         t.host_object_with_finalizer(Rc::clone(&node), 0, on_finalize);
+    ///     });
+    ///     s.run(&cloison::js::compile("for (var i = 0; i < 1e5; i++) var x = {i}; $262.gc();").unwrap()).unwrap();
+    /// });
+    /// assert_eq!(node.finalized.get(), 1);
+    /// ```
+    pub fn host_object_with_finalizer<T: 'static>(
+        &mut self,
+        data: std::rc::Rc<T>,
+        slots: usize,
+        finalize: crate::cx::HostFinalizer,
+    ) -> ScopedLocal<'s> {
+        let o = self.vm_mut().host_object_with(data, slots, Some(finalize));
         self.root_value(crate::object::object_value(o.ptr()))
     }
 

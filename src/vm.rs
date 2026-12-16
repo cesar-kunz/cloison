@@ -4646,6 +4646,7 @@ impl Vm {
     /// needs that base, so none runs that the tag doesn't tell, whichever
     /// entry is added later.
     fn host_enter(&mut self) {
+        assert_eq!(self.heap.gc.in_finalize, 0, "VM operation inside a host finalizer");
         self.globals.stamp.set(next_stamp());
         self.host_error = None;
     }
@@ -8320,7 +8321,7 @@ impl Vm {
     /// names the box this VM keeps the host's payload in (see
     /// [`crate::cx`], `Class::Host`).
     pub(crate) fn host_object(&mut self, data: std::rc::Rc<dyn std::any::Any>) -> Obj {
-        self.host_object_with_slots(data, 0)
+        self.host_object_with(data, 0, None)
     }
 
     /// [`Vm::host_object`] with `slots` slots of its own for JavaScript
@@ -8331,8 +8332,19 @@ impl Vm {
     /// does and dies with it, where a [`Global`]'s is kept whatever
     /// reaches it: the two kinds of reference a host holds, a root it
     /// owns and an edge its object owns.
-    #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
     pub(crate) fn host_object_with_slots(&mut self, data: std::rc::Rc<dyn std::any::Any>, slots: usize) -> Obj {
+        self.host_object_with(data, slots, None)
+    }
+
+    /// [`Vm::host_object_with_slots`] with an optional owner-thread
+    /// finalizer (`finalize`, see [`crate::cx::HostFinalizer`]).
+    #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
+    pub(crate) fn host_object_with(
+        &mut self,
+        data: std::rc::Rc<dyn std::any::Any>,
+        slots: usize,
+        finalize: Option<crate::cx::HostFinalizer>,
+    ) -> Obj {
         // The cell first, its slots next, the box last. Nothing between
         // them but allocation, which asks for a collection and never
         // makes one (`Heap::alloc_slow` sets `requested`, which the next
@@ -8360,14 +8372,23 @@ impl Vm {
         // since a marking that prunes is a complete one and marks every
         // live object's box, but it costs a word and it means a box is
         // never younger than the epoch it would be judged by.)
-        let box_ =
-            Box::new(crate::cx::HostData { mark: std::sync::atomic::AtomicU32::new(crate::gc::code_epoch()), data });
+        let box_ = Box::new(crate::cx::HostData {
+            mark: std::sync::atomic::AtomicU32::new(crate::gc::code_epoch()),
+            data,
+            finalize,
+        });
         let at: *const crate::cx::HostData = &*box_;
         self.host_data.push(box_);
         // SAFETY: a new cell, young, which the marker skips; the word is
         // never written again (`gc::mark_host_data` reads it Relaxed).
         unsafe { (*o.ptr()).code.init(at.cast::<Code>()) };
         o
+    }
+
+    /// Whether this VM is currently running its host finalization pass
+    /// ([`crate::cx::HostFinalizer`]).
+    pub fn is_finalizing(&self) -> bool {
+        self.heap.gc.in_finalize > 0
     }
 
     /// The slots of `v`'s the host keeps JavaScript values in
@@ -12128,6 +12149,12 @@ impl Global {
     pub fn is_of(&self, vm: &Vm) -> bool {
         std::rc::Rc::ptr_eq(&self.globals, &vm.globals)
     }
+
+    /// The raw value in this slot (for callers that already checked
+    /// [`Global::is_of`]).
+    pub(crate) fn raw_value(&self) -> Value {
+        self.globals.slots.borrow()[self.slot as usize]
+    }
 }
 
 impl Clone for Global {
@@ -12323,7 +12350,22 @@ impl Drop for Vm {
         if !self.entered_at.is_null() {
             moved_running("its drop")
         }
+        // Unbind mutually-referencing JIT versions first: a panicking
+        // finalizer below must not skip releasing them, and no
+        // `FinalizeCx` operation needs executable JIT code.
         self.unbind_versions();
+        // Pause the background marker/sweeper thread and capture the
+        // full poison state (including any marker-thread panic) *before*
+        // dropping the marker, which discards the panic record.
+        if let Some(m) = &self.heap.gc.marker {
+            m.pause();
+        }
+        let poisoned = self.poisoned();
+        self.heap.gc.marker = None;
+        if !poisoned {
+            let dead = std::mem::take(&mut self.host_data);
+            self.finalize_host_data(dead);
+        }
     }
 }
 

@@ -188,7 +188,7 @@ use std::sync::atomic::AtomicU32;
 use crate::handles::HandleScope;
 use crate::raw::{Live, ObjectPtr};
 use crate::value::Value;
-use crate::vm::{Local, Vm};
+use crate::vm::{Global, Local, Vm};
 
 /// A VM reached by pointer, for a host that the VM calls back into (see
 /// the [module](self)): held as `&RawCx`, never as `&mut`.
@@ -215,6 +215,14 @@ impl RawCx {
     /// the innermost open scope (see the [module](self)).
     pub fn scope<R>(&self, f: impl for<'s> FnOnce(&mut HandleScope<'_, 's>) -> R) -> R {
         HandleScope::on(self, f)
+    }
+
+    /// Whether this VM is currently running its host finalization pass
+    /// ([`HostFinalizer`]).
+    pub fn is_finalizing(&self) -> bool {
+        // SAFETY: reads a single plain `u32` counter on the VM while
+        // nothing runs or mutates it concurrently (`RawCx` is `!Sync`).
+        unsafe { self.vm() }.is_finalizing()
     }
 
     /// The VM, to look at. Nothing may run or collect while it is
@@ -440,6 +448,153 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
     }
 }
 
+/// A host object's finalizer: run once, on the VM's thread, after a
+/// full marking finds the object dead (and on [`Vm::drop`] for any
+/// still live).
+///
+/// Unlike a payload's `Drop`, it receives a [`FinalizeCx`] (not a
+/// [`RawCx`]) and a [`FinalizeHandle`] naming the dead object's payload,
+/// so it runs when the JavaScript wrapper dies even if the host still
+/// holds an `Rc` clone of the payload, and can update host state on
+/// live [`Global`]s of the same VM (for example, clearing an owner slot
+/// on a sibling that outlived its owner).
+///
+/// The pass runs at the end of a full collection, after weak references
+/// are cleared and before storage is reused. While it runs, the hook
+/// may not allocate on the GC heap, collect, open a [`HandleScope`],
+/// run JavaScript or resurrect the dead cell: the types enforce the
+/// last three at compile time, and `Vm::is_finalizing` enforces the
+/// rest at run time.
+///
+/// If a finalizer panics, unwinding aborts the pass: remaining hooks in
+/// that pass do not run, the remaining dead payloads drop while
+/// `is_finalizing()` is still `true`, and (when inside a collection)
+/// the VM is left [`poisoned`](Vm::poisoned).
+pub type HostFinalizer = fn(&FinalizeCx<'_>, &FinalizeHandle<'_>);
+
+/// The VM, as a [`HostFinalizer`] sees it: non-allocating, non-script,
+/// and bound to the finalizer call.
+///
+/// Neither [`HandleScope`], `run`, `call` nor `construct` exists on it;
+/// it exposes only operations on live [`Global`]s of this VM that never
+/// allocate or run JavaScript.
+///
+/// A `FinalizeCx` cannot escape its hook or cross threads:
+///
+/// ```compile_fail,E0521
+/// use cloison::cx::{FinalizeCx, FinalizeHandle};
+/// thread_local!(static KEPT: std::cell::Cell<Option<&'static FinalizeCx<'static>>> = const { std::cell::Cell::new(None) });
+/// fn escape(cx: &FinalizeCx<'_>, _: &FinalizeHandle<'_>) {
+///     KEPT.with(|k| k.set(Some(cx)));
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<cloison::cx::FinalizeCx<'static>>();
+/// ```
+pub struct FinalizeCx<'a> {
+    cx: &'a RawCx,
+}
+
+impl !Send for FinalizeCx<'_> {}
+impl !Sync for FinalizeCx<'_> {}
+
+impl FinalizeCx<'_> {
+    #[inline]
+    fn vm(&self) -> &Vm {
+        // SAFETY: no operation of the VM's runs concurrently while this
+        // borrow lives; `FinalizeCx` exposes no reentrant operation.
+        unsafe { self.cx.vm() }
+    }
+
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    fn vm_mut(&self) -> &mut Vm {
+        // SAFETY: derived for one non-reentrant operation and dropped
+        // before returning; `FinalizeCx` is `!Sync` and no other
+        // reference to the VM is live.
+        unsafe { self.cx.vm_mut() }
+    }
+
+    /// Always `true`: this context is handed out only inside a host
+    /// finalizer pass.
+    pub fn is_finalizing(&self) -> bool {
+        self.vm().is_finalizing()
+    }
+
+    /// The payload of a live host object or host function held in `g`,
+    /// cloned out: `None` for any other value, and for a `T` that is
+    /// not the type it was made with. Panics if `g` belongs to another
+    /// VM.
+    pub fn host_data<T: 'static>(&self, g: &Global) -> Option<Rc<T>> {
+        let vm = self.vm();
+        assert!(g.is_of(vm), "FinalizeCx::host_data: a Global of another VM");
+        vm.host_data_of(g.raw_value()).cloned()?.downcast::<T>().ok()
+    }
+
+    /// How many host slots a live object held in `g` has: 0 for
+    /// anything else. Panics if `g` belongs to another VM.
+    pub fn host_slots(&self, g: &Global) -> usize {
+        let vm = self.vm();
+        assert!(g.is_of(vm), "FinalizeCx::host_slots: a Global of another VM");
+        vm.host_slots(g.raw_value())
+    }
+
+    /// Clear slot `i` of a live host object held in `g` to `undefined`
+    /// without allocating. Panics if `g` belongs to another VM or is
+    /// not a host object with more than `i` slots.
+    pub fn clear_host_slot(&self, g: &Global, i: usize) {
+        let v = {
+            let vm = self.vm();
+            assert!(g.is_of(vm), "FinalizeCx::clear_host_slot: a Global of another VM");
+            g.raw_value()
+        };
+        self.vm_mut().set_host_slot(v, i, Value::UNDEFINED);
+    }
+}
+
+/// The dead host object a [`HostFinalizer`] is cleaning up.
+///
+/// The JavaScript cell itself is already unreachable (and may already
+/// be freed or queued for sweeping), so this handle carries only the
+/// host payload that outlived it: no [`Local`],
+/// [`ScopedLocal`](crate::handles::ScopedLocal) or [`Global`] can be
+/// obtained from it, and the dead object cannot be resurrected.
+///
+/// A `FinalizeHandle` cannot escape its hook or cross threads:
+///
+/// ```compile_fail,E0521
+/// use cloison::cx::{FinalizeCx, FinalizeHandle};
+/// thread_local!(static KEPT: std::cell::Cell<Option<&'static FinalizeHandle<'static>>> = const { std::cell::Cell::new(None) });
+/// fn escape(_: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+///     KEPT.with(|k| k.set(Some(h)));
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<cloison::cx::FinalizeHandle<'static>>();
+/// ```
+pub struct FinalizeHandle<'a> {
+    data: &'a Rc<dyn Any>,
+}
+
+impl !Send for FinalizeHandle<'_> {}
+impl !Sync for FinalizeHandle<'_> {}
+
+impl FinalizeHandle<'_> {
+    /// The dead object's payload, if it has type `T`.
+    pub fn data<T: 'static>(&self) -> Option<&T> {
+        self.data.downcast_ref::<T>()
+    }
+
+    /// A cloned [`Rc`] of the dead object's payload, if it has type `T`.
+    pub fn data_rc<T: 'static>(&self) -> Option<Rc<T>> {
+        Rc::clone(self.data).downcast::<T>().ok()
+    }
+}
+
 /// A host's data, as the VM holds it for the object naming it
 /// ([`Class::Host`](crate::layout::Class::Host)): boxed, so the address
 /// in that object's `code` word stays put while the VM's table of them
@@ -448,9 +603,172 @@ pub(crate) struct HostData {
     /// The marking it was last found live in, by a host object holding
     /// it (as a `Code`'s and a `regexp::Regex`'s `mark`, and written by
     /// the marker thread too): a full marking that does not find it
-    /// drops it.
+    /// finalizes and drops it.
     pub(crate) mark: AtomicU32,
     /// What the host put there, which the host may hold a clone of (see
     /// the [module](self)).
     pub(crate) data: Rc<dyn Any>,
+    /// Optional owner-thread cleanup hook run when a full collection
+    /// finds the object dead (or when the VM drops while it is live).
+    pub(crate) finalize: Option<HostFinalizer>,
+}
+
+impl Vm {
+    /// Run the finalizer of each dead host object in `dead` (keeping
+    /// every box owned until all hooks return) and then drop the boxes.
+    ///
+    /// Both the hooks and the payload drops run with `in_finalize`
+    /// raised so that any attempt to allocate in the GC heap, collect,
+    /// open a handle scope or enter a host operation fails loudly. If a
+    /// hook panics, remaining hooks in `dead` do not run; `dead` drops
+    /// while `in_finalize` is still raised before the guard resets it.
+    #[expect(clippy::vec_box, reason = "each box's address was held by the dead object")]
+    pub(crate) fn finalize_host_data(&mut self, dead: Vec<Box<HostData>>) {
+        if dead.is_empty() {
+            return;
+        }
+        self.heap.gc.in_finalize += 1;
+        let p: *mut Vm = self;
+        /// Restores `in_finalize` as the pass returns or unwinds.
+        struct Finish(*mut Vm);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is the VM this pass was entered
+                // with, alive for the pass; no hook runs after this.
+                unsafe { &mut *self.0 }.heap.gc.in_finalize -= 1;
+            }
+        }
+        let _finish = Finish(p);
+        // (Bound after `_finish` so that even on unwind `dead` drops
+        // while `in_finalize` is still raised.)
+        let dead = dead;
+        for d in &dead {
+            if let Some(f) = d.finalize {
+                // SAFETY: `p` is the VM this pass was entered with and
+                // is not used through `self` again; `FinalizeCx` holds
+                // `&RawCx` (`UnsafeCell<Vm>`) and borrows nothing across
+                // operations.
+                let cx = FinalizeCx { cx: unsafe { RawCx::from_ptr(p) } };
+                let handle = FinalizeHandle { data: &d.data };
+                f(&cx, &handle);
+            }
+        }
+        drop(dead);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn js(src: &str) -> crate::asm::Checked {
+        crate::js::compile(src).expect("compile")
+    }
+
+    #[cfg(any(debug_assertions, feature = "gc-check"))]
+    #[test]
+    #[should_panic(expected = "allocation inside a host finalizer")]
+    fn finalizer_allocation_panics_in_checked_build() {
+        fn bad(cx: &FinalizeCx<'_>, _: &FinalizeHandle<'_>) {
+            let _ = cx.vm_mut().heap.alloc(16);
+        }
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            s.scope(|t, _| {
+                t.host_object_with_finalizer(Rc::new(1u32), 0, bad);
+            });
+            s.run(&js("$262.gc()")).unwrap();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "collection inside a host finalizer")]
+    fn finalizer_nested_collection_panics() {
+        fn bad(cx: &FinalizeCx<'_>, _: &FinalizeHandle<'_>) {
+            cx.vm_mut().collect_full_now();
+        }
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            s.scope(|t, _| {
+                t.host_object_with_finalizer(Rc::new(1u32), 0, bad);
+            });
+            s.run(&js("$262.gc()")).unwrap();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "HandleScope opened inside a host finalizer")]
+    fn finalizer_opening_handle_scope_panics() {
+        fn bad(cx: &FinalizeCx<'_>, _: &FinalizeHandle<'_>) {
+            cx.cx.scope(|_| {});
+        }
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            s.scope(|t, _| {
+                t.host_object_with_finalizer(Rc::new(1u32), 0, bad);
+            });
+            s.run(&js("$262.gc()")).unwrap();
+        });
+    }
+
+    #[test]
+    fn finalizer_sees_weak_entries_already_cleared() {
+        struct Seen(Cell<Option<usize>>);
+        fn check(cx: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let s = h.data::<Seen>().expect("payload");
+            s.0.set(Some(cx.vm().weak_entry_count()));
+        }
+        let mut vm = Vm::new();
+        let seen = Rc::new(Seen(Cell::new(None)));
+        vm.with_handles(|s| {
+            s.run(&js("var wm = new WeakMap();")).unwrap();
+            s.scope(|t, _| {
+                let o = t.host_object_with_finalizer(Rc::clone(&seen), 0, check);
+                let g = t.global_object();
+                let k = t.intern("tmp");
+                t.set(g, k, o).unwrap();
+                t.run(&js("wm.set(tmp, {v: 1}); delete globalThis.tmp;")).unwrap();
+            });
+            // Clobber frame registers and run a full collection.
+            s.run(&js("for (var i = 0; i < 1e4; i++) var x = {i}; $262.gc();")).unwrap();
+        });
+        assert_eq!(seen.0.get(), Some(0), "weak map entry was cleared before finalizer ran");
+    }
+
+    #[test]
+    fn panicking_finalizer_in_vm_drop_still_releases_compiled_versions() {
+        fn boom(_: &FinalizeCx<'_>, _: &FinalizeHandle<'_>) {
+            panic!("finalizer panic during Vm::drop");
+        }
+        let before = crate::jit::alive_versions();
+        let mut vm = Vm::new();
+        vm.set_tier_back_edges(1);
+        let m = js(r#"
+            function a(n) { return n <= 0 ? 1 : b(n - 1); }
+            function b(n) { return n <= 0 ? 2 : a(n - 1); }
+            var total = 0;
+            for (var i = 0; i < 400; i++) total += a(10);
+            total
+        "#);
+        vm.with_handles(|s| {
+            let r = s.run(&m).unwrap();
+            assert_eq!(s.to_number(r).unwrap(), 400.0);
+            let o = s.host_object_with_finalizer(Rc::new(1u32), 0, boom);
+            let g = s.global_object();
+            let k = s.intern("keep");
+            s.set(g, k, o).unwrap();
+        });
+        // (When JIT is enabled, `a` and `b` have compiled versions whose
+        // direct-call sites mutually hold each other until `unbind_versions`.)
+        let had_jit = crate::jit::alive_versions() > before;
+        if std::env::var_os("CLOISON_NO_JIT").is_none() {
+            assert!(had_jit, "mutually calling functions should have compiled versions");
+            assert!(vm.jit_bound_direct_calls("a") > 0, "`a` should bind a direct call to `b`");
+            assert!(vm.jit_bound_direct_calls("b") > 0, "`b` should bind a direct call to `a`");
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(vm)));
+        assert!(res.is_err(), "teardown finalizer panicked");
+        assert_eq!(crate::jit::alive_versions(), before, "all compiled versions released despite panicking finalizer");
+    }
 }

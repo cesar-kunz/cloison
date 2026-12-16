@@ -3624,6 +3624,49 @@ mod host_realms {
         });
     }
 
+    /// An error the runtime makes inside a realm is that realm's, even
+    /// when the host carries it out: the object is made while the realm
+    /// that threw is current, not when something later asks for it.
+    /// Carried out unmade, it became the outer realm's `TypeError`.
+    #[test]
+    fn an_error_made_in_a_realm_belongs_to_it() {
+        use cloison::cx::{HostCall, RawCx};
+        use cloison::handles::Realm;
+        use std::cell::Cell;
+
+        thread_local! {
+            static INNER: Cell<Option<Realm>> = const { Cell::new(None) };
+        }
+
+        /// Enters the inner realm, lets the runtime throw there, and
+        /// hands the error to its caller in the outer one.
+        fn boom(cx: &RawCx, _: &HostCall<'_>) -> cloison::vm::Result<Local> {
+            cx.scope(|s| {
+                let r = INNER.with(|c| c.get()).expect("the inner realm");
+                let e = s.with_realm(r, |s| s.run(&js("null.x")).expect_err("threw inside"));
+                Err(s.rethrow(e))
+            })
+        }
+
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let b = s.create_realm();
+            INNER.with(|c| c.set(Some(b)));
+            let theirs = s.with_realm(b, |s| s.run(&js("TypeError")).expect("its TypeError"));
+            let g = s.global_object();
+            let k = s.intern("Inner");
+            s.set(g, k, theirs).expect("set");
+            let f = s.host_function("boom", 0, boom);
+            let k = s.intern("boom");
+            s.set(g, k, f).expect("set");
+            let src = "var out; try { boom() } catch (e) { \
+                       out = (e instanceof Inner) + ',' + (e instanceof TypeError) + \
+                             ',' + (e.constructor === Inner) } out";
+            let r = s.run(&js(src)).expect("the script");
+            assert_eq!(s.display(r), "true,false,true", "the inner realm's TypeError, not this realm's");
+        });
+    }
+
     /// A collection moves what a realm's global names, and the handle
     /// the host read it through follows it.
     #[test]

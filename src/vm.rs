@@ -4739,6 +4739,23 @@ impl Vm {
     /// error is the one [`Vm::uncaught_message`] reads the value of.
     fn host_leave<T>(&mut self, mut r: Result<T>) -> Result<T> {
         if let Err(e) = &mut r {
+            // An error the engine made carries a message and no object
+            // until something asks for one, and the object made then is
+            // whatever realm is current then. Made here, it is made
+            // while the realm that threw is still current -- this is the
+            // operation's own way out, and a caller that entered a realm
+            // for it leaves afterwards -- so a host that carries an
+            // error out of `HandleScope::with_realm` hands its caller
+            // that realm's `TypeError`, which is what a browser needs of
+            // a frame. `realm::run_in` does the same for the engine's
+            // own crossings.
+            //
+            // Only with a realm to get wrong: with one there is nothing
+            // to choose, and an error stays a message with nothing
+            // allocated, which is what every failed operation wants.
+            if !self.realms.is_empty() {
+                *e = crate::realm::own_error(self, std::mem::replace(e, Error(String::new(), None, 0)));
+            }
             e.2 = self.globals.stamp.get();
             self.host_error = e.1.filter(|v| v.is_cell()).map(|v| (v, e.2));
             // An error object's message, for when its value is no longer

@@ -9004,6 +9004,23 @@ impl Vm {
     /// `intrinsics::construct` that the constructor gave its object the
     /// prototype itself, and a host callback that returns a plain object
     /// has not, so the engine must still do it.
+    /// Runs `f` as a construct of its own: what `new.target` was for
+    /// the construct the host was called from is put aside and restored
+    /// after, so a callback that constructs something -- itself, even --
+    /// does not hand the nested call the outer `new.target`.
+    ///
+    /// `native_new_target` names the callee it was parked for, and that
+    /// is not enough to tell two constructions of the same function
+    /// apart: `Reflect.construct(F, [], Sub)` whose callback constructs
+    /// `F` again would give the inner call `Sub`, where `new F()` must
+    /// give `F`.
+    pub(crate) fn own_construct<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        let outer = std::mem::replace(&mut self.native_new_target, (Value::EMPTY, Value::EMPTY));
+        let r = f(self);
+        self.native_new_target = outer;
+        r
+    }
+
     pub(crate) fn host_new_target(&self, callee: Value) -> Value {
         if self.native_new_target.0 == callee { self.native_new_target.1 } else { callee }
     }
@@ -12603,6 +12620,27 @@ impl Drop for Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `own_construct` puts the parked `new.target` aside and gives it
+    /// back: a construct the host drives is its own, not the one whose
+    /// callback asked for it.
+    ///
+    /// The window this closes cannot be reached from outside the crate
+    /// today -- `cx::host_trampoline` takes the parked entry as it
+    /// enters a host constructor, which clears it for anything nested --
+    /// so the mechanism is tested here rather than through a script. It
+    /// stays because the correctness of a nested construct should not
+    /// rest on that ordering: a native that parks an entry without
+    /// taking it, with a host callback running inside, would reopen it.
+    #[test]
+    fn own_construct_puts_the_parked_new_target_aside() {
+        let mut vm = Vm::new();
+        let outer = (Value::number(1.0), Value::number(2.0));
+        vm.native_new_target = outer;
+        let inside = vm.own_construct(|vm| vm.native_new_target);
+        assert_eq!(inside, (Value::EMPTY, Value::EMPTY), "nothing parked inside");
+        assert_eq!(vm.native_new_target, outer, "and the outer entry is back");
+    }
 
     /// A native making a string past the longest through `new_string_with`
     /// (a builder that didn't check), which leaves the RangeError for its

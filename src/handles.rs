@@ -332,7 +332,13 @@ impl<'s, 'i> Lift<'s, 'i> {
 /// since a VM only ever gains realms. (The engine's own `realm::Realm`
 /// is the intrinsics themselves, which this does not expose.)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Realm(u32);
+pub struct Realm {
+    /// The serial of the VM that made it: a realm is an index into that
+    /// VM's own list, so another VM's index names an unrelated realm,
+    /// or none.
+    vm: u64,
+    index: u32,
+}
 
 pub struct HandleScope<'vm, 's> {
     /// The VM, reached as the raw layer reaches it (see [`crate::cx`]): a
@@ -633,12 +639,26 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// });
     /// ```
     pub fn create_realm(&mut self) -> Realm {
-        Realm(crate::realm::create(self.vm_mut()))
+        let vm = self.vm_mut();
+        Realm { vm: vm.serial, index: crate::realm::create(vm) }
+    }
+
+    /// `r`'s index in this VM, or a panic if `r` is another VM's: a
+    /// realm is an index, so a foreign one would name an unrelated realm
+    /// of this VM or none, and `realm::enter` swaps the current realm
+    /// out before it indexes, so an index out of range would leave the
+    /// VM with no realm installed.
+    fn realm_index(&mut self, r: Realm) -> u32 {
+        if r.vm != self.vm_mut().serial {
+            panic!("a Realm of another VM: a realm handle belongs to the VM whose create_realm made it");
+        }
+        r.index
     }
 
     /// `r`'s global object.
     pub fn global_of(&mut self, r: Realm) -> ScopedLocal<'s> {
-        let g = crate::realm::intrinsic(self.vm_mut(), r.0, |vm| crate::object::object_value(vm.global));
+        let i = self.realm_index(r);
+        let g = crate::realm::intrinsic(self.vm_mut(), i, |vm| crate::object::object_value(vm.global));
         self.root_value(g)
     }
 
@@ -652,7 +672,8 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// inside is `r`'s `TypeError` and not the outer realm's, which is
     /// what a browser wants of an iframe.
     pub fn with_realm<R>(&mut self, r: Realm, f: impl FnOnce(&mut Self) -> R) -> R {
-        let old = crate::realm::enter(self.vm_mut(), r.0);
+        let i = self.realm_index(r);
+        let old = crate::realm::enter(self.vm_mut(), i);
         let out = f(self);
         crate::realm::enter(self.vm_mut(), old);
         out

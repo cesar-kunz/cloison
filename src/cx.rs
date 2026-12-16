@@ -443,6 +443,44 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
     // (Taken here, not in the callback: the flag is one call's, and a
     // callback that never asks would otherwise leave it set.)
     let new_target = if vm.is_construct() { vm.host_new_target(callee_v) } else { Value::EMPTY };
+    // A constructor is given the instance as `this`, made from
+    // `new.target`'s `prototype` as OrdinaryCreateFromConstructor says
+    // (§10.1.13), falling back to `%Object.prototype%` of the
+    // constructor's realm. Without it a host would have to build the
+    // object, read `new.target.prototype` and set it on every call, and
+    // one that returned a plain object -- the obvious thing to write --
+    // would get an instance of nothing: `new F() instanceof F` false and
+    // its interface's methods missing.
+    let sc = crate::brand::Scope::new(vm);
+    let mut instance = None;
+    let this = if new_target == Value::EMPTY {
+        this
+    } else {
+        let default = crate::object::object_value(vm.object_prototype);
+        let proto = if new_target != callee_v {
+            // (Taken, not read: taking is how a native tells the
+            // construct path that the prototype is its own doing, and
+            // the instance here has it already. It also gives the realm
+            // fallback for a `prototype` that is not an object.)
+            vm.take_new_target(callee, default)?
+        } else {
+            // (`new F()`: no `new.target` was parked, F being its own.)
+            let a = vm.a_prototype;
+            let p = vm.get(callee_v, a)?;
+            if crate::props::is_object(p) {
+                p
+            } else {
+                // take: stored as the new object's prototype at once.
+                crate::realm::default_proto(vm, callee_v, default)?.take()
+            }
+        };
+        // (`proto` across an allocation that may collect: rooted.)
+        let proto = sc.root(proto);
+        let o = vm.mu().new_plain(proto.peek()).root(&sc);
+        let v = o.peek();
+        instance = Some(o);
+        v
+    };
     let call = HostCall { this, args: a.slice(), callee: callee_v, stamp: vm.stamp(), new_target };
     let p: *mut Vm = vm;
     /// The call, ended as the callback returns or unwinds: what it was
@@ -477,20 +515,18 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
     match r {
         Ok(l) => {
             let v = vm.host_value(l, "a host function's result");
-            // `new` evaluates to what a constructor returns, and the
-            // engine hands a native's result straight back, so a
-            // primitive here would make `typeof new F()` a primitive.
-            // JavaScript's own constructors cannot do that: a bytecode
-            // one's `this` replaces a primitive return, and a native
-            // one makes the object itself.
-            if new_target != Value::EMPTY && !crate::props::is_object(v) {
-                let n = callee.code().live().name.clone();
-                return Err(crate::vm::Error::type_error(format!(
-                    "{n} is a host constructor: it must return an object, not {}",
-                    crate::vm::shown(v)
-                )));
+            // What a constructor returns is `new`'s value only when it
+            // is an object, and the instance otherwise (§10.2.2 step
+            // 13): `function F() { return 42 }` gives an F, not 42. A
+            // callback that returns an object of its own keeps that
+            // object's prototype, which is what an explicit object
+            // return does in JavaScript too.
+            match instance {
+                // (Read back from its handle: a collection during the
+                // callback may have moved it.)
+                Some(o) if !crate::props::is_object(v) => Ok(o.peek()),
+                _ => Ok(v),
             }
-            Ok(v)
         }
         Err(e) => Err(vm.host_thrown_error(e)),
     }

@@ -668,16 +668,22 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// built-ins do. `new` of it must return an object: a primitive is a
     /// `TypeError`, since `new` evaluates to what the callback returned
     /// and JavaScript's own constructors cannot give a primitive.
-    /// `new.target` is [`crate::cx::HostCall::new_target`]; the engine
-    /// gives the object returned the prototype of `new.target` as it
-    /// does a native's, so a callback returning a plain object need not
-    /// read it.
+    /// The callback is given the instance as `this`
+    /// ([`crate::cx::HostCall::this`]), made from `new.target`'s
+    /// `prototype` as JavaScript makes a constructor's (§10.1.13), so a
+    /// callback that fills it in and returns it -- or returns nothing in
+    /// particular -- yields an object of the interface, with its
+    /// methods. Returning an object of its own instead overrides the
+    /// instance, prototype and all, exactly as an explicit object return
+    /// does in a JavaScript constructor. `new.target` itself is
+    /// [`crate::cx::HostCall::new_target`].
     ///
     /// Unlike a function of JavaScript's it has no `prototype` property
-    /// of its own, so `class S extends C {}` of one fails until the host
-    /// defines it. That is deliberate: an interface's prototype object
-    /// is the binding layer's to make, and allocating one per
-    /// constructor that the host then replaces would be waste.
+    /// of its own, so `new C()` gives an instance of `%Object.prototype%`
+    /// and `class S extends C {}` fails until the host defines one. That
+    /// is deliberate: an interface's prototype object is the binding
+    /// layer's to make, and allocating one per constructor that the host
+    /// then replaces would be waste.
     ///
     /// ```
     /// use cloison::{handles::HandleScope, vm::{Error, Vm}};
@@ -1095,7 +1101,7 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// `new` is in JavaScript (see [`Local::construct_other`]).
     pub fn construct(&mut self, f: ScopedLocal<'s>, args: &[ScopedLocal<'s>]) -> ScopedResult<'s> {
         let f = self.now(f);
-        let r = self.with_args(args, |vm, args| f.construct_other(vm, args));
+        let r = self.with_args(args, |vm, args| vm.own_construct(|vm| f.construct_other(vm, args)));
         self.publish(r)
     }
 

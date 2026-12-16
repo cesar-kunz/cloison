@@ -3272,12 +3272,16 @@ mod host_constructors {
     use cloison::cx::{HostCall, RawCx};
     use cloison::vm::{Error, Result};
 
-    /// Makes a plain object, which is what `new` of it evaluates to.
+    /// Returns the instance the engine made, which is what a binding
+    /// layer does once it has filled it in.
+    fn keeps_the_instance(_: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+        Ok(call.this())
+    }
+
+    /// Makes an object of its own, overriding the instance: what an
+    /// explicit object return does in a JavaScript constructor too.
     fn make_object(cx: &RawCx, _: &HostCall<'_>) -> Result<Local> {
         cx.scope(|s| {
-            // (Of no prototype: `new` of a subclass replaces it with the
-            // subclass's, which is what `a_subclasss_instance_gets_its_
-            // prototype` asserts.)
             let null = s.root(Local::NULL);
             let o = s.object(null);
             Ok(s.unrooted(o))
@@ -3395,7 +3399,7 @@ mod host_constructors {
     fn a_subclasss_instance_gets_its_prototype() {
         let mut vm = Vm::new();
         vm.with_handles(|s| {
-            let c = s.host_constructor("Base", 0, make_object);
+            let c = s.host_constructor("Base", 0, keeps_the_instance);
             let g = s.global_object();
             let k = s.intern("Base");
             s.set(g, k, c).expect("set");
@@ -3409,16 +3413,133 @@ mod host_constructors {
     /// `new` evaluates to what the callback returned, so a primitive
     /// would make `typeof new C()` a primitive: the engine refuses it.
     #[test]
-    fn a_constructor_returning_a_primitive_throws() {
+    fn a_return_that_is_not_an_object_gives_the_instance() {
         let mut vm = Vm::new();
         vm.with_handles(|s| {
-            let c = s.host_constructor("Bad", 0, |_, _| Ok(Local::UNDEFINED));
+            // (As `function F() { return 42 }` gives an F, not 42:
+            // section 10.2.2 keeps the instance unless an object is
+            // returned.)
+            let c = s.host_constructor("Quiet", 0, |_, _| Ok(Local::UNDEFINED));
             let g = s.global_object();
-            let k = s.intern("Bad");
+            let k = s.intern("Quiet");
             s.set(g, k, c).expect("set");
-            let src = "var out; try { new Bad() } catch (e) { out = e.message } out";
-            let r = s.run(&js(src)).expect("caught in JavaScript");
-            assert_eq!(s.display(r), "Bad is a host constructor: it must return an object, not undefined");
+            s.run(&js("Quiet.prototype = { kind() { return 'quiet' } };")).expect("a prototype");
+            let r = s.run(&js("var o = new Quiet(); (o instanceof Quiet) + ',' + o.kind()")).expect("the script");
+            assert_eq!(s.display(r), "true,quiet");
+        });
+    }
+
+    /// `new C()` with no subclass in sight: the instance carries the
+    /// constructor's `prototype`, so an interface's methods are there.
+    /// Nothing but a subclass used to get one.
+    #[test]
+    fn a_direct_construction_gets_the_constructors_prototype() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let c = s.host_constructor("Base", 0, keeps_the_instance);
+            let g = s.global_object();
+            let k = s.intern("Base");
+            s.set(g, k, c).expect("set");
+            s.run(&js("Base.prototype = { greet() { return 42 } };")).expect("a prototype");
+            for (src, want) in [
+                ("new Base() instanceof Base", "true"),
+                ("Object.getPrototypeOf(new Base()) === Base.prototype", "true"),
+                ("new Base().greet()", "42"),
+                ("Object.getPrototypeOf(Reflect.construct(Base, [], Base)) === Base.prototype", "true"),
+                // A `prototype` that is not an object falls back to
+                // `%Object.prototype%`, as section 10.1.13 says.
+                ("Base.prototype = 7; Object.getPrototypeOf(new Base()) === Object.prototype", "true"),
+            ] {
+                let r = s.run(&js(src)).expect("the script");
+                assert_eq!(s.display(r), want, "{src}");
+            }
+        });
+    }
+
+    /// An object the callback makes itself replaces the instance and
+    /// keeps its own prototype, as an explicit object return does in
+    /// JavaScript.
+    #[test]
+    fn an_object_the_callback_returns_overrides_the_instance() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let c = s.host_constructor("Base", 0, make_object);
+            let g = s.global_object();
+            let k = s.intern("Base");
+            s.set(g, k, c).expect("set");
+            s.run(&js("Base.prototype = { greet() { return 42 } };")).expect("a prototype");
+            let r = s.run(&js("Object.getPrototypeOf(new Base())")).expect("the script");
+            assert_eq!(s.display(r), "null", "the callback's own object, prototype and all");
+        });
+    }
+
+    /// A callback that constructs its own constructor again is told the
+    /// callee is the inner `new.target`, not the outer construct's.
+    /// `native_new_target` is keyed by the callee, which cannot tell two
+    /// constructions of one function apart.
+    #[test]
+    fn a_nested_construction_has_its_own_new_target() {
+        use std::cell::Cell;
+        thread_local! {
+            static DEPTH: Cell<u32> = const { Cell::new(0) };
+        }
+
+        /// Names its `new.target` on the instance, and on the outer call
+        /// constructs itself again, hanging that instance off this one.
+        fn nest(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+            let outermost = DEPTH.with(|d| {
+                d.set(d.get() + 1);
+                d.get() == 1
+            });
+            cx.scope(|s| {
+                let this = s.root(call.this());
+                let nt = s.root(call.new_target());
+                let name = s.intern("name");
+                let from = s.intern("from");
+                let n = s.get(nt, name).map_err(|e| s.owned_error(e))?;
+                s.set(this, from, n).map_err(|e| s.owned_error(e))?;
+                if outermost {
+                    let g = s.global_object();
+                    let k = s.intern("Base");
+                    let base = s.get(g, k).map_err(|e| s.owned_error(e))?;
+                    let inner = s.construct(base, &[]).map_err(|e| s.owned_error(e))?;
+                    let k = s.intern("inner");
+                    s.set(this, k, inner).map_err(|e| s.owned_error(e))?;
+                }
+                Ok(s.unrooted(this))
+            })
+        }
+
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let c = s.host_constructor("Base", 0, nest);
+            let g = s.global_object();
+            let k = s.intern("Base");
+            s.set(g, k, c).expect("set");
+            let src = "Base.prototype = {}; class Sub extends Base {}; \
+                       var o = Reflect.construct(Base, [], Sub); o.from + ',' + o.inner.from";
+            let r = s.run(&js(src)).expect("the script");
+            assert_eq!(s.display(r), "Sub,Base", "the outer call's target, then the nested call's own");
+        });
+    }
+
+    /// The host constructs through `HandleScope::construct`, which is a
+    /// construct of its own: the instance gets the constructor's
+    /// prototype and the callback is told the callee is `new.target`.
+    #[test]
+    fn the_host_may_construct_one_itself() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let c = s.host_constructor("Base", 0, names_its_target);
+            let g = s.global_object();
+            let k = s.intern("Base");
+            s.set(g, k, c).expect("set");
+            s.run(&js("Base.prototype = {};")).expect("a prototype");
+            let base = s.get(g, k).expect("Base");
+            let o = s.construct(base, &[]).expect("constructed");
+            let from = s.intern("from");
+            let n = s.get(o, from).expect("from");
+            assert_eq!(s.display(n), "Base", "its own new.target, not an outer one");
         });
     }
 }

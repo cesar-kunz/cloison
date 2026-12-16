@@ -22283,6 +22283,13 @@ fn jit_words(vm: &crate::vm::Vm, out: &mut dyn FnMut(u64), all: bool, code: &mut
     true
 }
 
+/// How many compiled [`JitCode`] versions are currently alive on this
+/// thread (for tests verifying teardown releases mutually-calling versions).
+#[cfg(test)]
+pub(crate) fn alive_versions() -> usize {
+    ALIVE.with(|a| a.borrow().1.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

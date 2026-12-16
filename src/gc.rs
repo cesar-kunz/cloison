@@ -281,6 +281,10 @@ pub struct Gc {
     /// reached copying a cell out while evacuating), whose heap is half
     /// collected, in no state to run again (see `Vm::poisoned`; #143).
     pub(crate) unfinished: bool,
+    /// Non-zero while running the host finalization pass (and dropping
+    /// dead host payloads): forbids GC heap allocation, nested
+    /// collections, handle scopes and host re-entry.
+    pub(crate) in_finalize: u32,
     /// The [`CODE_EPOCH`] the current or last full marking began in: the
     /// codes it found live are marked with it or later.
     codes_from: u32,
@@ -2365,7 +2369,7 @@ impl Marker {
     }
 
     /// Stop the marker and wait until it has: its work back in `work`.
-    fn pause(&self) {
+    pub(crate) fn pause(&self) {
         let sh = &self.shared;
         sh.pause.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut st = sh.state();
@@ -2653,6 +2657,7 @@ impl Vm {
                 return;
             }
         }
+        assert_eq!(self.heap.gc.in_finalize, 0, "collection inside a host finalizer");
         self.heap.gc.unfinished = true;
         let start = std::time::Instant::now();
         let check = self.heap.gc.checking();
@@ -2962,13 +2967,15 @@ impl Vm {
         let next = self.heap.gc.budget();
         self.heap.collected(next, full);
         // The host's dead data, now that this collection has done
-        // everything it reads the heap for: its `Drop` may release a
-        // `Global` of the host's, and `Global::drop` writes its slot,
-        // which under `CLOISON_GC_SLOTS` the root-slot check would then
-        // find no slot for (its cells were marked and live one cycle
-        // more). The marker is still paused here, so nothing of the
-        // collector's runs under it either.
-        drop(dead_host_data);
+        // everything it reads the heap for: each hook (and each
+        // payload's `Drop`) may release a `Global` of the host's -- and
+        // `Global::drop` writes its slot, which under `CLOISON_GC_SLOTS`
+        // the root-slot check would then find no slot for (its cells
+        // were marked and live one cycle more) -- or clear a host slot
+        // on a live `Global`. The marker/sweeper thread is still paused
+        // here, and `in_finalize` forbids allocation and re-entry, so
+        // nothing of the collector's or mutator's runs under it.
+        self.finalize_host_data(dead_host_data);
         // Shaded cells are the marker's to trace.
         if self.heap.gc.marking {
             // (Started for the cycle's start: `collect_from`.)
@@ -5933,6 +5940,17 @@ mod tests {
             if !jit {
                 vm.set_tier_back_edges(i64::MAX);
             }
+            let finalized = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            fn on_finalize(_: &crate::cx::FinalizeCx<'_>, h: &crate::cx::FinalizeHandle<'_>) {
+                let c = h.data::<std::cell::Cell<u32>>().unwrap();
+                c.set(c.get() + 1);
+            }
+            vm.with_handles(|s| {
+                let o = s.host_object_with_finalizer(std::rc::Rc::clone(&finalized), 0, on_finalize);
+                let g = s.global_object();
+                let k = s.intern("pinned_host");
+                s.set(g, k, o).unwrap();
+            });
             let g = vm.global_obj();
             vm.define_native(g, "fail_marker", fail_marker, 0, crate::jit::Ty::Any, false);
             let e = vm.run_raw(&module).unwrap_err().0;
@@ -5941,6 +5959,8 @@ mod tests {
             assert_eq!(e, expected, "jit: {jit}");
             assert!(vm.poisoned());
             assert_eq!(vm.run_raw(&crate::js::compile("1").unwrap()).unwrap_err().0, expected);
+            drop(vm);
+            assert_eq!(finalized.get(), 0, "jit: {jit}: finalizer must not run on a poisoned VM");
         }
     }
 

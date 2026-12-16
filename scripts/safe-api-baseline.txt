@@ -7,6 +7,7 @@
 <vm::Error as PartialEq>::eq -- compares the messages and the values' bits: no cell is read
 bytecode::Op::name -- made by `define_ops!` (src/bytecode.rs): a `match` giving a string, no `unsafe` in the macro
 bytecode::Op::operands -- made by `define_ops!` (src/bytecode.rs): a `match` giving a static slice, no `unsafe` in the macro
+cx::RawCx::is_finalizing -- reads a plain `u32` counter on the `!Sync` VM while nothing mutates it concurrently
 interp::Frame::new -- copies the values into a `Vec`; only the `unsafe` `interp::run_frame` reads them as cells
 jit::JitFunction::bound_direct_calls -- reads its own call sites' cells: the function is !Sync and nothing else writes them while it is borrowed
 js::ast::Arena<T>::alloc -- the reference is into a chunk never grown past its capacity nor dropped before the arena, and borrows the arena

@@ -2443,3 +2443,464 @@ mod host_slots {
         s.set_host_slot(o, i, v);
     }
 }
+
+/// Owner-thread finalization of dead host objects
+/// (`HandleScope::host_object_with_finalizer`, `FinalizeCx`, `FinalizeHandle`).
+mod host_finalizer {
+    use super::*;
+    use cloison::cx::{FinalizeCx, FinalizeHandle};
+    use cloison::vm::Global;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::thread::ThreadId;
+
+    /// A finalizer runs once, on the VM's owner thread, when the wrapper
+    /// dies -- even if the host still holds an `Rc` clone of the payload
+    /// (so `Drop` has not run yet) -- and does not run again on later
+    /// collections or when the VM drops.
+    #[test]
+    fn finalizer_runs_once_on_owner_thread_even_when_payload_is_cloned() {
+        struct Track {
+            owner: ThreadId,
+            finalized: Cell<u32>,
+            saw_finalizing: Cell<bool>,
+            dropped: Rc<Cell<u32>>,
+        }
+        impl Drop for Track {
+            fn drop(&mut self) {
+                self.dropped.set(self.dropped.get() + 1);
+            }
+        }
+        fn hook(cx: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let t = h.data::<Track>().expect("Track payload");
+            assert!(h.data::<String>().is_none(), "wrong type returns None");
+            assert!(Rc::ptr_eq(&h.data_rc::<Track>().unwrap(), &h.data_rc::<Track>().unwrap()));
+            assert_eq!(std::thread::current().id(), t.owner, "runs on the VM's owner thread");
+            t.saw_finalizing.set(cx.is_finalizing());
+            t.finalized.set(t.finalized.get() + 1);
+        }
+
+        let owner = std::thread::current().id();
+        let dropped = Rc::new(Cell::new(0));
+        let track = Rc::new(Track {
+            owner,
+            finalized: Cell::new(0),
+            saw_finalizing: Cell::new(false),
+            dropped: Rc::clone(&dropped),
+        });
+        {
+            let mut vm = Vm::new();
+            assert!(!vm.is_finalizing());
+            vm.with_handles(|s| {
+                s.scope(|t, _| {
+                    let _ = t.host_object_with_finalizer(Rc::clone(&track), 0, hook);
+                });
+                s.run(&js(CHURN)).expect("first churn");
+                assert_eq!(track.finalized.get(), 1, "finalized when wrapper died");
+                assert!(track.saw_finalizing.get(), "cx.is_finalizing() was true");
+                assert_eq!(dropped.get(), 0, "host still holds an Rc clone");
+                s.run(&js(CHURN)).expect("second churn");
+                assert_eq!(track.finalized.get(), 1, "never finalized twice");
+            });
+            assert!(!vm.is_finalizing());
+            // Dropping `vm` must not finalize the already-finalized wrapper again.
+        }
+        assert_eq!(track.finalized.get(), 1, "still once after Vm::drop");
+        assert_eq!(dropped.get(), 0, "host still holds the Rc");
+        drop(track);
+        assert_eq!(dropped.get(), 1, "Drop runs when the last Rc goes away");
+    }
+
+    /// E10 browser witness: a dead owner's finalizer unregisters its id
+    /// from an identity map, reads a live sibling proxy's payload, clears
+    /// the owner slot on that live proxy (after evacuation may have moved
+    /// it), and drops its `Global` reference to the proxy cleanly under
+    /// `CLOISON_GC_SLOTS`.
+    #[test]
+    fn finalizer_unregisters_identity_and_clears_live_sibling_slot() {
+        struct ProxyPayload {
+            cleared: Cell<bool>,
+        }
+        struct OwnerPayload {
+            id: u32,
+            map: Rc<RefCell<HashMap<u32, &'static str>>>,
+            proxy: RefCell<Option<Global>>,
+            finalized: Rc<Cell<u32>>,
+        }
+        fn finalize_owner(cx: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let owner = h.data::<OwnerPayload>().expect("OwnerPayload");
+            assert!(cx.is_finalizing());
+            assert!(owner.map.borrow_mut().remove(&owner.id).is_some(), "unregistered once");
+            if let Some(proxy_global) = owner.proxy.borrow_mut().take() {
+                assert_eq!(cx.host_slots(&proxy_global), 1);
+                let p = cx.host_data::<ProxyPayload>(&proxy_global).expect("live proxy payload");
+                cx.clear_host_slot(&proxy_global, 0);
+                p.cleared.set(true);
+                drop(proxy_global);
+            }
+            owner.finalized.set(owner.finalized.get() + 1);
+        }
+
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        vm.set_gc_slots_check();
+        let map = Rc::new(RefCell::new(HashMap::new()));
+        let finalized = Rc::new(Cell::new(0));
+        let proxy_data = Rc::new(ProxyPayload { cleared: Cell::new(false) });
+
+        vm.with_handles(|s| {
+            let proxy = s.host_object_with_slots(Rc::clone(&proxy_data), 1);
+            let proxy_global = s.persist(proxy);
+
+            s.scope(|t, lift| {
+                let owner_payload = Rc::new(OwnerPayload {
+                    id: 42,
+                    map: Rc::clone(&map),
+                    proxy: RefCell::new(Some(proxy_global.clone())),
+                    finalized: Rc::clone(&finalized),
+                });
+                map.borrow_mut().insert(42, "node-42");
+                let owner = t.host_object_with_finalizer(owner_payload, 0, finalize_owner);
+                // Put an object in slot 0 of the proxy (standing for the owner).
+                let sentinel = t.run(&js("({kind: 'owner'})")).expect("sentinel");
+                t.set_host_slot(lift.lift(proxy), 0, sentinel);
+                let _ = owner;
+            });
+
+            // Collect and evacuate: `proxy` survives (rooted by `proxy` in `s`
+            // and `proxy_global`), while `owner` dies and clears `proxy`'s slot 0.
+            s.run(&js(CHURN)).expect("churn");
+            assert_eq!(finalized.get(), 1, "owner finalized once");
+            assert!(map.borrow().is_empty(), "owner unregistered from identity map");
+            assert!(proxy_data.cleared.get(), "proxy payload updated in finalizer");
+
+            let slot0 = s.host_slot(proxy, 0);
+            assert_eq!(s.display(slot0), "undefined", "proxy's owner slot was cleared");
+            drop(proxy_global);
+        });
+        vm.verify_heap();
+    }
+
+    /// Weak references (`WeakRef` and `WeakMap`) to a dying host object
+    /// are cleared before its finalizer runs.
+    #[test]
+    fn finalizer_runs_after_weak_references_are_cleared() {
+        struct Flag(Rc<Cell<u32>>);
+        fn hook(_: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let f = h.data::<Flag>().unwrap();
+            f.0.set(f.0.get() + 1);
+        }
+
+        let mut vm = Vm::new();
+        let finalized = Rc::new(Cell::new(0));
+        let deref_after = vm.with_handles(|s| {
+            s.scope(|t, _| {
+                let o = t.host_object_with_finalizer(Rc::new(Flag(Rc::clone(&finalized))), 0, hook);
+                let g = t.global_object();
+                let k = t.intern("target");
+                t.set(g, k, o).unwrap();
+                t.run(&js("globalThis.wr = new WeakRef(target); globalThis.wm = new WeakMap(); wm.set(target, 1); delete globalThis.target;"))
+                    .unwrap();
+            });
+            // A separate run clears `WeakRef`'s job-scoped `kept_alive` first.
+            s.run(&js(CHURN)).unwrap();
+            let r = s.run(&js("wr.deref() === undefined")).unwrap();
+            s.display(r)
+        });
+        assert_eq!(finalized.get(), 1, "finalizer ran once");
+        assert_eq!(deref_after, "true", "WeakRef was cleared");
+        assert_eq!(vm.weak_entry_count(), 0, "WeakMap entry was cleared");
+    }
+
+    /// A finalizer that drops the last `Global` keeping another host
+    /// object alive must not run that second object's finalizer inside
+    /// the same pass: the second object was marked live in this cycle
+    /// and is finalized by a subsequent full collection.
+    #[test]
+    fn finalizer_dropping_last_global_defers_targets_finalizer() {
+        struct Parent {
+            child: RefCell<Option<Global>>,
+            in_parent: Rc<Cell<bool>>,
+            child_finalized: Rc<Cell<u32>>,
+            log: Rc<RefCell<Vec<&'static str>>>,
+        }
+        struct Child {
+            in_parent: Rc<Cell<bool>>,
+            finalized: Rc<Cell<u32>>,
+            log: Rc<RefCell<Vec<&'static str>>>,
+        }
+        fn finalize_parent(_: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let p = h.data::<Parent>().unwrap();
+            p.in_parent.set(true);
+            drop(p.child.borrow_mut().take());
+            assert_eq!(p.child_finalized.get(), 0, "child must not finalize during parent's hook");
+            p.log.borrow_mut().push("parent");
+            p.in_parent.set(false);
+        }
+        fn finalize_child(_: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let c = h.data::<Child>().unwrap();
+            assert!(!c.in_parent.get(), "child must not run nested inside parent's hook");
+            c.finalized.set(c.finalized.get() + 1);
+            c.log.borrow_mut().push("child");
+        }
+
+        #[inline(never)]
+        fn make_pair(
+            s: &mut cloison::handles::HandleScope<'_, '_>,
+            in_parent: &Rc<Cell<bool>>,
+            child_finalized: &Rc<Cell<u32>>,
+            log: &Rc<RefCell<Vec<&'static str>>>,
+        ) {
+            s.scope(|t, _| {
+                let child = t.host_object_with_finalizer(
+                    Rc::new(Child {
+                        in_parent: Rc::clone(in_parent),
+                        finalized: Rc::clone(child_finalized),
+                        log: Rc::clone(log),
+                    }),
+                    0,
+                    finalize_child,
+                );
+                let child_global = t.persist(child);
+                let _parent = t.host_object_with_finalizer(
+                    Rc::new(Parent {
+                        child: RefCell::new(Some(child_global)),
+                        in_parent: Rc::clone(in_parent),
+                        child_finalized: Rc::clone(child_finalized),
+                        log: Rc::clone(log),
+                    }),
+                    0,
+                    finalize_parent,
+                );
+            });
+        }
+
+        let mut vm = Vm::new();
+        let in_parent = Rc::new(Cell::new(false));
+        let child_finalized = Rc::new(Cell::new(0));
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let stress = std::env::var_os("CLOISON_GC_STRESS").is_some();
+
+        vm.with_handles(|s| {
+            make_pair(s, &in_parent, &child_finalized, &log);
+            // One full collection: finalizes `parent`, which drops `child`'s
+            // last Global; `child` stays alive until the next full collection.
+            s.run(&js("$262.gc()")).unwrap();
+            if !stress {
+                assert_eq!(*log.borrow(), vec!["parent"], "only parent finalized in the first pass");
+                assert_eq!(child_finalized.get(), 0);
+            }
+            s.run(&js("$262.gc()")).unwrap();
+        });
+        assert_eq!(*log.borrow(), vec!["parent", "child"]);
+        assert_eq!(child_finalized.get(), 1);
+    }
+
+    /// Wrappers still live when the VM drops run their finalizers once
+    /// during `Vm::drop` (with all live boxes intact across the pass so
+    /// cross-references via `Global` remain sound), while wrappers
+    /// already finalized by an earlier GC do not run again.
+    #[test]
+    fn finalizer_runs_once_on_vm_drop_for_live_wrappers() {
+        struct Item {
+            name: &'static str,
+            peer: RefCell<Option<Global>>,
+            counts: Rc<RefCell<HashMap<&'static str, u32>>>,
+        }
+        fn hook(cx: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let item = h.data::<Item>().unwrap();
+            if let Some(peer) = item.peer.borrow().as_ref() {
+                // Reading a peer through a Global stays sound during Vm::drop
+                // because all boxes stay owned until every hook finishes.
+                let peer_data = cx.host_data::<Item>(peer).expect("peer box still valid during pass");
+                assert_eq!(peer_data.name, "live");
+            }
+            *item.counts.borrow_mut().entry(item.name).or_insert(0) += 1;
+        }
+
+        let counts = Rc::new(RefCell::new(HashMap::new()));
+        let kept_live;
+        {
+            let mut vm = Vm::new();
+            kept_live = vm.with_handles(|s| {
+                s.scope(|t, _| {
+                    t.host_object_with_finalizer(
+                        Rc::new(Item { name: "dead", peer: RefCell::new(None), counts: Rc::clone(&counts) }),
+                        0,
+                        hook,
+                    );
+                });
+                let live = s.host_object_with_finalizer(
+                    Rc::new(Item { name: "live", peer: RefCell::new(None), counts: Rc::clone(&counts) }),
+                    0,
+                    hook,
+                );
+                let live_g = s.persist(live);
+                let watcher = s.host_object_with_finalizer(
+                    Rc::new(Item {
+                        name: "watcher",
+                        peer: RefCell::new(Some(live_g.clone())),
+                        counts: Rc::clone(&counts),
+                    }),
+                    0,
+                    hook,
+                );
+                let watcher_g = s.persist(watcher);
+                s.run(&js(CHURN)).unwrap();
+                assert_eq!(counts.borrow().get("dead").copied(), Some(1));
+                assert_eq!(counts.borrow().get("live").copied(), None);
+                assert_eq!(counts.borrow().get("watcher").copied(), None);
+                (live_g, watcher_g)
+            });
+        }
+        drop(kept_live);
+        assert_eq!(counts.borrow().get("dead").copied(), Some(1), "dead wrapper finalized once");
+        assert_eq!(counts.borrow().get("live").copied(), Some(1), "live wrapper finalized on Vm::drop");
+        assert_eq!(counts.borrow().get("watcher").copied(), Some(1), "watcher finalized on Vm::drop");
+    }
+
+    /// `FinalizeCx` rejects a `Global` belonging to a different VM.
+    #[test]
+    fn finalizer_rejects_foreign_global() {
+        struct Foreign {
+            other: Global,
+            rejected: Rc<Cell<u32>>,
+        }
+        fn hook(cx: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let f = h.data::<Foreign>().unwrap();
+            let mut n = 0;
+            if catch_unwind(AssertUnwindSafe(|| cx.host_data::<u32>(&f.other))).is_err() {
+                n += 1;
+            }
+            if catch_unwind(AssertUnwindSafe(|| cx.host_slots(&f.other))).is_err() {
+                n += 1;
+            }
+            if catch_unwind(AssertUnwindSafe(|| cx.clear_host_slot(&f.other, 0))).is_err() {
+                n += 1;
+            }
+            f.rejected.set(n);
+        }
+
+        let mut vm_a = Vm::new();
+        let mut vm_b = Vm::new();
+        let other = vm_b.with_handles(|s| {
+            let o = s.host_object_with_slots(Rc::new(7u32), 1);
+            s.persist(o)
+        });
+        let rejected = Rc::new(Cell::new(0));
+        vm_a.with_handles(|s| {
+            s.scope(|t, _| {
+                t.host_object_with_finalizer(Rc::new(Foreign { other, rejected: Rc::clone(&rejected) }), 0, hook);
+            });
+            s.run(&js(CHURN)).unwrap();
+        });
+        assert_eq!(rejected.get(), 3, "all three FinalizeCx operations rejected a foreign Global");
+    }
+
+    /// A thousand host wrappers with slots and finalizers dying together
+    /// under full evacuation and root-slot checking leave the heap intact.
+    #[test]
+    fn thousand_wrappers_dying_together_verify_cleanly() {
+        struct Wrapper {
+            id: usize,
+            count: Rc<Cell<usize>>,
+            live_sibling: Option<Global>,
+        }
+        fn hook(cx: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let w = h.data::<Wrapper>().unwrap();
+            if let Some(g) = &w.live_sibling {
+                let s = cx.host_data::<Wrapper>(g).expect("live sibling");
+                assert_eq!(s.id, usize::MAX);
+            }
+            w.count.set(w.count.get() + 1);
+        }
+
+        let mut vm = Vm::new();
+        vm.set_gc_evacuate_all();
+        vm.set_gc_slots_check();
+        let finalized = Rc::new(Cell::new(0));
+        let survivor_finalized = Rc::new(Cell::new(0));
+
+        vm.with_handles(|s| {
+            let survivor = s.host_object_with_finalizer(
+                Rc::new(Wrapper { id: usize::MAX, count: Rc::clone(&survivor_finalized), live_sibling: None }),
+                1,
+                hook,
+            );
+            let survivor_g = s.persist(survivor);
+            let tag = s.run(&js("({ok: 'yes'})")).unwrap();
+            s.set_host_slot(survivor, 0, tag);
+
+            for id in 0..1_000 {
+                s.scope(|t, _| {
+                    let w = t.host_object_with_finalizer(
+                        Rc::new(Wrapper {
+                            id,
+                            count: Rc::clone(&finalized),
+                            live_sibling: (id % 25 == 0).then(|| survivor_g.clone()),
+                        }),
+                        2,
+                        hook,
+                    );
+                    let v = t.root(Local::from(id as i32));
+                    t.set_host_slot(w, 0, v);
+                });
+            }
+
+            s.run(&js(CHURN)).unwrap();
+            assert_eq!(finalized.get(), 1_000, "all 1,000 dead wrappers finalized once");
+            assert_eq!(survivor_finalized.get(), 0, "live survivor not finalized");
+
+            let back = s.host_slot(survivor, 0);
+            let ok = s.intern("ok");
+            let v = s.get(back, ok).unwrap();
+            assert_eq!(s.string_of(v).as_deref(), Some("yes"));
+            drop(survivor_g);
+        });
+        vm.verify_heap();
+    }
+
+    /// Two wrappers referencing each other solely through traced host
+    /// slots die together in one cycle and run one finalizer and one
+    /// payload drop each.
+    #[test]
+    fn cycle_of_slotted_wrappers_finalizes_both_once() {
+        struct Node {
+            finalized: Rc<Cell<u32>>,
+            dropped: Rc<Cell<u32>>,
+        }
+        impl Drop for Node {
+            fn drop(&mut self) {
+                self.dropped.set(self.dropped.get() + 1);
+            }
+        }
+        fn hook(_: &FinalizeCx<'_>, h: &FinalizeHandle<'_>) {
+            let n = h.data::<Node>().unwrap();
+            n.finalized.set(n.finalized.get() + 1);
+        }
+
+        let mut vm = Vm::new();
+        let finalized = Rc::new(Cell::new(0));
+        let dropped = Rc::new(Cell::new(0));
+        vm.with_handles(|s| {
+            s.scope(|t, _| {
+                let a = t.host_object_with_finalizer(
+                    Rc::new(Node { finalized: Rc::clone(&finalized), dropped: Rc::clone(&dropped) }),
+                    1,
+                    hook,
+                );
+                let b = t.host_object_with_finalizer(
+                    Rc::new(Node { finalized: Rc::clone(&finalized), dropped: Rc::clone(&dropped) }),
+                    1,
+                    hook,
+                );
+                t.set_host_slot(a, 0, b);
+                t.set_host_slot(b, 0, a);
+            });
+            s.run(&js(CHURN)).unwrap();
+        });
+        assert_eq!(finalized.get(), 2, "both wrappers in the dead cycle finalized once");
+        assert_eq!(dropped.get(), 2, "both payloads dropped once");
+    }
+}

@@ -181,7 +181,7 @@
 //! leaves `Vm::callee` naming its own last call.
 
 use std::any::Any;
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::rc::Rc;
 use std::sync::atomic::AtomicU32;
 
@@ -523,6 +523,13 @@ impl FinalizeCx<'_> {
         self.vm().is_finalizing()
     }
 
+    /// Total live host external bytes currently accounted on this VM
+    /// (dead wrappers pruned by this collection have already been
+    /// credited back).
+    pub fn external_bytes(&self) -> usize {
+        self.vm().external_bytes()
+    }
+
     /// The payload of a live host object or host function held in `g`,
     /// cloned out: `None` for any other value, and for a `T` that is
     /// not the type it was made with. Panics if `g` belongs to another
@@ -577,7 +584,7 @@ impl FinalizeCx<'_> {
 /// assert_send::<cloison::cx::FinalizeHandle<'static>>();
 /// ```
 pub struct FinalizeHandle<'a> {
-    data: &'a Rc<dyn Any>,
+    host: &'a HostData,
 }
 
 impl !Send for FinalizeHandle<'_> {}
@@ -586,12 +593,18 @@ impl !Sync for FinalizeHandle<'_> {}
 impl FinalizeHandle<'_> {
     /// The dead object's payload, if it has type `T`.
     pub fn data<T: 'static>(&self) -> Option<&T> {
-        self.data.downcast_ref::<T>()
+        self.host.data.downcast_ref::<T>()
     }
 
     /// A cloned [`Rc`] of the dead object's payload, if it has type `T`.
     pub fn data_rc<T: 'static>(&self) -> Option<Rc<T>> {
-        Rc::clone(self.data).downcast::<T>().ok()
+        Rc::clone(&self.host.data).downcast::<T>().ok()
+    }
+
+    /// The external bytes attributed to this dead object before it was
+    /// reclaimed (already credited back to the VM's total).
+    pub fn external_bytes(&self) -> usize {
+        self.host.external_bytes.get()
     }
 }
 
@@ -611,6 +624,10 @@ pub(crate) struct HostData {
     /// Optional owner-thread cleanup hook run when a full collection
     /// finds the object dead (or when the VM drops while it is live).
     pub(crate) finalize: Option<HostFinalizer>,
+    /// Off-heap bytes attributed to this wrapper by the host (never
+    /// read by the background marker thread; credited back in
+    /// `Vm::prune_host_data`).
+    pub(crate) external_bytes: Cell<usize>,
 }
 
 impl Vm {
@@ -635,7 +652,15 @@ impl Vm {
             fn drop(&mut self) {
                 // SAFETY: `self.0` is the VM this pass was entered
                 // with, alive for the pass; no hook runs after this.
-                unsafe { &mut *self.0 }.heap.gc.in_finalize -= 1;
+                let vm = unsafe { &mut *self.0 };
+                vm.heap.gc.in_finalize -= 1;
+                // Advance the host stamp as the pass ends so any `Local`
+                // a finalizer obtained through `Global::local()` cannot
+                // outlive the pass (e.g., across a subsequent evacuation
+                // in a two-pass collection).
+                if vm.heap.gc.in_finalize == 0 {
+                    vm.host_returned();
+                }
             }
         }
         let _finish = Finish(p);
@@ -649,7 +674,7 @@ impl Vm {
                 // `&RawCx` (`UnsafeCell<Vm>`) and borrows nothing across
                 // operations.
                 let cx = FinalizeCx { cx: unsafe { RawCx::from_ptr(p) } };
-                let handle = FinalizeHandle { data: &d.data };
+                let handle = FinalizeHandle { host: d };
                 f(&cx, &handle);
             }
         }
@@ -770,5 +795,36 @@ mod tests {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(vm)));
         assert!(res.is_err(), "teardown finalizer panicked");
         assert_eq!(crate::jit::alive_versions(), before, "all compiled versions released despite panicking finalizer");
+    }
+
+    #[test]
+    fn live_external_bytes_pace_geometrically_without_thrashing() {
+        let mut vm = Vm::new();
+        let before = vm.heap.gc.count;
+        let kept = vm.with_handles(|s| {
+            let mut kept = Vec::new();
+            // 120 live 1 MiB wrappers: crosses the 64 MiB initial threshold
+            // once (doubling it to 128 MiB) and must not collect again for
+            // wrappers 65..120.
+            for _ in 0..120 {
+                s.scope(|t, _| {
+                    let o = t.host_object(Rc::new(1u32));
+                    t.add_host_external_bytes(o, 1 << 20);
+                    kept.push(t.persist(o));
+                });
+            }
+            kept
+        });
+        assert_eq!(vm.external_bytes(), 120 << 20);
+        assert_eq!(vm.heap.gc.count - before, 1, "exactly one collection when crossing 64 MiB with live wrappers");
+        // Adding 8 more crosses 128 MiB and triggers the second collection.
+        vm.with_handles(|s| {
+            for _ in 0..8 {
+                let o = s.host_object(Rc::new(1u32));
+                s.add_host_external_bytes(o, 1 << 20);
+            }
+        });
+        assert_eq!(vm.heap.gc.count - before, 2, "second collection at doubled 128 MiB threshold");
+        drop(kept);
     }
 }

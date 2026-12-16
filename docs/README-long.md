@@ -302,6 +302,26 @@ long as the function's code, which outlives the function object by two
 collections (and longer where the JIT or another object holds that
 code), so the same no-allocation / no-script rule applies to its `Drop`.
 
+Because a host object's cell is small even when its Rust payload owns
+megabytes of off-heap buffers, the host can report those bytes so they
+pace full collections: `s.add_host_external_bytes(o, bytes)`,
+`s.remove_host_external_bytes(o, bytes)`, and
+`s.set_host_external_bytes(o, bytes)` (with `s.host_external_bytes(o)`
+to read them back) attach off-heap memory directly to a host object and
+credit it back automatically when that object is collected. For
+unattached off-heap memory, `s.adjust_external_bytes(delta)` /
+`vm.adjust_external_bytes(delta)` adjusts a VM-wide counter (clamped at
+zero), and `s.external_bytes()` / `vm.external_bytes()` reports the
+current live total. Crossing the threshold triggers a full collection
+even when no JavaScript is allocating, and `s.collect_garbage()` /
+`vm.collect_garbage()` triggers one explicitly. The host is responsible
+for supplying honest counts: inaccurate reporting can distort collection
+pacing in either direction (underreporting delays collection, and
+overreporting live memory raises the geometric threshold for subsequent
+garbage), though it cannot compromise memory safety. Operations that may
+collect (`add_host_external_bytes`, `set_host_external_bytes`,
+`adjust_external_bytes`, `collect_garbage`) invalidate unrooted `Local`s.
+
 What a payload must not hold is a `Global` of a function that captures
 the payload's own object: the slot roots the function, the function
 captures the object, and the object keeps the payload, so the three keep

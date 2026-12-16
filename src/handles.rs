@@ -786,6 +786,91 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.vm().host_data_of(v).cloned()?.downcast::<T>().ok()
     }
 
+    /// Off-heap bytes currently attributed to host object `o` (`0` for
+    /// anything else).
+    pub fn host_external_bytes(&self, o: ScopedLocal<'s>) -> usize {
+        self.vm().host_external_bytes(self.value(o))
+    }
+
+    /// Attribute `bytes` more off-heap memory to host object `o` (such as
+    /// a Rust buffer held behind the payload), pacing full collections so
+    /// dead wrappers holding large off-heap allocations are reclaimed even
+    /// without JavaScript allocations.
+    ///
+    /// The attached bytes are credited back automatically when `o` is
+    /// collected. May trigger a full collection and invalidates unrooted
+    /// [`Local`]s. Panics if `o` is not a host object.
+    ///
+    /// The host is responsible for choosing an honest byte count:
+    /// inaccurate reporting can distort collection pacing in either
+    /// direction (underreporting delays collection, and overreporting
+    /// live memory raises the geometric threshold for subsequent
+    /// garbage), though it cannot compromise memory safety.
+    pub fn add_host_external_bytes(&mut self, o: ScopedLocal<'s>, bytes: usize) {
+        let v = self.value(o);
+        self.vm_mut().add_host_external_bytes(v, bytes);
+    }
+
+    /// Subtract up to `bytes` off-heap memory previously attributed to
+    /// host object `o` (clamped to `o`'s recorded count). Never collects.
+    /// Panics if `o` is not a host object.
+    pub fn remove_host_external_bytes(&mut self, o: ScopedLocal<'s>, bytes: usize) {
+        let v = self.value(o);
+        self.vm_mut().remove_host_external_bytes(v, bytes);
+    }
+
+    /// Set the off-heap bytes attributed to host object `o` to `bytes`.
+    /// May trigger a full collection if the count increased, and
+    /// invalidates unrooted [`Local`]s. Panics if `o` is not a host
+    /// object.
+    pub fn set_host_external_bytes(&mut self, o: ScopedLocal<'s>, bytes: usize) {
+        let v = self.value(o);
+        self.vm_mut().set_host_external_bytes(v, bytes);
+    }
+
+    /// Adjust VM-wide unattached off-heap bytes by `delta` (clamped at
+    /// zero), returning the VM's new total [`external_bytes`](Self::external_bytes).
+    /// May trigger a full collection on positive adjustments and
+    /// invalidates unrooted [`Local`]s.
+    pub fn adjust_external_bytes(&mut self, delta: isize) -> usize {
+        self.vm_mut().adjust_external_bytes(delta)
+    }
+
+    /// Total live off-heap bytes currently accounted on this VM (attached
+    /// to host objects plus unattached).
+    pub fn external_bytes(&self) -> usize {
+        self.vm().external_bytes()
+    }
+
+    /// Run a full garbage collection now, reclaiming unreachable cells
+    /// and finalizing dead host objects. Invalidates unrooted [`Local`]s.
+    /// Does nothing if the VM is poisoned.
+    ///
+    /// ```
+    /// use std::cell::Cell;
+    /// use std::rc::Rc;
+    ///
+    /// struct Buf { dropped: Rc<Cell<u32>> }
+    /// impl Drop for Buf {
+    ///     fn drop(&mut self) { self.dropped.set(self.dropped.get() + 1); }
+    /// }
+    ///
+    /// let mut vm = cloison::vm::Vm::new();
+    /// let dropped = Rc::new(Cell::new(0));
+    /// vm.with_handles(|s| {
+    ///     s.scope(|t, _| {
+    ///         let o = t.host_object(Rc::new(Buf { dropped: Rc::clone(&dropped) }));
+    ///         t.add_host_external_bytes(o, 1 << 20);
+    ///     });
+    ///     s.collect_garbage();
+    /// });
+    /// assert_eq!(dropped.get(), 1);
+    /// assert_eq!(vm.external_bytes(), 0);
+    /// ```
+    pub fn collect_garbage(&mut self) {
+        self.vm_mut().collect_garbage();
+    }
+
     /// `Reflect.setPrototypeOf(o, proto)`, `proto` an object or null:
     /// false where the spec's SetPrototypeOf returns false -- `o` not
     /// extensible, a cycle, an immutable prototype, or a proxy whose

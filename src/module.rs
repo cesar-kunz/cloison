@@ -140,6 +140,10 @@ pub(crate) struct Modules {
     async_order: u64,
     /// The script's file (a script's `import()`s resolve from it).
     pub(crate) script_path: Option<String>,
+    /// Who resolves and reads modules, if not the filesystem
+    /// (`Vm::set_module_loader`).
+    // gc: none (the host's own, holding no cell)
+    pub(crate) loader: Option<std::rc::Rc<dyn crate::vm::ModuleLoader>>,
     /// `%AbstractModuleSource%` and its prototype (see [`install`]).
     // gc: realm; root roots, root_slots
     pub(crate) abstract_source: Vec<Value>,
@@ -294,6 +298,32 @@ fn resolve_path(referrer: &str, specifier: &str) -> String {
     }
 }
 
+/// Where `specifier` points, as written in `referrer`: the host's
+/// loader decides if it installed one (`Vm::set_module_loader`), and
+/// otherwise it is a path from the referrer's directory. A host that
+/// refuses one refuses the import, which is how it keeps `import()`
+/// inside a tree of its own.
+fn resolve_module(vm: &Vm, referrer: &str, specifier: &str) -> Result<String> {
+    if specifier == HOST_SOURCE {
+        return Ok(HOST_SOURCE.into());
+    }
+    match vm.modules.loader.clone() {
+        Some(l) => l
+            .resolve(referrer, specifier)
+            .map_err(|m| Error::type_error(format!("Cannot resolve module '{specifier}' from '{referrer}': {m}"))),
+        None => Ok(resolve_path(referrer, specifier)),
+    }
+}
+
+/// What is at `key`: the host's loader reads it if it installed one,
+/// and otherwise it is the file there.
+fn read_module(vm: &Vm, key: &str) -> Result<Vec<u8>> {
+    match vm.modules.loader.clone() {
+        Some(l) => l.load(key).map_err(|m| Error::type_error(format!("Cannot load module '{key}': {m}"))),
+        None => read_file(key).map_err(|e| Error::type_error(format!("Cannot load module '{key}': {e}"))),
+    }
+}
+
 /// The bytes of the regular file at `path`, at most a string's length
 /// of them: a device or a pipe is refused (`/dev/zero` read until memory
 /// ran out, a FIFO blocked), and a file growing as it is read is cut off.
@@ -343,11 +373,7 @@ fn load(vm: &mut Vm, path: &str, kind: Kind) -> Result<usize> {
     if let Some(&m) = vm.modules.by_path.get(&(path.to_string(), kind)) {
         return Ok(m);
     }
-    let bytes = if kind == Kind::HostSource {
-        Vec::new()
-    } else {
-        read_file(path).map_err(|e| Error::type_error(format!("Cannot load module '{path}': {e}")))?
-    };
+    let bytes = if kind == Kind::HostSource { Vec::new() } else { read_module(vm, path)? };
     let m = vm.modules.records.len();
     let mut info = ModuleInfo::default();
     let sc_env = Scope::new(vm);
@@ -408,7 +434,7 @@ fn load(vm: &mut Vm, path: &str, kind: Kind) -> Result<usize> {
     let r = (|| {
         for (specifier, ty, _) in &requests {
             let k = request_type(ty.as_deref())?;
-            let p = resolve_path(path, specifier);
+            let p = resolve_module(vm, path, specifier)?;
             let dep = load(vm, &p, k)?;
             rec_mut(vm, m).requested.push(dep);
         }
@@ -1290,7 +1316,7 @@ fn module_rejected(vm: &mut Vm, m: usize, error: Value) -> Result<()> {
 /// syntax error, an import that can't be resolved); `Err(Err(e))`: what
 /// it threw. Else: the promise of its evaluation.
 pub(crate) fn run_main(vm: &mut Vm, path: &str) -> std::result::Result<Value, std::result::Result<String, Error>> {
-    let path = resolve_path(".", path);
+    let path = resolve_module(vm, ".", path).map_err(early)?;
     let m = load(vm, &path, Kind::Js).map_err(early)?;
     link(vm, m).map_err(early)?;
     evaluate(vm, m).map(Fresh::take).map_err(Err)
@@ -1316,7 +1342,7 @@ fn early(e: Error) -> std::result::Result<String, Error> {
 pub(crate) fn import_now(vm: &mut Vm, specifier: Value) -> Result<(usize, Value)> {
     let spec = String::from_utf16_lossy(string_units(specifier).unwrap_or(&[]));
     let from = vm.modules.script_path.clone().unwrap_or_else(|| "./script".into());
-    let path = resolve_path(&from, &spec);
+    let path = resolve_module(vm, &from, &spec)?;
     let m = load(vm, &path, request_type(None)?)?;
     link(vm, m)?;
     let p = evaluate(vm, m)?;
@@ -1440,7 +1466,7 @@ fn import_job(vm: &mut Vm, _: Value, _: Args<'_>) -> Result<Value> {
         } else {
             vm.modules.script_path.clone().unwrap_or_else(|| "./script".into())
         };
-        let path = resolve_path(&from, &spec);
+        let path = resolve_module(vm, &from, &spec)?;
         let m = load(vm, &path, kind)?;
         if phase == 2 {
             let s = module_source(vm, m)?;

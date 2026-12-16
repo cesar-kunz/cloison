@@ -20,6 +20,61 @@ use crate::object::{
 };
 use crate::value::Value;
 
+/// How the host answers the engine's module requests
+/// ([`Vm::set_module_loader`]): where a specifier points, and what is
+/// there.
+///
+/// Neither method is given the VM, and that is the point: resolving and
+/// reading happen while the engine is building a module graph, and a
+/// host that could run JavaScript there would be mutating the graph
+/// under the algorithms walking it. A host that must do real work --
+/// fetch over a network, await a cache -- does it before the engine
+/// asks, and answers from what it has.
+///
+/// ```
+/// use std::{collections::HashMap, rc::Rc};
+/// struct InMemory(HashMap<String, String>);
+/// impl cloison::vm::ModuleLoader for InMemory {
+///     fn resolve(&self, _: &str, specifier: &str) -> Result<String, String> {
+///         if self.0.contains_key(specifier) {
+///             Ok(specifier.to_string())
+///         } else {
+///             Err(format!("no module named {specifier}"))
+///         }
+///     }
+///     fn load(&self, key: &str) -> Result<Vec<u8>, String> {
+///         Ok(self.0[key].clone().into_bytes())
+///     }
+/// }
+///
+/// let mut vm = cloison::vm::Vm::new();
+/// let mut files = HashMap::new();
+/// files.insert("main.js".to_string(), "import { n } from 'dep.js'; globalThis.out = n".to_string());
+/// files.insert("dep.js".to_string(), "export const n = 7".to_string());
+/// vm.set_module_loader(Rc::new(InMemory(files)));
+/// vm.run_module("main.js").expect("the graph");
+/// let got = vm.with_handles(|s| {
+///     let g = s.global_object();
+///     let k = s.intern("out");
+///     let v = s.get(g, k).expect("out");
+///     s.display(v)
+/// });
+/// assert_eq!(got, "7");
+/// ```
+pub trait ModuleLoader {
+    /// The key `specifier` names, as written in `referrer` (the key of
+    /// the module importing it, or the script's path). The key is the
+    /// host's own: a URL, a path, anything it can read back. Returning
+    /// an error refuses the import, which is how a host confines
+    /// `import()` to a tree of its choosing.
+    fn resolve(&self, referrer: &str, specifier: &str) -> std::result::Result<String, String>;
+
+    /// The bytes at `key`, which [`ModuleLoader::resolve`] gave. A
+    /// JavaScript or JSON module's are read as UTF-8, lossily, as the
+    /// filesystem loader reads a file.
+    fn load(&self, key: &str) -> std::result::Result<Vec<u8>, String>;
+}
+
 /// A JS exception, or a feature not implemented yet: its message, and for
 /// a `throw`, the value thrown. There is no `try` yet, so every error ends
 /// the run.
@@ -9842,6 +9897,19 @@ impl Vm {
     /// The script's file: its `import()`s resolve from its directory.
     pub fn set_script_path(&mut self, path: &str) {
         self.modules.script_path = Some(path.to_string());
+    }
+
+    /// Hand module resolution and reading to `loader`, for every module
+    /// loaded from now on: what a host that fetches its own modules
+    /// installs. Without one the engine resolves a specifier against
+    /// the referrer's directory and reads the filesystem, which is what
+    /// the shell wants and what every module test exercises.
+    ///
+    /// A module already loaded stays loaded: the graph is keyed by the
+    /// key it was loaded under, so installing a loader does not reload
+    /// anything.
+    pub fn set_module_loader(&mut self, loader: std::rc::Rc<dyn ModuleLoader>) {
+        self.modules.loader = Some(loader);
     }
 
     /// Run module `path` (see `module`) and the modules it imports, then

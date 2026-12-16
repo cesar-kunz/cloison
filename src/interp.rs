@@ -737,6 +737,10 @@ handlers! {
         }
         let flags = (*regs.sub(FLAGS)).to_bits();
         if flags != 0 {
+            if flags & TERMINATION_CLEANUP != 0 {
+                (*frame_vm(regs)).error = Some(Error::termination());
+                tail!(op_unwind, Value::EMPTY)
+            }
             if flags & CAPTURED != 0 {
                 (*frame_vm(regs)).close_upvalues(regs);
             }
@@ -1035,6 +1039,7 @@ handlers! {
     fn op_unwind(pc, acc, regs, tag) {
         let vm = frame_vm(regs);
         let (mut pc, mut regs) = (pc, regs);
+        let mut is_term = (*vm).error.as_ref().is_some_and(Error::is_terminated);
         loop {
             let code: *const Code = header(regs, CODE);
             if code.is_null() {
@@ -1042,18 +1047,45 @@ handlers! {
             }
             let base = code.live().bytecode.as_ptr();
             let at = pc.offset_from(base) as u32;
-            if let Some(&(_, _, h)) = (&(*code).handlers)
-                .iter()
-                .find(|&&(start, end, _)| start <= at && at < end)
-            {
-                let e = (*vm).error.take().expect("an error to unwind");
-                let v = match e.1 {
-                    Some(v) => v,
-                    None => crate::builtins::caught(&mut *vm, &e),
-                };
-                jump_to!(base.add(h as usize), v, regs)
+            let flags = (*regs.sub(FLAGS)).to_bits();
+            let in_cleanup = flags & TERMINATION_CLEANUP != 0;
+            let handlers = &(*code).handlers;
+            if !is_term {
+                if let Some(&(_, _, h)) = handlers.iter().find(|&&(start, end, _)| start <= at && at < end) {
+                    let enclosing = in_cleanup
+                        && (*vm)
+                            .cleanup_handler(regs)
+                            .is_some_and(|ch| handlers.iter().any(|&(s, _, hh)| hh == h && s < ch));
+                    if !enclosing {
+                        let e = (*vm).error.take().expect("an error to unwind");
+                        let v = match e.1 {
+                            Some(v) => v,
+                            None => crate::builtins::caught(&mut *vm, &e),
+                        };
+                        jump_to!(base.add((h & !crate::asm::FINALLY) as usize), v, regs)
+                    }
+                    is_term = true;
+                    (*vm).error = Some(Error::termination());
+                } else if in_cleanup {
+                    is_term = true;
+                    (*vm).error = Some(Error::termination());
+                }
             }
-            if (*regs.sub(FLAGS)).to_bits() & CAPTURED != 0 {
+            if is_term
+                && let Some(&(_, _, h)) = handlers
+                    .iter()
+                    .find(|&&(start, end, h)| start <= at && at < end && h & crate::asm::FINALLY != 0)
+            {
+                let target = h & !crate::asm::FINALLY;
+                (*vm).error = None;
+                *regs.sub(FLAGS) = Value::from_bits(flags | TERMINATION_CLEANUP);
+                (*vm).set_cleanup_handler(regs, target);
+                jump_to!(base.add(target as usize), Value::UNDEFINED, regs)
+            }
+            if in_cleanup {
+                (*vm).pop_cleanup_handler(regs);
+            }
+            if flags & CAPTURED != 0 {
                 (*vm).close_upvalues(regs);
             }
             let ret: *const u8 = header(regs, RET_PC);
@@ -1397,6 +1429,10 @@ handlers! {
     }
 
     fn op_yield(pc, acc, regs, tag) {
+        if (*regs.sub(FLAGS)).to_bits() & TERMINATION_CLEANUP != 0 {
+            (*frame_vm(regs)).error = Some(Error::termination());
+            tail!(op_unwind, Value::EMPTY)
+        }
         let g = *reg(pc, 1, regs);
         let code = frame_code(regs);
         let at = pc.add(Op::Yield.size()).offset_from(code.live().bytecode.as_ptr()) as usize;
@@ -2210,6 +2246,18 @@ handlers! {
     /// native code (no return pc), its own caller's.
     fn tail_enter(pc, acc, regs, tag) {
         let callee: *const Code = header(regs, CODE);
+        // Proper tail recursion can reuse this frame forever. Unwind in the
+        // caller: `callee` has not started executing yet.
+        let vm = frame_vm(regs);
+        if let Err(e) = (*vm).poll_interrupt() {
+            (*vm).error = Some(e);
+            let caller: *mut Value = header(regs, CALLER);
+            let ret: *const u8 = header(regs, RET_PC);
+            if ret.is_null() {
+                return Value::EMPTY;
+            }
+            unwind_from!(ret.sub(1), caller)
+        }
         let left = callee.live().calls_left.get() - 1;
         callee.live().calls_left.set(left);
         if !callee.live().strict {
@@ -4988,6 +5036,7 @@ pub(crate) const CONSTRUCT: u64 = 1;
 /// `regs[-FLAGS]` of a frame whose registers open upvalues point to: its
 /// return (or an unwind past it) closes them.
 const CAPTURED: u64 = 2;
+const TERMINATION_CLEANUP: u64 = 8;
 /// `regs[-FLAGS]` of a frame a tail call reused for a callee that finds its
 /// arguments through its frame's header (`Code::frame_args`): they are its
 /// parameters' registers as the frame starts, their count in the bits from
@@ -5795,7 +5844,7 @@ unsafe fn tail_callee(tag: NumberTag, regs: *mut Value, f: Value, argc: usize) -
             && (!c.frame_args || !c.forwards_args && argc <= c.nparams as usize)
             && c.lazy.is_none()
             && c.ics_if_made().is_some()
-            && (*regs.sub(FLAGS)).to_bits() & CONSTRUCT == 0;
+            && (*regs.sub(FLAGS)).to_bits() & (CONSTRUCT | TERMINATION_CLEANUP) == 0;
         ok.then_some(fo)
     }
 }
@@ -6113,9 +6162,33 @@ unsafe fn drive_js(vm: &mut Vm, pc: *const u8, acc: Value, regs: *mut Value, unw
             let start = code.bytecode.as_ptr();
             let target = (*regs.sub(OSR_PC)).to_bits() as usize - start as usize;
             let acc = *regs.sub(OSR_ACC);
-            // Re-arm the budget even if this loop isn't compiled: another
-            // loop of the frame may be.
-            *regs.sub(BUDGET) = Value::from_bits(vm.frame_budget as u64);
+            if let Err(e) = vm.poll_interrupt() {
+                *regs.sub(BUDGET) = Value::from_bits(crate::vm::POLL_BACK_EDGES as u64);
+                vm.error = Some(e);
+                v = unwind_at(start.add(target), regs);
+                continue;
+            }
+            if !code.osr_enabled || vm.terminated() {
+                code.loop_budget.set(crate::vm::POLL_BACK_EDGES);
+                *regs.sub(BUDGET) = Value::from_bits(crate::vm::POLL_BACK_EDGES as u64);
+                v = dispatch_at(start.add(target), acc, regs);
+                continue;
+            }
+            let rem = code.osr_remaining.get();
+            if rem > 0 {
+                let slice = rem.min(crate::vm::POLL_BACK_EDGES);
+                code.osr_remaining.set(rem - slice);
+                code.loop_budget.set(slice);
+                *regs.sub(BUDGET) = Value::from_bits(slice as u64);
+                v = dispatch_at(start.add(target), acc, regs);
+                continue;
+            }
+            // Re-arm the full tiering budget (split into poll slices) even if
+            // this loop isn't compiled: another loop of the frame may be.
+            let slice = vm.frame_budget.min(crate::vm::POLL_BACK_EDGES);
+            code.osr_remaining.set(vm.frame_budget.saturating_sub(crate::vm::POLL_BACK_EDGES));
+            code.loop_budget.set(slice);
+            *regs.sub(BUDGET) = Value::from_bits(slice as u64);
             vm.safepoint(regs);
             let resume = match crate::jit::vm_run(vm, code, regs, target, acc) {
                 VmRun::NotCompiled | VmRun::Interpret => Resume { regs, pc: start.add(target), acc },

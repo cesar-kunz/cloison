@@ -8189,6 +8189,28 @@ stencil!("store_const_m"; |s| {
     next!(s)
 });
 
+// Shared with the watchdog thread at `ctx + 4` (`vm::InterruptCell::bits`,
+// `u32::MAX` while idle). Leave through the back-edge spill stub so Rust can
+// handle the request with a complete frame.
+stencil!("interrupt"; |s| {
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!(
+        "cmp dword ptr [{ctx} + 4], -1",
+        "jne {exit}",
+        ctx = in(reg) s.ctx,
+        exit = label { unsafe { exit!(s) } },
+        options(nostack, readonly),
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let word = &*(s.ctx as *const core::sync::atomic::AtomicU32).add(1);
+        if word.load(core::sync::atomic::Ordering::Relaxed) != u32::MAX {
+            exit!(s)
+        }
+    }
+    next!(s)
+});
+
 // At a loop header of warm code (see `jit::Tier`): count down the
 // function's heat (an `i64` at `imm64`); when it runs out, leave at the
 // header to tier up.

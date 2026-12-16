@@ -2036,7 +2036,7 @@ mod arch {
         c.extend(u32::try_from(k.undefined).unwrap().to_le_bytes());
         c.extend([0x41, 0xFF, 0x13]); // call [r11]
         c.extend([0x41, 0x5D, 0x41, 0x5B, 0x5D, 0x5B]); // pop r13, r11, rbp, rbx
-        c.extend([0x41, 0x83, 0x3F, 0xFF]); // cmp dword ptr [r15], NO_EXIT
+        c.extend([0x49, 0x83, 0x3F, 0xFF]); // cmp qword ptr [r15], -1 (NO_EXIT + idle interrupt)
         c.extend([0x0F, 0x85, 0, 0, 0, 0]); // jne exit
         let to_exit = c.len();
         let done = c.len();
@@ -2154,7 +2154,7 @@ mod arch {
         c.extend([0xFF, 0xD0]); // call rax
         c.extend([0x4D, 0x8D, 0xAD]); // lea r13, [r13 - frame]
         c.extend(frame.wrapping_neg().to_le_bytes());
-        c.extend([0x41, 0x83, 0x3F, 0xFF]); // cmp dword ptr [r15], NO_EXIT
+        c.extend([0x49, 0x83, 0x3F, 0xFF]); // cmp qword ptr [r15], -1 (NO_EXIT + idle interrupt)
         jcc(&mut c, 0x85, To::Exit, &mut to_cold); // jne exit
         let done = c.len();
         c.extend([0x49, 0x89, 0xC4]); // mov r12, rax
@@ -2228,7 +2228,7 @@ mod arch {
             d.extend([0x4D, 0x8D, 0xAD]); // lea r13, [r13 - frame]
             d.extend(frame.wrapping_neg().to_le_bytes());
             d.extend([0x4C, 0x89, 0xDE]); // mov rsi, r11
-            d.extend([0x41, 0x83, 0x3F, 0xFF]); // cmp dword ptr [r15], NO_EXIT
+            d.extend([0x49, 0x83, 0x3F, 0xFF]); // cmp qword ptr [r15], -1 (NO_EXIT + idle interrupt)
             jcc_back(&mut d, 0x85, exit_rsi); // jne exit (site in rsi)
             d.extend([0xE9, 0, 0, 0, 0]); // jmp done
             to_done.push(d.len());
@@ -2540,8 +2540,8 @@ mod arch {
         });
         c.push(0xD63F_0140); // blr x10
         c.push(0xD100_02B5 | frame << 10); // sub x21, x21, #frame
-        c.push(0xB940_02F0); // ldr w16, [x23]
-        c.push(0x3100_061F); // cmn w16, #1
+        c.push(0xF940_02F0); // ldr x16, [x23] (exit + interrupt bits)
+        c.push(0xB100_061F); // cmn x16, #1
         to_cold.push((c.len(), To::Exit));
         c.push(0x5400_0001); // b.ne exit
         let done = c.len();
@@ -2606,8 +2606,8 @@ mod arch {
             d.push(0xF841_07E9); // ldr x9, [sp], #16
             d.push(0xD100_02B5 | frame << 10); // sub x21, x21, #frame
             d.push(0xAA09_03E1); // mov x1, x9
-            d.push(0xB940_02F0); // ldr w16, [x23]
-            d.push(0x3100_061F); // cmn w16, #1
+            d.push(0xF940_02F0); // ldr x16, [x23] (exit + interrupt bits)
+            d.push(0xB100_061F); // cmn x16, #1
             back(&mut d, 0x5400_0001, exit_x1); // b.ne exit (site in x1)
             to_done.push(d.len());
             d.push(0x1400_0000); // b done
@@ -2693,8 +2693,8 @@ mod arch {
         c.extend(pairs.map(|p| p | 1 << 22)); // ldp, the same
         c.push(0x9102_03FF); // add sp, sp, #128
         c.push(0xAA00_03E8); // mov x8, x0
-        c.push(0xB940_02F0); // ldr w16, [x23]
-        c.push(0x3100_061F); // cmn w16, #1
+        c.push(0xF940_02F0); // ldr x16, [x23] (exit + interrupt bits)
+        c.push(0xB100_061F); // cmn x16, #1
         let to_exit = c.len();
         c.push(0x5400_0001); // b.ne exit
         let done = c.len();
@@ -3685,12 +3685,11 @@ fn bytecode_live(
     // Per instruction, the handler an exception there goes to (the first
     // covering it: inner `try`s come first).
     let at: HashMap<usize, usize> = insns.iter().enumerate().map(|(k, i)| (i.pc, k)).collect();
-    let handler: Vec<Option<usize>> = insns
+    let handler: Vec<[Option<usize>; 2]> = insns
         .iter()
         .map(|i| {
-            let pc = i.pc as u32;
-            let &(_, _, h) = handlers.iter().find(|&&(start, end, _)| start <= pc && pc < end)?;
-            at.get(&(h as usize)).copied()
+            let [a, b] = handlers_at(handlers, i.pc);
+            [a.and_then(|h| at.get(&h).copied()), b.and_then(|h| at.get(&h).copied())]
         })
         .collect();
     let mut live_in: Vec<RegSet> = vec![[0; 4]; n];
@@ -3700,7 +3699,7 @@ fn bytecode_live(
         for k in (0..n).rev() {
             let insn = &insns[k];
             let mut live = [0; 4];
-            if let Some(h) = handler[k] {
+            for h in handler[k].into_iter().flatten() {
                 rs_or(&mut live, &live_in[h]);
             }
             let falls = !matches!(insn.op, Op::Jump | Op::Return | Op::Throw);
@@ -3719,10 +3718,10 @@ fn bytecode_live(
             }
             // (`IteratorOpen` may throw before it writes: what its handler
             // reads stays live.)
-            if insn.op == Op::IteratorOpen
-                && let Some(h) = handler[k]
-            {
-                rs_or(&mut live, &live_in[h]);
+            if insn.op == Op::IteratorOpen {
+                for h in handler[k].into_iter().flatten() {
+                    rs_or(&mut live, &live_in[h]);
+                }
             }
             rs_or(&mut live, reads);
             if !rs_eq(&live, &live_in[k]) {
@@ -8125,7 +8124,10 @@ fn handler_insns(insns: &[Insn], root: *const crate::vm::Code) -> Vec<Option<usi
         return Vec::new();
     }
     let handlers = unsafe { &(*root).handlers };
-    handlers.iter().map(|&(_, _, h)| insns.iter().position(|i| i.frame == 0 && i.pc == h as usize)).collect()
+    handlers
+        .iter()
+        .map(|&(_, _, h)| insns.iter().position(|i| i.frame == 0 && i.pc == (h & !crate::asm::FINALLY) as usize))
+        .collect()
 }
 
 /// Instructions reachable from `entry`.
@@ -8418,6 +8420,7 @@ fn assigned_regs(insns: &[Insn], entry: usize, live_at_entry: &[bool]) -> Vec<Op
 fn pinnable(
     insns: &[Insn],
     reach: &[bool],
+    poll_at: &[bool],
     live_at_entry: &[bool],
     assigned: &[Option<RegSet>],
     ins: &[Option<TypeState>],
@@ -8428,7 +8431,7 @@ fn pinnable(
     let may_spill = |i: usize| {
         let Some(st) = &ins[i] else { return false };
         let reg = st.regs.get(insns[i].reg as usize).copied();
-        if insns[i].bail || insns[i].is_property() {
+        if poll_at[i] || insns[i].bail || insns[i].is_property() {
             return true;
         }
         match insns[i].op {
@@ -9837,6 +9840,10 @@ const HOISTED: i32 = BAD_RESULT;
 /// heat ran out: compile it hot and continue there (see [`Tier`]).
 const TIER_UP: i32 = 1 << 21;
 
+/// Set in an exit record by the `interrupt` stencil (`TIER_UP | BAD_RESULT`,
+/// a combination never used by tier-up or after-call exits).
+const INTERRUPT_EXIT: i32 = TIER_UP | BAD_RESULT;
+
 /// The key of the exit stub every exit ends in, which writes the code's
 /// address to the frame (`exit_tail`; see `layout::EXIT_CODE_OFF`).
 const EXIT_TAIL: usize = u32::MAX as usize;
@@ -10246,6 +10253,36 @@ struct Options {
     unboxed_ints: bool,
 }
 
+/// Whether every path from `h` to `j` in `insns` crosses a non-inlined call
+/// (which polls interrupts on direct return or runtime entry) or bails out
+/// to the interpreter. When true, the back-edge `j -> h` cannot be traversed
+/// twice without polling or leaving compiled code.
+fn loop_polls_via_call(insns: &[Insn], h: usize, j: usize) -> bool {
+    let polls_or_exits = |k: usize| {
+        let i = &insns[k];
+        i.bail || (i.is_call() && i.native == 0 && !i.own_push)
+    };
+    let n = insns.len();
+    let mut seen = vec![false; n];
+    let mut stack = vec![h];
+    seen[h] = true;
+    while let Some(k) = stack.pop() {
+        if polls_or_exits(k) {
+            continue;
+        }
+        if k == j {
+            return false;
+        }
+        for s in succs(insns, k) {
+            if s < n && !seen[s] {
+                seen[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    true
+}
+
 impl JitCode {
     /// The stencils selected, in instruction order (see `stencils`).
     pub fn stencils(&self) -> impl Iterator<Item = &str> {
@@ -10317,11 +10354,42 @@ impl JitCode {
         // allocates an object scalar replacement left unallocated (its
         // fields), and `this` into the frame's `Return`s (it writes `this`
         // back).
+        // Warm code counts down heat at loop headers (and entry); compiled
+        // loops that do not already guarantee an interrupt-polling call on
+        // every iteration poll the interrupt word on back edges (`Op::Jump`
+        // back edges directly, skipping 0-iteration loop entries; conditional
+        // backward jumps at their target header, never inside a fused group).
+        let mut tier_at = vec![false; n];
+        let mut poll_at = vec![false; n];
+        if !root.is_null() {
+            for (j, insn) in insns.iter().enumerate() {
+                if insn.jumps() && insn.target <= j {
+                    if heat != 0 && insns[insn.target].frame == 0 {
+                        tier_at[insn.target] = true;
+                    }
+                    if !loop_polls_via_call(insns, insn.target, j) {
+                        // A synthetic self-tail-call jump has already rewritten
+                        // the frame for the next invocation while keeping the
+                        // call's bytecode PC; poll at its target (entry, PC 0)
+                        // so a continuing soft interrupt resumes cleanly there.
+                        if insn.op == Op::Jump && !insn.tail {
+                            poll_at[j] = true;
+                        } else {
+                            poll_at[insn.target] = true;
+                        }
+                    }
+                }
+            }
+            if heat != 0 && n > 0 && insns[0].pc == 0 {
+                tier_at[0] = true;
+            }
+        }
         let share_live: Option<Vec<RegSet>> =
             exit_live.filter(|e| feedback.is_some() && opts.register_homes && e.len() == n && nregs <= 256).map(|e| {
                 let mut l = live_sets.clone();
-                // Where an exit may leave: an instruction that can exit, and
-                // the one after a call (it exits there).
+                // Where an exit may leave: an instruction that can exit, a
+                // loop interrupt poll point, and the instruction after a call
+                // (it exits there).
                 let quiet = |i: &Insn| {
                     !i.bail
                         && match i.op {
@@ -10347,7 +10415,7 @@ impl JitCode {
                         }
                 };
                 for (k, (l, e)) in l.iter_mut().zip(e).enumerate() {
-                    if !quiet(&insns[k]) || k > 0 && insns[k - 1].is_call() {
+                    if !quiet(&insns[k]) || poll_at[k] || k > 0 && insns[k - 1].is_call() {
                         rs_or(l, e);
                     }
                 }
@@ -10555,7 +10623,7 @@ impl JitCode {
             // when their frame starts, before anything there can exit, and mean
             // nothing outside it: they may always be pinned.
             let pin_ok: Vec<bool> =
-                pinnable(insns, reach, &live_at_entry, &assigned, &ins1, widened.unwrap_or(&no_widening))
+                pinnable(insns, reach, &poll_at, &live_at_entry, &assigned, &ins1, widened.unwrap_or(&no_widening))
                     .into_iter()
                     .enumerate()
                     .map(|(r, ok)| ok || r >= inline_base)
@@ -11135,19 +11203,6 @@ impl JitCode {
             }
         };
 
-        // Warm code: the function's start and loop headers count down its
-        // heat.
-        let mut loop_head = vec![false; n];
-        if heat != 0 {
-            for (j, insn) in insns.iter().enumerate() {
-                if insn.jumps() && insn.target <= j && insns[insn.target].frame == 0 {
-                    loop_head[insn.target] = true;
-                }
-            }
-            if n > 0 && insns[0].pc == 0 {
-                loop_head[0] = true;
-            }
-        }
         // Per instruction emitted on its own (not in a fused group): where
         // its code ends in `hot`.
         let mut plain_end: Vec<Option<usize>> = vec![None; n];
@@ -11170,7 +11225,14 @@ impl JitCode {
                 hot.extend(edge_conversions(&prev.out, st, &homes));
             }
             label_piece[i] = hot.len();
-            if loop_head[i] {
+            if poll_at[i] {
+                let mut seq: Vec<Piece> = box_acc_piece(st.acc).into_iter().collect();
+                seq.extend(exit_spills(&homes, i, &boxed));
+                seq.push(Piece { imm: insn.exit_record() | INTERRUPT_EXIT, ..Piece::new("exit", 0) });
+                exits.push((4 * n + i, seq));
+                hot.push(Piece { exit: (4 * n + i) as u32, ..Piece::new("interrupt", 0) });
+            }
+            if tier_at[i] {
                 // Run out: leave at the header, to continue in hot code.
                 let mut seq: Vec<Piece> = box_acc_piece(st.acc).into_iter().collect();
                 seq.extend(exit_spills(&homes, i, &boxed));
@@ -11623,7 +11685,15 @@ impl JitCode {
         // they are after it).
         if let Some(mats) = mats {
             for (k, seq) in exits.iter_mut() {
-                let at = if *k >= n { *k - n + 1 } else { *k };
+                let at = if *k >= 4 * n && *k < 5 * n {
+                    *k - 4 * n
+                } else if *k >= n && *k < 2 * n {
+                    *k - n + 1
+                } else if *k < n {
+                    *k
+                } else {
+                    continue;
+                };
                 let Some(ms) = mats.get(&at) else { continue };
                 let pieces = ms.iter().map(|m| Piece { imm64: Rc::as_ptr(m) as u64, ..Piece::new("materialize", 0) });
                 let last = seq.len() - 1;
@@ -12077,11 +12147,20 @@ impl JitCode {
     /// # Safety
     /// `regs` must cover every register operand, and the code must have been
     /// compiled for the current types of `acc` and `regs`.
-    unsafe fn enter(&self, acc: Value, regs: &mut [Value]) -> Outcome {
-        let mut exit = NO_EXIT;
+    unsafe fn enter(&self, acc: Value, regs: &mut [Value], ctx: &std::sync::atomic::AtomicU32) -> Outcome {
+        use std::sync::atomic::Ordering;
+        struct Restore<'a>(&'a std::sync::atomic::AtomicU32, u32);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.store(self.1, Ordering::Relaxed);
+            }
+        }
+        let prev = ctx.load(Ordering::Relaxed);
+        ctx.store(NO_EXIT, Ordering::Relaxed);
+        let _restore = Restore(ctx, prev);
         let acc =
-            RunMark::run(|| unsafe { call_entry(self.mem.ptr.add(self.entry), acc, regs.as_mut_ptr(), &mut exit) });
-        match exit {
+            RunMark::run(|| unsafe { call_entry(self.mem.ptr.add(self.entry), acc, regs.as_mut_ptr(), ctx.as_ptr()) });
+        match ctx.load(Ordering::Relaxed) {
             NO_EXIT => Outcome::Return(acc),
             pc => Outcome::Exit { pc: pc as usize, acc },
         }
@@ -12912,6 +12991,9 @@ pub(crate) struct CallSite {
     /// where its callee isn't the one bound; null without one.
     table: *mut u64,
     vm: *mut crate::vm::Vm,
+    /// Pointer to the VM's [`crate::vm::InterruptCell::exit`] (followed at +4
+    /// by `bits`) for [`cloison_rt_enter`].
+    interrupt: *mut u32,
     op: Op,
     f: usize,
     w: usize,
@@ -14497,8 +14579,8 @@ struct Replacement {
     live: Vec<(usize, *const Shape, Vec<u8>)>,
 }
 
-/// The registers live into the handler an exception at `pc` in frame `g`
-/// of `out` goes to, if any (the innermost `try` around it), renamed.
+/// The registers live into the handlers an exception or termination at `pc`
+/// in frame `g` of `out` may jump to, if any, renamed.
 fn handler_live(
     out: &Lowered,
     pc_live: &HashMap<*const crate::vm::Code, Rc<PcLive>>,
@@ -14506,17 +14588,40 @@ fn handler_live(
     pc: usize,
 ) -> Option<RegSet> {
     let f = &out.frames[g];
-    let h = handler_at(unsafe { &(*f.code).handlers }, pc)?;
-    Some(rs_shl(&pc_live[&f.code].get(h)?, f.base))
+    let live = &pc_live[&f.code];
+    let mut set = [0; 4];
+    let mut any = false;
+    for h in handlers_at(unsafe { &(*f.code).handlers }, pc).into_iter().flatten() {
+        if let Some(s) = live.get(h) {
+            rs_or(&mut set, &rs_shl(&s, f.base));
+            any = true;
+        }
+    }
+    any.then_some(set)
+}
+
+/// Where an exception or termination at bytecode offset `pc` goes, of
+/// `handlers` (as `Code::handlers`): the innermost covering handler, plus the
+/// innermost covering `finally` handler if different (termination skips
+/// `catch` handlers).
+fn handlers_at(handlers: &[(u32, u32, u32)], pc: usize) -> [Option<usize>; 2] {
+    let pc = pc as u32;
+    let first = handlers.iter().find(|&&(start, end, _)| start <= pc && pc < end).map(|&(_, _, h)| h);
+    let finally = match first {
+        Some(h) if h & crate::asm::FINALLY == 0 => handlers
+            .iter()
+            .find(|&&(start, end, h)| start <= pc && pc < end && h & crate::asm::FINALLY != 0)
+            .map(|&(_, _, h)| (h & !crate::asm::FINALLY) as usize),
+        _ => None,
+    };
+    [first.map(|h| (h & !crate::asm::FINALLY) as usize), finally]
 }
 
 /// Where an exception at bytecode offset `pc` goes, of `handlers` (as
 /// `Code::handlers`): the first covering it, inner `try`s coming first, as
 /// the interpreter unwinds.
 fn handler_at(handlers: &[(u32, u32, u32)], pc: usize) -> Option<usize> {
-    let pc = pc as u32;
-    let &(_, _, h) = handlers.iter().find(|&&(start, end, _)| start <= pc && pc < end)?;
-    Some(h as usize)
+    handlers_at(handlers, pc)[0]
 }
 
 /// Per instruction of `out`, the registers the handlers an exception there
@@ -16991,16 +17096,18 @@ impl Lowering<'_> {
     fn call_site(&self, frame: usize, i: &Insn) -> CallSite {
         let f = self.out.frames[frame];
         let vm = self.state.vm;
+        let (stack_end, interrupt) = unsafe { ((*vm).stack_end as u64, (&(*vm).interrupt.0).exit.as_ptr()) };
         CallSite {
             entry: 0,
             closure: 0,
             f_off: 8 * i.reg as u64,
             end_off: 0,
-            stack_end: unsafe { (*vm).stack_end } as u64,
+            stack_end,
             native_limit: unsafe { &raw const (*vm).native_limit },
             this_shape: 0,
             ctor: None,
             vm,
+            interrupt,
             op: i.op,
             f: i.reg as usize,
             w: i.reg2 as usize,
@@ -17377,6 +17484,7 @@ impl Lowering<'_> {
         }
         let mut jump = synth(Op::Jump, 0, 0, pc);
         jump.target = 0;
+        jump.tail = true;
         self.push(jump, Prop::None)
     }
 
@@ -18433,7 +18541,15 @@ impl Lowering<'_> {
         let pc_live = (!handlers.is_empty()).then(|| self.pc_live(code));
         let caught = |pc: usize| {
             let l = pc_live.as_ref()?;
-            l.get(handler_at(handlers, pc)?)
+            let mut set = [0; 4];
+            let mut any = false;
+            for h in handlers_at(handlers, pc).into_iter().flatten() {
+                if let Some(s) = l.get(h) {
+                    rs_or(&mut set, &s);
+                    any = true;
+                }
+            }
+            any.then_some(set)
         };
         let live = match self.caches().reg_live.get(&code) {
             Some(l) => l.clone(),
@@ -19801,6 +19917,9 @@ impl JitFunction {
         let hoisted = !after_call && record & HOISTED as usize != 0;
         let (frame, exit_pc) = (record >> 24, record & (TIER_UP as usize - 1));
         let snap = code.snap.as_ref().expect("a VM function's code");
+        if record & INTERRUPT_EXIT as usize == INTERRUPT_EXIT as usize {
+            return (frame, exit_pc);
+        }
         // Warm code ran hot: compile hot (the caller enters it there).
         if record & TIER_UP as usize != 0 {
             // (Once: warm code still running, deeper in recursion say,
@@ -20378,7 +20497,11 @@ impl JitFunction {
                 return unsafe { interp::run_from(&self.code, pc, acc, frame.regs()) };
             };
             let code = &self.versions[&entry][index].1;
-            let outcome = unsafe { code.enter(acc, frame.regs()) };
+            #[repr(C, align(8))]
+            struct LocalCtx([std::sync::atomic::AtomicU32; 2]);
+            let ctx =
+                LocalCtx([std::sync::atomic::AtomicU32::new(NO_EXIT), std::sync::atomic::AtomicU32::new(u32::MAX)]);
+            let outcome = unsafe { code.enter(acc, frame.regs(), &ctx.0[0]) };
             // (As `vm_run`: not left for a later entry to resume.)
             resume_panic();
             match outcome {
@@ -20575,7 +20698,7 @@ pub(crate) unsafe fn vm_start(vm: &mut crate::vm::Vm, code: &crate::vm::Code, re
     };
     #[expect(clippy::disallowed_methods, reason = "the frame's registers, in the VM stack: only this thread reads it")]
     let regs_slice = unsafe { std::slice::from_raw_parts_mut(regs, nregs) };
-    let outcome = unsafe { jit_code.enter(entry_acc, regs_slice) };
+    let outcome = unsafe { jit_code.enter(entry_acc, regs_slice, &vm.interrupt.0.exit) };
     resume_panic();
     match outcome {
         Outcome::Return(v) => VmRun::Returned(v),
@@ -20648,7 +20771,7 @@ unsafe fn vm_run_from(
             reason = "the frame's registers, in the VM stack: only this thread reads it"
         )]
         let regs_slice = unsafe { std::slice::from_raw_parts_mut(regs, nregs) };
-        let outcome = unsafe { jit_code.enter(entry_acc, regs_slice) };
+        let outcome = unsafe { jit_code.enter(entry_acc, regs_slice, &vm.interrupt.0.exit) };
         // A runtime call the code made panicked: on with it, out of the
         // compiled code now (see `unwinding`; with `panic = "abort"`,
         // nothing to test).
@@ -20781,7 +20904,10 @@ unsafe fn vm_left(
     };
     // Warm code ran out of heat at a loop header: continue there in hot
     // code (its registers are in the frame, as for the interpreter).
-    if record & TIER_UP as usize != 0 && frame == 0 {
+    let interrupt_exit = record & INTERRUPT_EXIT as usize == INTERRUPT_EXIT as usize;
+    let tier_exit = !interrupt_exit && record & TIER_UP as usize != 0;
+    let interrupt = interrupt_exit.then(|| vm.poll_interrupt().err()).flatten();
+    if tier_exit && frame == 0 {
         return Ok((exit_pc, exit_acc, (jit_code, frame)));
     }
     if *EXITS_ON.get_or_init(|| std::env::var_os("CLOISON_EXITS").is_some()) {
@@ -20794,7 +20920,14 @@ unsafe fn vm_left(
         let key = format!("{} @{exit_pc} {op}{why}", c.name);
         *EXITS.lock().unwrap().entry(key).or_default() += 1;
     }
-    Err(VmRun::Exit(unsafe { materialize(vm, regs, &jit_code, frame, exit_pc, exit_acc) }))
+    let mut r = unsafe { materialize(vm, regs, &jit_code, frame, exit_pc, exit_acc) };
+    if let Some(e) = interrupt {
+        vm.error = Some(e);
+        // The unwinder backs up one byte from a call's return PC.
+        // Here the interrupted instruction is the header itself.
+        r.pc = r.pc.wrapping_add(1);
+    }
+    Err(VmRun::Exit(r))
 }
 
 static EXITS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -20955,11 +21088,14 @@ extern "C" fn cloison_rt_enter(regs: Value, site: Value) -> Value {
         "push r13",
         "push r14",
         "push r15",
-        // Aligned again: [rsp] the exit cell, then `regs` and `site`.
+        // Aligned again: [rsp] saved exit word, then `regs` and `site`.
         "sub rsp, 24",
         "mov [rsp + 8], rdi",
         "mov [rsp + 16], rsi",
-        "mov dword ptr [rsp], {no_exit}",
+        "mov r15, [rsi + {interrupt}]",
+        "mov eax, [r15]",
+        "mov [rsp], eax",
+        "mov dword ptr [r15], {no_exit}",
         "mov rax, [rsi + {frame}]",
         "lea r13, [rdi + rax * 8]",
         // The frame's flags: not a `new` frame (its header isn't written
@@ -20967,12 +21103,13 @@ extern "C" fn cloison_rt_enter(regs: Value, site: Value) -> Value {
         // `cloison_rt_construct` makes the result from its own `this`.
         "mov qword ptr [r13 - {flags}], 0",
         "movabs r14, {tag}",
-        "mov r15, rsp",
         "mov r12d, {undefined}",
         "call qword ptr [rsi]",
-        "cmp dword ptr [rsp], {no_exit}",
+        "cmp qword ptr [r15], -1",
         "jne 3f",
         "2:",
+        "mov ecx, [rsp]",
+        "mov [r15], ecx",
         "add rsp, 24",
         "pop r15",
         "pop r14",
@@ -20983,7 +21120,8 @@ extern "C" fn cloison_rt_enter(regs: Value, site: Value) -> Value {
         "ret",
         "3:",
         "mov rcx, rax",
-        "mov edx, [rsp]",
+        "mov edx, [r15]",
+        "mov dword ptr [r15], {no_exit}",
         "mov rsi, [rsp + 16]",
         "mov rdi, [rsp + 8]",
         "call {exit}",
@@ -20993,6 +21131,7 @@ extern "C" fn cloison_rt_enter(regs: Value, site: Value) -> Value {
         limit = const std::mem::offset_of!(CallSite, native_limit),
         call = sym cloison_rt_call,
         frame = const std::mem::offset_of!(CallSite, frame),
+        interrupt = const std::mem::offset_of!(CallSite, interrupt),
         tag = const Value::NUMBER_TAG,
         undefined = const Value::UNDEFINED.to_bits(),
         exit = sym cloison_direct_exit,
@@ -21026,10 +21165,13 @@ extern "C" fn cloison_rt_enter(regs: Value, site: Value) -> Value {
         "stp d10, d11, [sp, #112]",
         "stp d12, d13, [sp, #128]",
         "stp d14, d15, [sp, #144]",
-        // `regs` and `site`, then the exit cell.
+        // `regs` and `site`, then saved exit word.
         "stp x0, x1, [sp, #160]",
-        "mov w9, #-1",
+        "ldr x23, [x1, #{interrupt}]",
+        "ldr w9, [x23]",
         "str w9, [sp, #176]",
+        "mov w9, #-1",
+        "str w9, [x23]",
         "ldr x9, [x1, #{frame}]",
         "add x21, x0, x9, lsl #3",
         // The frame's flags: not a `new` frame (its header isn't written
@@ -21038,14 +21180,15 @@ extern "C" fn cloison_rt_enter(regs: Value, site: Value) -> Value {
         "stur xzr, [x21, #-{flags}]",
         "mov x22, #{tag_hi}",
         "lsl x22, x22, #48",
-        "add x23, sp, #176",
         "mov x20, #{undefined}",
         "ldr x9, [x1]",
         "blr x9",
-        "ldr w9, [sp, #176]",
-        "cmn w9, #1",
+        "ldr x9, [x23]",
+        "cmn x9, #1",
         "b.ne 3f",
         "2:",
+        "ldr w9, [sp, #176]",
+        "str w9, [x23]",
         "ldp d14, d15, [sp, #144]",
         "ldp d12, d13, [sp, #128]",
         "ldp d10, d11, [sp, #112]",
@@ -21060,6 +21203,8 @@ extern "C" fn cloison_rt_enter(regs: Value, site: Value) -> Value {
         "3:",
         "mov x3, x0",
         "mov w2, w9",
+        "mov w10, #-1",
+        "str w10, [x23]",
         "ldp x0, x1, [sp, #160]",
         "bl {exit}",
         "b 2b",
@@ -21069,6 +21214,7 @@ extern "C" fn cloison_rt_enter(regs: Value, site: Value) -> Value {
         call = sym cloison_rt_call,
         flags = const 8 * interp::FLAGS,
         frame = const std::mem::offset_of!(CallSite, frame),
+        interrupt = const std::mem::offset_of!(CallSite, interrupt),
         tag_hi = const Value::NUMBER_TAG >> 48,
         undefined = const Value::UNDEFINED.to_bits(),
         exit = sym cloison_direct_exit,
@@ -21220,6 +21366,10 @@ fn rt_construct(regs: Value, site: Value) -> Value {
     unsafe {
         let s = site.to_bits() as *mut CallSite;
         let vm = &mut *(*s).vm;
+        if let Err(e) = vm.poll_interrupt() {
+            vm.error = Some(e);
+            return Value::EMPTY;
+        }
         vm.safepoint(regs.to_bits() as *mut Value);
         let this = vm.construct_this(Obj::from_ptr((*s).closure as *mut Object));
         let o = Obj::of(this);
@@ -21272,6 +21422,10 @@ fn rt_super(regs: Value, site: Value) -> Value {
     unsafe {
         let s = site.to_bits() as *mut CallSite;
         let vm = &mut *(*s).vm;
+        if let Err(e) = vm.poll_interrupt() {
+            vm.error = Some(e);
+            return Value::EMPTY;
+        }
         let r = regs.to_bits() as *mut Value;
         vm.safepoint(r);
         let f = (*s).f;
@@ -21635,6 +21789,17 @@ unsafe fn direct_exit(
         if panic_pending() {
             return Value::EMPTY;
         }
+        // Callee returned normally (`record == NO_EXIT`), but the 64-bit check
+        // on `InterruptCell` saw a pending interrupt in `bits`.
+        if record == NO_EXIT {
+            return match vm.poll_interrupt() {
+                Ok(()) => acc,
+                Err(e) => {
+                    vm.error = Some(e);
+                    Value::EMPTY
+                }
+            };
+        }
         // (Its frame ends with the exception, never an interpreted one
         // that would unwind: closures of its registers keep their values,
         // else their upvalues stay open on the stack past it.) But for a
@@ -21698,6 +21863,12 @@ unsafe fn direct_exit(
             interp::set_frame_func(callee_regs, site.closure as *mut crate::object::Object);
         }
         let r = materialize(vm, callee_regs, code, frame, exit_pc, acc);
+        if record & INTERRUPT_EXIT as u32 == INTERRUPT_EXIT as u32
+            && let Err(e) = vm.poll_interrupt()
+        {
+            vm.error = Some(e);
+            return interp::drive_from(vm, r.pc.add(1), r.acc, r.regs, true);
+        }
         if thrown {
             return interp::drive_from(vm, r.pc, r.acc, r.regs, true);
         }
@@ -21717,6 +21888,10 @@ fn rt_call(regs: Value, site: Value) -> Value {
         // (The `new.target` a direct `new` left for its callee, which the
         // runtime makes this call to instead: the frame it makes says it.)
         (*site.vm).new_target = Value::EMPTY;
+        if let Err(e) = (*site.vm).poll_interrupt() {
+            (*site.vm).error = Some(e);
+            return Value::EMPTY;
+        }
         (*site.vm).safepoint(regs.to_bits() as *mut Value);
         // `CLOISON_EXITS`: also the calls through the runtime, by callee and why.
         if *EXITS_ON.get_or_init(|| std::env::var_os("CLOISON_EXITS").is_some()) {

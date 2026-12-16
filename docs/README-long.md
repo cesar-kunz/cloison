@@ -322,6 +322,44 @@ garbage), though it cannot compromise memory safety. Operations that may
 collect (`add_host_external_bytes`, `set_host_external_bytes`,
 `adjust_external_bytes`, `collect_garbage`) invalidate unrooted `Local`s.
 
+An embedder can interrupt or stop a running script from another thread
+through `vm.interrupt_handle()` (`vm::InterruptHandle`, which is
+`Send + Sync + Clone`, holds only an atomic word, and is harmless to use
+after the `Vm` is dropped). `handle.request(vm::interrupt::INTERRUPT)`
+asks the owner thread to run the callback installed with
+`vm.set_interrupt_callback` (return `true` to continue, `false` to
+terminate; without a callback, a soft interrupt terminates too;
+`vm.clear_interrupt_callback` removes it). `handle.terminate()` (or
+`vm::interrupt::TERMINATE`) requests uncatchable termination.
+`handle.clear()` / `vm.clear_interrupt()` clears any pending request
+bits that have not yet been observed by the VM thread (non-executing
+host operations such as `s.object()`, `s.string()`, and plain property
+reads do not poll pending interrupt bits). Both the interpreter (at
+loop back-edge budgets and tail calls) and compiled code (at calls and
+call-free loop back edges), as well as JavaScript/job execution entries,
+blocking waits (`Atomics.wait`, `$262.agent.sleep`,
+`$262.agent.broadcast`, and async-waiter idling, which wake every 10 ms
+to poll), and promise job draining, poll
+the interrupt word. Native loops with no JavaScript back edge (such as
+regular-expression backtracking or large built-ins) are not interruptible
+mid-operation. Termination unwinds both interpreted and compiled frames
+without entering outer `catch` handlers, cannot be swallowed across
+native-call boundaries, does not convert into a rejected promise, leaves
+no pending JavaScript exception (`Error::is_terminated()` /
+`ScopedError::is_terminated()`, `thrown()` is `None`), stops pending
+promise jobs, and still runs `finally` and `Symbol.dispose` cleanups
+(where normal `try`/`catch` and built-in calls inside cleanup code work,
+while control flow such as `return`, `break`, `continue`, `yield`,
+`await`, or uncaught throws out of cleanup cannot cancel termination,
+and a second `terminate()` request stops cleanup itself).
+`vm.terminated()` stays true by default for subsequent JavaScript
+execution and host operations, while teardown operations
+(`collect_garbage`, `with_handles` host-data/slot inspection, dropping
+`Global`s, and `Vm::drop` finalization) remain usable; an embedder that
+wishes to reuse a terminated VM between runs can opt in with
+`vm.clear_termination()` (or `s.clear_termination()`), which fails if
+the VM is poisoned or if JavaScript or job execution is still active.
+
 What a payload must not hold is a `Global` of a function that captures
 the payload's own object: the slot roots the function, the function
 captures the object, and the object keeps the payload, so the three keep

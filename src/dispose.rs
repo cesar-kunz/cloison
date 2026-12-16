@@ -243,6 +243,9 @@ fn thrown(vm: &mut Vm, e: Error) -> Result<Fresh<'_>> {
 }
 
 fn thrown_raw(vm: &mut Vm, e: Error) -> Result<Value> {
+    if e.is_terminated() {
+        return Err(e);
+    }
     match e.1 {
         Some(v) => Ok(v),
         None if e.0.starts_with("unsupported") => Err(e),

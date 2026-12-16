@@ -1840,6 +1840,9 @@ fn array_from_string_raw(vm: &mut Vm, items: Value, out: Value, mapfn: Value, th
                 // now, which the map function may have added; what that
                 // throws gives way to the map function's throw.)
                 Err(e) => {
+                    if e.is_terminated() {
+                        return Err(e);
+                    }
                     let sc = Scope::new(vm);
                     let _thrown = sc.root(e.1.unwrap_or(Value::UNDEFINED));
                     let _ = crate::symbol::open_state_close(vm, &[items, Value::from_i32(i as i32)]);

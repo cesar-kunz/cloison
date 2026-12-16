@@ -286,6 +286,11 @@ pub struct ScopedError<'s> {
 }
 
 impl<'s> ScopedError<'s> {
+    /// Whether execution was stopped by an interrupt.
+    pub fn is_terminated(&self) -> bool {
+        self.error.is_terminated()
+    }
+
     /// The value thrown: none for the VM's own errors (see
     /// [`message`](Self::message)).
     pub fn thrown(&self) -> Option<ScopedLocal<'s>> {
@@ -1093,6 +1098,28 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.vm_mut().collect_garbage();
     }
 
+    /// A thread-safe handle to request an interrupt or termination on this VM.
+    pub fn interrupt_handle(&self) -> crate::vm::InterruptHandle {
+        self.vm().interrupt_handle()
+    }
+
+    /// Clear any pending interrupt or termination request that has not yet
+    /// been observed by the VM thread.
+    pub fn clear_interrupt(&mut self) {
+        self.vm_mut().clear_interrupt();
+    }
+
+    /// Whether execution on this VM has been terminated.
+    pub fn terminated(&self) -> bool {
+        self.vm().terminated()
+    }
+
+    /// Clear a sticky termination state so this VM can execute new scripts and
+    /// host operations again (see [`Vm::clear_termination`]).
+    pub fn clear_termination(&mut self) -> crate::vm::Result<()> {
+        self.vm_mut().clear_termination()
+    }
+
     /// `Reflect.setPrototypeOf(o, proto)`, `proto` an object or null:
     /// false where the spec's SetPrototypeOf returns false -- `o` not
     /// extensible, a cycle, an immutable prototype, or a proxy whose
@@ -1257,6 +1284,9 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// callback that holds values across a `map_err` of this roots them
     /// in the scope (`ScopedLocal`, which carries no stamp).
     pub fn owned_error(&mut self, e: ScopedError<'s>) -> Error {
+        if e.error.is_terminated() {
+            return e.error;
+        }
         let message = self.error_message(&e);
         Error(message, None, 0)
     }
@@ -1285,7 +1315,7 @@ impl<'vm, 's> HandleScope<'vm, 's> {
                 let v = self.value(t);
                 self.vm_mut().host_rethrow(e.error.0, v)
             }
-            None => Error(e.error.0, None, 0),
+            None => e.error,
         }
     }
 

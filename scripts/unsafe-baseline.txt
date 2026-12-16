@@ -43,5 +43,5 @@
 43 src/typed.rs
 1 src/value.rs
 193 src/vm.rs
-206 stencils/stencils.rs
+207 stencils/stencils.rs
 238 (Obj::from_ptr bridges)

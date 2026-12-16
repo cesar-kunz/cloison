@@ -32,6 +32,9 @@ use std::collections::HashMap;
 
 use crate::bytecode::{Arg, Assembler, Label, Op, Operand};
 
+/// High bit of the exceptional cleanup target in a handler range.
+pub(crate) const FINALLY: u32 = 1 << 31;
+
 /// One function's bytecode and its tables.
 #[derive(Clone, Debug)]
 pub struct FunctionDef {
@@ -52,7 +55,8 @@ pub struct FunctionDef {
     pub constants: Vec<Constant>,
     /// Exception handlers: an exception at a bytecode offset in
     /// `start..end` continues at `handler` with its value in `acc` (the
-    /// first that covers it: inner `try`s come first).
+    /// first that covers it: inner `try`s come first). The high bit of the
+    /// target marks the exceptional copy of a `finally` block.
     pub handlers: Vec<(u32, u32, u32)>,
     /// The `GetKeyed` and the `SetKeyed` of each `o[k] op= v`, `o[k]++` or
     /// `o[k] ??= v` (bytecode offsets): an object key is converted once
@@ -820,7 +824,7 @@ fn verify_module(m: &Module, generated: bool) -> Result<(), String> {
         }
         let inside = |o: u32| (o as usize) < code.len() && starts[o as usize];
         for &(start, end, handler) in &f.handlers {
-            if start > end || end as usize > code.len() || !inside(handler) {
+            if start > end || end as usize > code.len() || !inside(handler & !FINALLY) {
                 return Err(format!("{}: a handler out of range", f.name));
             }
         }
@@ -871,7 +875,8 @@ pub fn disassemble(m: &Module) -> String {
         }
         // (Not read back: the text form has no handlers yet.)
         for &(start, end, handler) in &f.handlers {
-            let _ = writeln!(out, "        ; handler: {start}..{end} -> {handler}");
+            let kind = if handler & FINALLY != 0 { "finally" } else { "handler" };
+            let _ = writeln!(out, "        ; {kind}: {start}..{end} -> {}", handler & !FINALLY);
         }
         let code = &f.code;
         let decode = |pc: usize| {

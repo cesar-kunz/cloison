@@ -262,6 +262,9 @@ fn async_from_sync_raw(vm: &mut Vm, v: Value, record: Value, close: Value) -> Re
     let wrapper = match promise_resolve_with(vm, c, v) {
         Ok(w) => w.root(&s),
         Err(e) => {
+            if e.is_terminated() {
+                return Err(e);
+            }
             // (A rejected promise, the iterator closed first, what was
             // thrown rooted meanwhile.)
             let _thrown = s.root(e.1.unwrap_or(Value::UNDEFINED));
@@ -395,6 +398,9 @@ fn thrown(vm: &mut Vm, e: Error) -> Result<Fresh<'_>> {
 }
 
 fn thrown_raw(vm: &mut Vm, e: Error) -> Result<Value> {
+    if e.is_terminated() {
+        return Err(e);
+    }
     match e.1 {
         Some(v) => Ok(v),
         None if e.0.starts_with("unsupported") => Err(e),
@@ -870,13 +876,46 @@ pub(crate) fn dequeue(vm: &mut Vm) -> Option<[Value; JOB]> {
     Some(job)
 }
 
+/// Discard any queued promise jobs (used on termination and VM reset).
+pub(crate) fn clear_jobs(vm: &mut Vm) {
+    truncate(root(vm, Root::Jobs), 0);
+    vm.job_head = 0;
+}
+
 /// Run every job queued, and the ones they queue, in order.
 pub(crate) fn run_jobs(vm: &mut Vm) -> Result<()> {
-    while let Some(job) = dequeue(vm) {
+    while jobs_pending(vm) {
+        if vm.terminated() {
+            clear_jobs(vm);
+            return Err(Error::termination());
+        }
+        if let Err(e) = vm.poll_interrupt() {
+            clear_jobs(vm);
+            return Err(e);
+        }
+        let Some(job) = dequeue(vm) else {
+            break;
+        };
         vm.kept_alive.clear();
-        vm.rooted(&job, |vm| run_record(vm, &job))?;
-        if vm.shared.waiting() {
-            crate::shared::poll(vm)?;
+        if let Err(e) = vm.rooted(&job, |vm| run_record(vm, &job)) {
+            if e.is_terminated() || vm.terminated() {
+                clear_jobs(vm);
+                return Err(Error::termination());
+            }
+            return Err(e);
+        }
+        if vm.terminated() {
+            clear_jobs(vm);
+            return Err(Error::termination());
+        }
+        if vm.shared.waiting()
+            && let Err(e) = crate::shared::poll(vm)
+        {
+            if e.is_terminated() || vm.terminated() {
+                clear_jobs(vm);
+                return Err(Error::termination());
+            }
+            return Err(e);
         }
     }
     Ok(())

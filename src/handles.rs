@@ -327,6 +327,13 @@ impl<'s, 'i> Lift<'s, 'i> {
 
 /// A scope of roots of a VM's for the host (see the [module](self)):
 /// what its operations return stays valid until it ends.
+/// A realm of a VM, as the host names it
+/// ([`HandleScope::create_realm`]): an index, valid for the VM's life,
+/// since a VM only ever gains realms. (The engine's own `realm::Realm`
+/// is the intrinsics themselves, which this does not expose.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Realm(u32);
+
 pub struct HandleScope<'vm, 's> {
     /// The VM, reached as the raw layer reaches it (see [`crate::cx`]): a
     /// reference to it is derived for one operation and dropped, never
@@ -593,6 +600,62 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     ) -> ScopedLocal<'s> {
         let o = self.vm_mut().host_function_with(name, f, nparams, Some(data));
         self.root_value(crate::object::object_value(o.ptr()))
+    }
+
+    /// A realm of this VM: its own global object and intrinsics, in the
+    /// one heap, as a second `Document` of a browser's is. Compiled code
+    /// runs in each, a cross-realm call switching realms where the call
+    /// countdown already hung.
+    ///
+    /// Making the first extra realm drops compiled code once (the code
+    /// epoch is bumped) and forgets the lookup tables, since both may
+    /// have taken one realm for granted. A VM never loses a realm, so
+    /// the handle stays good for the VM's life.
+    ///
+    /// ```
+    /// use cloison::vm::Vm;
+    /// let mut vm = Vm::new();
+    /// vm.with_handles(|s| {
+    ///     let r = s.create_realm();
+    ///     let k = s.intern("shared");
+    ///     // A global of its own: what is set in one is not in the other.
+    ///     s.with_realm(r, |s| {
+    ///         let g = s.global_object();
+    ///         let v = s.root(cloison::vm::Local::from(1.0));
+    ///         s.set(g, k, v).expect("set");
+    ///     });
+    ///     let g = s.global_object();
+    ///     let here = s.get(g, k).expect("get");
+    ///     assert_eq!(s.display(here), "undefined");
+    ///     let there = s.global_of(r);
+    ///     let got = s.get(there, k).expect("get");
+    ///     assert_eq!(s.display(got), "1");
+    /// });
+    /// ```
+    pub fn create_realm(&mut self) -> Realm {
+        Realm(crate::realm::create(self.vm_mut()))
+    }
+
+    /// `r`'s global object.
+    pub fn global_of(&mut self, r: Realm) -> ScopedLocal<'s> {
+        let g = crate::realm::intrinsic(self.vm_mut(), r.0, |vm| crate::object::object_value(vm.global));
+        self.root_value(g)
+    }
+
+    /// Runs `f` with `r` current, and leaves the realm that was current
+    /// before it current again -- on the way out of a throw too, the
+    /// restoring being this call's and not the closure's.
+    ///
+    /// A value made in `r` outlives the call: it is of this heap, and a
+    /// handle of this scope roots it as any other. What belongs to `r`
+    /// rather than to the heap is its intrinsics, so an error thrown
+    /// inside is `r`'s `TypeError` and not the outer realm's, which is
+    /// what a browser wants of an iframe.
+    pub fn with_realm<R>(&mut self, r: Realm, f: impl FnOnce(&mut Self) -> R) -> R {
+        let old = crate::realm::enter(self.vm_mut(), r.0);
+        let out = f(self);
+        crate::realm::enter(self.vm_mut(), old);
+        out
     }
 
     /// [`HandleScope::host_function`] that `new` may call: what a

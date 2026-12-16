@@ -3422,3 +3422,81 @@ mod host_constructors {
         });
     }
 }
+
+/// Realms the host makes and enters (`HandleScope::create_realm`,
+/// `with_realm`, `global_of`): a global and intrinsics of their own, in
+/// the one heap, as a browser's second Document has.
+mod host_realms {
+    use super::*;
+
+    /// Puts `tag` on the current realm's global, to tell which it is.
+    fn tag_global(s: &mut cloison::handles::HandleScope<'_, '_>, as_: &str) {
+        let g = s.global_object();
+        let k = s.intern("tag");
+        let v = s.string(as_).expect("a string");
+        s.set(g, k, v).expect("set");
+    }
+
+    /// What `tag` says the current realm is.
+    fn tag_of(s: &mut cloison::handles::HandleScope<'_, '_>) -> String {
+        let g = s.global_object();
+        let k = s.intern("tag");
+        let v = s.get(g, k).expect("get");
+        s.display(v)
+    }
+
+    /// The witness: enter one realm from another, throw, and find the
+    /// outer one current again.
+    #[test]
+    fn a_throw_leaves_the_realm_that_was_current_current() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            tag_global(s, "A");
+            let b = s.create_realm();
+            s.with_realm(b, |s| tag_global(s, "B"));
+            assert_eq!(tag_of(s), "A", "before");
+            let threw = s.with_realm(b, |s| {
+                assert_eq!(tag_of(s), "B", "inside");
+                s.run(&js("null.x")).is_err()
+            });
+            assert!(threw, "the script threw");
+            assert_eq!(tag_of(s), "A", "after a throw inside");
+        });
+    }
+
+    /// Each realm's intrinsics are its own, and a value made in one
+    /// outlives the entry: it is of the one heap, rooted by the scope.
+    #[test]
+    fn a_realms_intrinsics_are_its_own() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let b = s.create_realm();
+            let theirs = s.with_realm(b, |s| s.run(&js("Object")).expect("the other Object"));
+            let g = s.global_object();
+            let k = s.intern("theirs");
+            s.set(g, k, theirs).expect("set");
+            let same = s.run(&js("Object === theirs")).expect("compare");
+            assert_eq!(s.display(same), "false", "two realms, two Objects");
+            let callable = s.run(&js("typeof theirs")).expect("typeof");
+            assert_eq!(s.display(callable), "function", "and it is usable from here");
+        });
+    }
+
+    /// A collection moves what a realm's global names, and the handle
+    /// the host read it through follows it.
+    #[test]
+    fn a_realms_global_survives_a_collection() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let b = s.create_realm();
+            s.with_realm(b, |s| tag_global(s, "B"));
+            let g = s.global_of(b);
+            s.run(&js(CHURN)).expect("churn");
+            s.run(&js(CHURN)).expect("churn again");
+            let k = s.intern("tag");
+            let v = s.get(g, k).expect("get");
+            assert_eq!(s.display(v), "B");
+        });
+        vm.verify_heap();
+    }
+}

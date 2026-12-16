@@ -3603,6 +3603,27 @@ mod host_realms {
         });
     }
 
+    /// A realm handle is one VM's. Another VM's index would name an
+    /// unrelated realm of this one, or none at all -- and `realm::enter`
+    /// swaps the current realm out before it indexes, so an index past
+    /// the end would leave the VM with no realm installed.
+    #[test]
+    #[should_panic(expected = "a Realm of another VM")]
+    fn a_realm_of_another_vm_is_refused() {
+        let mut one = Vm::new();
+        let mut two = Vm::new();
+        // Both VMs have a realm 1, so the index alone tells them apart
+        // from nothing.
+        let theirs = one.with_handles(|s| s.create_realm());
+        let _mine = two.with_handles(|s| s.create_realm());
+        two.with_handles(|s| {
+            s.with_realm(theirs, |s| {
+                let g = s.global_object();
+                s.display(g)
+            })
+        });
+    }
+
     /// A collection moves what a realm's global names, and the handle
     /// the host read it through follows it.
     #[test]

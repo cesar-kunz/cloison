@@ -671,6 +671,15 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// rather than to the heap is its intrinsics, so an error thrown
     /// inside is `r`'s `TypeError` and not the outer realm's, which is
     /// what a browser wants of an iframe.
+    ///
+    /// One thing realms do not yet divide is the module graph: a module
+    /// is loaded and evaluated once for the whole VM, keyed by its path,
+    /// so importing it in a second realm reuses the first realm's
+    /// instance -- its `globalThis` and its mutable exports with it.
+    /// That is older than this entry point and reachable without it,
+    /// through `ShadowRealm.prototype.importValue`, and the specification
+    /// gives each realm a module map of its own. A host that needs
+    /// separate documents needs that fixed first.
     pub fn with_realm<R>(&mut self, r: Realm, f: impl FnOnce(&mut Self) -> R) -> R {
         let i = self.realm_index(r);
         let old = crate::realm::enter(self.vm_mut(), i);
@@ -686,9 +695,10 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// is (`Array(3)` and `new Array(3)` both work), so a callback that
     /// means to require `new` asks
     /// [`crate::cx::HostCall::is_construct`] and throws, as the
-    /// built-ins do. `new` of it must return an object: a primitive is a
-    /// `TypeError`, since `new` evaluates to what the callback returned
-    /// and JavaScript's own constructors cannot give a primitive.
+    /// built-ins do. What `new` of it evaluates to is the object the
+    /// callback returns, and the instance the engine made for it when
+    /// the callback returns anything else, as section 10.2.2 says of a
+    /// constructor's return.
     /// The callback is given the instance as `this`
     /// ([`crate::cx::HostCall::this`]), made from `new.target`'s
     /// `prototype` as JavaScript makes a constructor's (§10.1.13), so a

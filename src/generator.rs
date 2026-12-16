@@ -360,6 +360,13 @@ fn async_start_raw(vm: &mut Vm, g: Value) -> Result<Value> {
     Ok(p)
 }
 
+/// The realm of coroutine `g`'s function (`GetFunctionRealm`).
+pub(crate) fn realm(vm: &mut Vm, g: Value) -> Option<u32> {
+    let st = state_of(g)?;
+    let f = get(vm, st, FUNCTION);
+    crate::realm::function_realm(vm, f).ok()
+}
+
 /// Run async coroutine `g` on (`mode`, `v`): its end resolves its
 /// promise, its exception rejects it, an `await` waits for the promise
 /// of the value awaited, whose reactions run this again.

@@ -87,10 +87,14 @@ const RESULT: usize = 1;
 const REACTIONS: usize = 2;
 /// A reaction's width: `[promise, resolve, reject, onFulfilled, onRejected]`.
 const REACTION: usize = 5;
-/// A job's width: `[tag, promise, resolve, reject, handler, argument]` for
-/// a reaction job, `[THENABLE, promise, thenable, then, -, -]` for a
-/// thenable job.
-const JOB: usize = 6;
+/// A job's width: `[tag, promise, resolve, reject, handler, argument, realm]`
+/// for a reaction job, `[THENABLE, promise, thenable, then, -, -, realm]` for
+/// a thenable job, `[HOST, callback, -, -, -, -, realm]` for a host job.
+pub(crate) const JOB: usize = 7;
+/// The value words of a job record (`1..1 + JOB_VALUES`), the only words that
+/// may hold heap cells (index 0 is the integer tag, the last index the realm).
+pub(crate) const JOB_VALUES: usize = JOB - 2;
+const HOST: i32 = 4;
 
 pub(crate) fn install(vm: &mut Vm) {
     let g = vm.global_obj();
@@ -265,9 +269,12 @@ fn async_from_sync_raw(vm: &mut Vm, v: Value, record: Value, close: Value) -> Re
             return rejected(vm, e).map(Fresh::take);
         }
     };
-    // (No handler for a promise already fulfilled, as a plain value's.)
+    // (No handler for a promise already fulfilled, as a plain value's;
+    // store the originating realm as an i32 sentinel in handler slots that
+    // have no closure so `job_realm` recovers it on settlement.)
+    let realm = Value::from_i32(vm.realm as i32);
     let on_rejected = if close.v().is_undefined() || state(wrapper.v()).0 == FULFILLED {
-        s.root(Value::UNDEFINED)
+        s.root(realm)
     } else {
         vm.mu().make(|vm| closure(vm, Root::CloseOnRejection, &[close.v()])).root(&s)
     };
@@ -275,7 +282,7 @@ fn async_from_sync_raw(vm: &mut Vm, v: Value, record: Value, close: Value) -> Re
     // `cap_resolve`.)
     let promise = vm.mu().make(new_promise).root(&s);
     let cap = Cap { promise: promise.v(), resolve: record.v(), reject: Value::UNDEFINED };
-    perform_then(vm, Obj::of(wrapper.v()), Value::UNDEFINED, on_rejected.v(), &cap)?;
+    perform_reaction(vm, Obj::of(wrapper.v()), realm, on_rejected.v(), &cap)?;
     Ok(promise.v())
 }
 
@@ -626,10 +633,11 @@ fn reject_fn(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 
 /// A PromiseCapability record. For `Promise` itself, `resolve` and
 /// `reject` are made only when JS must see them ([`materialize`]):
-/// `undefined` before, and the promise is resolved directly (or a sync
-/// record for `resolve`, by an iterator result: see [`cap_resolve`]).
-/// Such a `resolve` is no function: only [`async_from_sync`] makes one,
-/// for a reaction of its own, never materialized nor called.
+/// `resolve` holds the creation realm as an `i32` sentinel until then,
+/// and the promise is resolved directly in that realm (or a sync record
+/// for `resolve`, by an iterator result: see [`cap_resolve`]). Such a
+/// `resolve` is no function: only [`async_from_sync`] makes one, for a
+/// reaction of its own, never materialized nor called.
 #[derive(Clone, Copy)]
 struct Cap {
     promise: Value,
@@ -669,7 +677,7 @@ impl Cap {
 fn new_capability(vm: &mut Vm, c: Value) -> Result<Cap> {
     if is_intrinsic(vm, c) {
         let promise = new_promise(vm);
-        return Ok(Cap { promise, resolve: Value::UNDEFINED, reject: Value::UNDEFINED });
+        return Ok(Cap { promise, resolve: Value::from_i32(vm.realm as i32), reject: Value::UNDEFINED });
     }
     if !is_constructor(c) {
         return Err(Error::type_error(format!("{} is not a constructor", crate::vm::shown(c))));
@@ -731,18 +739,29 @@ fn executor_fn(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 
 /// Give `cap` its resolving functions if it has none yet.
 fn materialize(vm: &mut Vm, cap: &mut Cap) {
-    debug_assert!(cap.resolve.is_undefined() || is_callable(cap.resolve), "a sync record's capability handed to JS");
-    if cap.resolve.is_undefined() {
+    debug_assert!(
+        cap.resolve.is_undefined() || cap.resolve.is_int32() || is_callable(cap.resolve),
+        "a sync record's capability handed to JS"
+    );
+    if cap.resolve.is_undefined() || cap.resolve.is_int32() {
+        let r = if cap.resolve.is_int32() { cap.resolve.as_i32_unchecked() as u32 } else { vm.realm };
+        let prev = crate::realm::enter(vm, r);
         (cap.resolve, cap.reject) = resolving_functions(vm, cap.promise);
+        crate::realm::enter(vm, prev);
     }
 }
 
 /// `Call(cap.[[Resolve]], undefined, « v »)`; nothing without one. (A
-/// `resolve` not callable: [`async_from_sync`]'s sync record, of an
-/// iterator result.)
+/// `resolve` that is an `i32` is an intrinsic capability's creation realm;
+/// a `Plain` object is [`async_from_sync`]'s sync record, of an iterator
+/// result.)
 fn cap_resolve(vm: &mut Vm, cap: &Cap, v: Value) -> Result<()> {
     if cap.promise.is_undefined() {
         return Ok(());
+    }
+    if cap.resolve.is_int32() {
+        let r = cap.resolve.as_i32_unchecked() as u32;
+        return crate::realm::run_in(vm, r, |vm| resolve_promise(vm, Obj::of(cap.promise), v));
     }
     if cap.resolve.is_undefined() {
         return resolve_promise(vm, Obj::of(cap.promise), v);
@@ -764,6 +783,10 @@ fn cap_reject(vm: &mut Vm, cap: &Cap, v: Value) -> Result<()> {
     if cap.promise.is_undefined() {
         return Ok(());
     }
+    if cap.resolve.is_int32() {
+        let r = cap.resolve.as_i32_unchecked() as u32;
+        return crate::realm::run_in(vm, r, |vm| settle(vm, Obj::of(cap.promise), REJECTED, v));
+    }
     if cap.reject.is_undefined() {
         return settle(vm, Obj::of(cap.promise), REJECTED, v);
     }
@@ -774,42 +797,93 @@ fn cap_reject(vm: &mut Vm, cap: &Cap, v: Value) -> Result<()> {
 
 // ---- Jobs ----
 
-fn enqueue(vm: &mut Vm, job: [Value; JOB]) -> Result<()> {
+/// The realm a job runs in: `GetFunctionRealm` of its handler, `then`, or
+/// host callback when callable, the coroutine's function realm for an
+/// `await` generator reaction, the recorded sentinel realm for an
+/// `AsyncFromSyncIterator` reaction, falling back to `vm.realm` on a
+/// revoked proxy or realm-less callable (NewPromiseReactionJob /
+/// NewPromiseResolveThenableJob).
+fn job_realm(vm: &mut Vm, tag: i32, job: &[Value; JOB - 1]) -> u32 {
+    let f = match tag {
+        HOST => job[1],
+        THENABLE => job[3],
+        _ => job[4],
+    };
+    if is_callable(f) {
+        crate::realm::function_realm(vm, f).unwrap_or(vm.realm)
+    } else if f.is_cell() && Obj::of(f).class() == Class::Generator {
+        crate::generator::realm(vm, f).unwrap_or(vm.realm)
+    } else if f.is_int32() {
+        f.as_i32_unchecked() as u32
+    } else {
+        vm.realm
+    }
+}
+
+fn enqueue(vm: &mut Vm, job: [Value; JOB - 1]) -> Result<()> {
+    let realm = job_realm(vm, job[0].as_i32_unchecked(), &job);
+    let mut record = [Value::UNDEFINED; JOB];
+    record[..JOB - 1].copy_from_slice(&job);
+    record[JOB - 1] = Value::from_i32(realm as i32);
     let jobs = object_value(root(vm, Root::Jobs).ptr());
-    array_push(vm, jobs, &job)?;
+    array_push(vm, jobs, &record)?;
     Ok(())
+}
+
+pub(crate) fn enqueue_host(vm: &mut Vm, callback: Value) -> Result<()> {
+    if !is_callable(callback) {
+        return Err(Error::type_error("A host job must be callable"));
+    }
+    enqueue(
+        vm,
+        [Value::from_i32(HOST), callback, Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED],
+    )
+}
+
+pub(crate) fn jobs_pending(vm: &Vm) -> bool {
+    vm.job_head < len(root(vm, Root::Jobs))
+}
+
+/// Transfer a record without executing it. No collection occurs here.
+pub(crate) fn dequeue(vm: &mut Vm) -> Option<[Value; JOB]> {
+    let jobs = root(vm, Root::Jobs);
+    let n = len(jobs);
+    let i = vm.job_head;
+    if i == n {
+        return None;
+    }
+    let job = std::array::from_fn(|k| elem(jobs, i + k));
+    for k in 0..JOB {
+        put(jobs, i + k, Value::UNDEFINED);
+    }
+    vm.job_head += JOB;
+    if vm.job_head == n {
+        truncate(jobs, 0);
+        vm.job_head = 0;
+    } else if vm.job_head >= 4096 * JOB && vm.job_head >= n / 2 {
+        for k in vm.job_head..n {
+            put(jobs, k - vm.job_head, elem(jobs, k));
+        }
+        truncate(jobs, n - vm.job_head);
+        vm.job_head = 0;
+    }
+    Some(job)
 }
 
 /// Run every job queued, and the ones they queue, in order.
 pub(crate) fn run_jobs(vm: &mut Vm) -> Result<()> {
-    let jobs = root(vm, Root::Jobs);
-    let mut i = 0;
-    while i < len(jobs) {
-        let mut job = [Value::UNDEFINED; JOB];
-        for (k, v) in job.iter_mut().enumerate() {
-            *v = elem(jobs, i + k);
-            put(jobs, i + k, Value::UNDEFINED);
-        }
-        i += JOB;
-        // A long run of jobs: the ones done make room at the front.
-        if i >= 4096 * JOB {
-            let n = len(jobs);
-            for k in i..n {
-                put(jobs, k - i, elem(jobs, k));
-            }
-            truncate(jobs, n - i);
-            i = 0;
-        }
-        // (ClearKeptObjects, before each job.)
+    while let Some(job) = dequeue(vm) {
         vm.kept_alive.clear();
-        run_job(vm, &job)?;
-        // The async waiters notified or timed out meanwhile.
+        vm.rooted(&job, |vm| run_record(vm, &job))?;
         if vm.shared.waiting() {
             crate::shared::poll(vm)?;
         }
     }
-    truncate(jobs, 0);
     Ok(())
+}
+
+pub(crate) fn run_record(vm: &mut Vm, job: &[Value; JOB]) -> Result<()> {
+    crate::realm::run_in(vm, job[JOB - 1].as_i32_unchecked() as u32, |vm| run_job(vm, job))
 }
 
 /// A PromiseReactionJob: the handler's result (or the argument itself
@@ -818,6 +892,9 @@ pub(crate) fn run_jobs(vm: &mut Vm) -> Result<()> {
 /// resolving functions of the promise.
 fn run_job(vm: &mut Vm, job: &[Value; JOB]) -> Result<()> {
     let tag = job[0].as_i32_unchecked();
+    if tag == HOST {
+        return vm.call_b(job[1], Value::UNDEFINED, &[]).map(|_| ());
+    }
     if tag == THENABLE {
         let (promise, thenable, then) = (job[1], job[2], job[3]);
         let (resolve, reject) = resolving_functions(vm, promise);
@@ -838,7 +915,7 @@ fn run_job(vm: &mut Vm, job: &[Value; JOB]) -> Result<()> {
         let mode = if tag == FULFILLED { crate::generator::NEXT } else { crate::generator::THROW };
         return crate::generator::async_step(vm, handler, mode, argument);
     }
-    if handler.is_undefined() {
+    if handler.is_undefined() || handler.is_int32() {
         return if tag == FULFILLED { cap_resolve(vm, &cap, argument) } else { cap_reject(vm, &cap, argument) };
     }
     // (The capability rooted across the handler: the job's values are

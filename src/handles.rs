@@ -530,6 +530,65 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.root_value(v)
     }
 
+    /// Choose who schedules checkpoints; switching does not drain jobs.
+    pub fn set_job_policy(&mut self, policy: crate::vm::JobPolicy) {
+        self.vm_mut().set_job_policy(policy);
+    }
+
+    /// The current checkpoint policy.
+    pub fn job_policy(&self) -> crate::vm::JobPolicy {
+        self.vm().job_policy()
+    }
+
+    /// Whether jobs remain in the shared queue or ready `Atomics.waitAsync`
+    /// waiters are waiting to settle.
+    pub fn jobs_pending(&self) -> bool {
+        self.vm().jobs_pending()
+    }
+
+    /// Append a callable to the shared queue, invoked without arguments.
+    pub fn enqueue_host_job(&mut self, callback: ScopedLocal<'s>) -> ScopedResult<'s, ()> {
+        let callback = self.now(callback);
+        let r = self.vm_mut().enqueue_host_job(callback);
+        self.done(r)
+    }
+
+    /// Transfer the next job into an independently rooted token without execution.
+    /// Dropping the token abandons the job, so any promise waiting on it never settles.
+    /// Returns `None` if the queue is empty, if the VM is poisoned, or while
+    /// JavaScript or another checkpoint is running.
+    pub fn dequeue_job(&mut self) -> Option<crate::vm::JobToken> {
+        self.vm_mut().dequeue_job()
+    }
+
+    /// Consume a token and execute it once, leaving newly queued jobs pending.
+    /// If execution is refused before the job runs, [`RunJobError::Refused`](crate::vm::RunJobError::Refused)
+    /// returns the unconsumed token alongside the scoped error.
+    pub fn run_job(
+        &mut self,
+        token: crate::vm::JobToken,
+    ) -> std::result::Result<(), crate::vm::RunJobError<ScopedError<'s>>> {
+        match self.vm_mut().run_job(token) {
+            Ok(()) => Ok(()),
+            Err(crate::vm::RunJobError::Refused { token, error }) => {
+                Err(crate::vm::RunJobError::Refused { token, error: self.error(error) })
+            }
+            Err(crate::vm::RunJobError::Failed(error)) => Err(crate::vm::RunJobError::Failed(self.error(error))),
+        }
+    }
+
+    /// Execute one job, returning false only when the queue is empty.
+    pub fn run_next_job(&mut self) -> ScopedResult<'s, bool> {
+        let r = self.vm_mut().run_next_job();
+        self.done(r)
+    }
+
+    /// Run a host checkpoint without waiting for external events.
+    pub fn checkpoint(&mut self) -> ScopedResult<'s, ()> {
+        let r = self.vm_mut().checkpoint();
+        self.done(r)
+    }
+
     /// [`Vm::run`]: its completion value, or what it threw.
     pub fn run(&mut self, module: &crate::asm::Checked) -> ScopedResult<'s> {
         let r = self.vm_mut().run(module);

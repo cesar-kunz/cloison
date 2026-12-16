@@ -3264,3 +3264,161 @@ mod host_external_bytes {
         });
     }
 }
+
+/// A host function `new` may call (`HandleScope::host_constructor`):
+/// what a binding layer makes for an interface's constructor.
+mod host_constructors {
+    use super::*;
+    use cloison::cx::{HostCall, RawCx};
+    use cloison::vm::{Error, Result};
+
+    /// Makes a plain object, which is what `new` of it evaluates to.
+    fn make_object(cx: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+        cx.scope(|s| {
+            // (Of no prototype: `new` of a subclass replaces it with the
+            // subclass's, which is what `a_subclasss_instance_gets_its_
+            // prototype` asserts.)
+            let null = s.root(Local::NULL);
+            let o = s.object(null);
+            Ok(s.unrooted(o))
+        })
+    }
+
+    /// Refuses a call that is not a `new`, as the built-ins do.
+    fn needs_new(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+        if !call.is_construct() {
+            return Err(Error::type_error("Constructor Thing requires 'new'"));
+        }
+        make_object(cx, call)
+    }
+
+    /// An object carrying the name of whatever `new.target` was.
+    fn names_its_target(cx: &RawCx, call: &HostCall<'_>) -> Result<Local> {
+        cx.scope(|s| {
+            let nt = s.root(call.new_target());
+            let null = s.root(Local::NULL);
+            let o = s.object(null);
+            let name = s.intern("name");
+            let from = s.intern("from");
+            let n = s.get(nt, name).map_err(|e| s.owned_error(e))?;
+            s.set(o, from, n).map_err(|e| s.owned_error(e))?;
+            Ok(s.unrooted(o))
+        })
+    }
+
+    /// A plain host function is not a constructor and a host
+    /// constructor is: `new` of the first is a TypeError the engine
+    /// raises before the callback runs, and of the second reaches it.
+    #[test]
+    fn new_reaches_a_constructor_and_not_a_function() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let f = s.host_function("Plain", 0, make_object);
+            let c = s.host_constructor("Ctor", 0, make_object);
+            let g = s.global_object();
+            for (name, v) in [("Plain", f), ("Ctor", c)] {
+                let k = s.intern(name);
+                s.set(g, k, v).expect("set");
+            }
+            let src = "var out = []; \
+                       try { new Plain() } catch (e) { out.push('plain: ' + (e instanceof TypeError)) } \
+                       out.push('ctor: ' + (typeof new Ctor())); out.join(', ')";
+            let r = s.run(&js(src)).expect("the script");
+            assert_eq!(s.display(r), "plain: true, ctor: object");
+        });
+    }
+
+    /// Without `new` it is still callable, as `Array(3)` is: the engine
+    /// does not refuse the call, and the callback is told which it was.
+    #[test]
+    fn a_constructor_called_without_new_is_told() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let c = s.host_constructor("Thing", 0, needs_new);
+            let g = s.global_object();
+            let k = s.intern("Thing");
+            s.set(g, k, c).expect("set");
+            // (Read through a variable: a script ending in a block
+            // completes with `undefined` in this engine, which is a
+            // separate bug of the front end's.)
+            let src = "var out; try { Thing() } catch (e) { out = e.message } out";
+            let r = s.run(&js(src)).expect("caught in JavaScript");
+            assert_eq!(s.display(r), "Constructor Thing requires 'new'");
+            // (And `new` of the same function is accepted.)
+            let r = s.run(&js("typeof new Thing()")).expect("new");
+            assert_eq!(s.display(r), "object");
+        });
+    }
+
+    /// `new.target` is the constructor `new` named: the function itself
+    /// for a plain `new`, and the subclass whose `super()` reached it.
+    #[test]
+    fn new_target_is_the_constructor_new_named() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let c = s.host_constructor("Base", 0, names_its_target);
+            let g = s.global_object();
+            let k = s.intern("Base");
+            s.set(g, k, c).expect("set");
+            // (A host constructor has no `prototype` of its own: the
+            // host gives it one, as a binding layer gives an interface
+            // its prototype object.)
+            let src = "Base.prototype = {}; class Sub extends Base {}; \
+                       (new Base()).from + ',' + (new Sub()).from + ',' + \
+                       Reflect.construct(Base, [], Sub).from";
+            let r = s.run(&js(src)).expect("the script");
+            assert_eq!(s.display(r), "Base,Sub,Sub");
+        });
+    }
+
+    /// A plain call has no `new.target`.
+    #[test]
+    fn a_plain_call_has_no_new_target() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let c = s.host_constructor("Base", 0, |_, call| {
+                assert!(!call.is_construct(), "called without new");
+                Ok(call.new_target())
+            });
+            let g = s.global_object();
+            let k = s.intern("Base");
+            s.set(g, k, c).expect("set");
+            let r = s.run(&js("typeof Base()")).expect("the call");
+            assert_eq!(s.display(r), "undefined");
+        });
+    }
+
+    /// A subclass's instance gets the subclass's prototype, which the
+    /// engine applies to what the callback returned: a callback that
+    /// returns a plain object need not read `new.target` at all.
+    #[test]
+    fn a_subclasss_instance_gets_its_prototype() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let c = s.host_constructor("Base", 0, make_object);
+            let g = s.global_object();
+            let k = s.intern("Base");
+            s.set(g, k, c).expect("set");
+            let src = "Base.prototype = {}; class Sub extends Base { greet() { return 'sub' } }; \
+                       var o = new Sub(); (o instanceof Sub) + ',' + o.greet()";
+            let r = s.run(&js(src)).expect("the script");
+            assert_eq!(s.display(r), "true,sub");
+        });
+    }
+
+    /// `new` evaluates to what the callback returned, so a primitive
+    /// would make `typeof new C()` a primitive: the engine refuses it.
+    #[test]
+    fn a_constructor_returning_a_primitive_throws() {
+        let mut vm = Vm::new();
+        vm.with_handles(|s| {
+            let c = s.host_constructor("Bad", 0, |_, _| Ok(Local::UNDEFINED));
+            let g = s.global_object();
+            let k = s.intern("Bad");
+            s.set(g, k, c).expect("set");
+            let src = "var out; try { new Bad() } catch (e) { out = e.message } out";
+            let r = s.run(&js(src)).expect("caught in JavaScript");
+            assert_eq!(s.display(r), "Bad is a host constructor: it must return an object, not undefined");
+        });
+    }
+}

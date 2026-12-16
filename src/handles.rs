@@ -560,8 +560,9 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// [`crate::cx::HostFn`]). `name` is what it reports as its name and
     /// `nparams` its `length`.
     ///
-    /// It is a plain function: not a constructor, and of no realm but
-    /// this one's. Each call reaches `f` through the function object, so
+    /// It is a plain function: `new` of it is a `TypeError`, as of an
+    /// arrow or a method, and it is of no realm but this one's. For one
+    /// `new` may call, see [`HandleScope::host_constructor`]. Each call reaches `f` through the function object, so
     /// one callback may stand behind many functions, telling them apart
     /// by their properties or by their data
     /// ([`HandleScope::host_function_with`]).
@@ -591,6 +592,68 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         data: std::rc::Rc<T>,
     ) -> ScopedLocal<'s> {
         let o = self.vm_mut().host_function_with(name, f, nparams, Some(data));
+        self.root_value(crate::object::object_value(o.ptr()))
+    }
+
+    /// [`HandleScope::host_function`] that `new` may call: what a
+    /// binding layer makes for an interface's constructor.
+    ///
+    /// It stays callable without `new`, as a native of the engine's own
+    /// is (`Array(3)` and `new Array(3)` both work), so a callback that
+    /// means to require `new` asks
+    /// [`crate::cx::HostCall::is_construct`] and throws, as the
+    /// built-ins do. `new` of it must return an object: a primitive is a
+    /// `TypeError`, since `new` evaluates to what the callback returned
+    /// and JavaScript's own constructors cannot give a primitive.
+    /// `new.target` is [`crate::cx::HostCall::new_target`]; the engine
+    /// gives the object returned the prototype of `new.target` as it
+    /// does a native's, so a callback returning a plain object need not
+    /// read it.
+    ///
+    /// Unlike a function of JavaScript's it has no `prototype` property
+    /// of its own, so `class S extends C {}` of one fails until the host
+    /// defines it. That is deliberate: an interface's prototype object
+    /// is the binding layer's to make, and allocating one per
+    /// constructor that the host then replaces would be waste.
+    ///
+    /// ```
+    /// use cloison::{handles::HandleScope, vm::{Error, Vm}};
+    /// let mut vm = Vm::new();
+    /// vm.with_handles(|s| {
+    ///     let c = s.host_constructor("Thing", 1, |_, call| {
+    ///         if !call.is_construct() {
+    ///             return Err(Error::type_error("Constructor Thing requires 'new'"));
+    ///         }
+    ///         Ok(call.arg(0))
+    ///     });
+    ///     let g = s.global_object();
+    ///     let k = s.intern("Thing");
+    ///     s.set(g, k, c).expect("set");
+    ///     let r = s.run(&cloison::js::compile("(new Thing({v: 7})).v").unwrap()).expect("new");
+    ///     assert_eq!(s.display(r), "7");
+    ///     // Called without `new`, the callback above refuses. (The
+    ///     // value is read through a variable: a script ending in a
+    ///     // block completes with `undefined` in this engine.)
+    ///     let src = "var out; try { Thing() } catch (e) { out = e.message } out";
+    ///     let t = s.run(&cloison::js::compile(src).unwrap()).expect("caught in JavaScript");
+    ///     assert_eq!(s.display(t), "Constructor Thing requires 'new'");
+    /// });
+    /// ```
+    pub fn host_constructor(&mut self, name: &str, nparams: u32, f: crate::cx::HostFn) -> ScopedLocal<'s> {
+        let o = self.vm_mut().host_constructor_with(name, f, nparams, None);
+        self.root_value(crate::object::object_value(o.ptr()))
+    }
+
+    /// [`HandleScope::host_constructor`] carrying `data`, as
+    /// [`HandleScope::host_function_with`] does.
+    pub fn host_constructor_with<T: 'static>(
+        &mut self,
+        name: &str,
+        nparams: u32,
+        f: crate::cx::HostFn,
+        data: std::rc::Rc<T>,
+    ) -> ScopedLocal<'s> {
+        let o = self.vm_mut().host_constructor_with(name, f, nparams, Some(data));
         self.root_value(crate::object::object_value(o.ptr()))
     }
 

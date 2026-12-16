@@ -356,6 +356,14 @@ pub struct HostCall<'a> {
     /// first -- `s.root(call.arg(0))` -- as it would any value it keeps.
     /// began.
     stamp: u64,
+    /// `new.target` if `new` called it, and `EMPTY` if a plain call did:
+    /// taken from the VM by the trampoline, so a callback that never
+    /// asks does not leave the flag set for the next call. A host
+    /// function that is not a constructor
+    /// ([`crate::handles::HandleScope::host_function`]) never sees
+    /// anything else here, `new` of one being a `TypeError` before the
+    /// callback runs.
+    new_target: Value,
 }
 
 // The call's values are the VM's, and stay on its thread (see `Vm`'s
@@ -401,6 +409,26 @@ impl HostCall<'_> {
             None => Local::UNDEFINED,
         }
     }
+
+    /// Whether `new` called it rather than an ordinary call, which only
+    /// a host constructor
+    /// ([`crate::handles::HandleScope::host_constructor`]) is ever asked.
+    /// Unlike the engine's own natives, which take the flag and so may
+    /// ask but once, this reads a value the call carries: ask as often
+    /// as you like.
+    pub fn is_construct(&self) -> bool {
+        self.new_target != Value::EMPTY
+    }
+
+    /// `new.target`: the constructor `new` named -- this function, or
+    /// the subclass whose `super()` reached it -- and `undefined` for an
+    /// ordinary call. Its `prototype` is what the object a constructor
+    /// returns is given by the engine, so a callback that returns a
+    /// plain object need not read this at all; one that makes its object
+    /// from a subclass's prototype itself does.
+    pub fn new_target(&self) -> Local {
+        if self.new_target == Value::EMPTY { Local::UNDEFINED } else { Local::tagged(self.new_target, self.stamp) }
+    }
 }
 
 /// The native of every function the host made (`Vm::host_function`): it
@@ -411,7 +439,11 @@ impl HostCall<'_> {
 pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_>) -> crate::vm::Result<Value> {
     let callee = vm.callee_obj();
     let f = callee.code().live().host.expect("a host function's callback");
-    let call = HostCall { this, args: a.slice(), callee: crate::object::object_value(callee.ptr()), stamp: vm.stamp() };
+    let callee_v = crate::object::object_value(callee.ptr());
+    // (Taken here, not in the callback: the flag is one call's, and a
+    // callback that never asks would otherwise leave it set.)
+    let new_target = if vm.is_construct() { vm.host_new_target(callee_v) } else { Value::EMPTY };
+    let call = HostCall { this, args: a.slice(), callee: callee_v, stamp: vm.stamp(), new_target };
     let p: *mut Vm = vm;
     /// The call, ended as the callback returns or unwinds: what it was
     /// handed, what it made and the error it was given stop being this
@@ -443,7 +475,23 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
     // from elsewhere. An error's thrown value is checked the same way,
     // and dropped rather than refused: see `Vm::host_thrown_error`.)
     match r {
-        Ok(l) => Ok(vm.host_value(l, "a host function's result")),
+        Ok(l) => {
+            let v = vm.host_value(l, "a host function's result");
+            // `new` evaluates to what a constructor returns, and the
+            // engine hands a native's result straight back, so a
+            // primitive here would make `typeof new F()` a primitive.
+            // JavaScript's own constructors cannot do that: a bytecode
+            // one's `this` replaces a primitive return, and a native
+            // one makes the object itself.
+            if new_target != Value::EMPTY && !crate::props::is_object(v) {
+                let n = callee.code().live().name.clone();
+                return Err(crate::vm::Error::type_error(format!(
+                    "{n} is a host constructor: it must return an object, not {}",
+                    crate::vm::shown(v)
+                )));
+            }
+            Ok(v)
+        }
         Err(e) => Err(vm.host_thrown_error(e)),
     }
 }

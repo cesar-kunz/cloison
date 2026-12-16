@@ -996,6 +996,16 @@ fn atomics_notify(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     Ok(Value::number(n as f64))
 }
 
+/// Whether any of this VM's `Atomics.waitAsync` waiters has been notified
+/// or reached its deadline (read-only; O(1) when no async waiters exist).
+pub(crate) fn has_ready_waiters(vm: &Vm) -> bool {
+    if vm.shared.waits.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    vm.shared.waits.iter().any(|(w, _, _)| w.is_notified() || w.deadline.is_some_and(|d| now >= d))
+}
+
 /// Settle the VM's async waiters notified or timed out: their promises
 /// resolved (to `"ok"`, `"timed-out"`), which queues their reactions.
 /// Whether any is still waiting.

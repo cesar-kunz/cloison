@@ -3685,3 +3685,790 @@ mod host_realms {
         vm.verify_heap();
     }
 }
+
+mod host_jobs {
+    use super::*;
+    use cloison::vm::{JobPolicy, JobToken, RunJobError};
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    fn eval(vm: &mut Vm, source: &str) -> String {
+        vm.with_handles(|s| {
+            let v = s.run(&js(source)).unwrap();
+            s.display(v)
+        })
+    }
+
+    #[test]
+    fn shared_fifo_waits_for_the_host_and_preserves_automatic_default() {
+        let mut vm = Vm::new();
+        assert_eq!(eval(&mut vm, "var log = ''; Promise.resolve().then(() => log += 'A'); log"), "");
+        assert_eq!(eval(&mut vm, "log"), "A");
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            s.run(&js("log = ''; Promise.resolve().then(() => log += 'A')")).unwrap();
+            let b = s.run(&js("(() => { log += 'B'; Promise.resolve().then(() => log += 'D'); })")).unwrap();
+            s.enqueue_host_job(b).unwrap();
+            s.run(&js("Promise.resolve().then(() => log += 'C')")).unwrap();
+            assert!(s.jobs_pending());
+            let value = s.run(&js("log")).unwrap();
+            assert_eq!(s.display(value), "");
+            s.checkpoint().unwrap();
+            assert!(!s.jobs_pending());
+            assert!(!s.run_next_job().unwrap());
+        });
+        assert_eq!(eval(&mut vm, "log"), "ABCD");
+    }
+
+    #[test]
+    fn held_tokens_survive_collection_and_drop_cancels() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        eval(&mut vm, "var total = 0; for (let i = 0; i < 101; ++i) Promise.resolve({n:i}).then(x => total += x.n)");
+        let mut tokens = Vec::new();
+        while let Some(t) = vm.dequeue_job() {
+            tokens.push(t);
+        }
+        assert_eq!(tokens.len(), 101);
+        drop(tokens.pop());
+        eval(&mut vm, "$262.gc(); $262.gc()");
+        assert!(!vm.jobs_pending());
+        for token in tokens {
+            vm.run_job(token).unwrap();
+        }
+        assert_eq!(eval(&mut vm, "total"), "4950");
+    }
+
+    #[test]
+    fn foreign_token_is_rejected_and_can_outlive_its_vm() {
+        let mut a = Vm::new();
+        a.set_job_policy(JobPolicy::HostControlled);
+        eval(&mut a, "var ran = 0; Promise.resolve().then(() => ran = 1)");
+        let t = a.dequeue_job().unwrap();
+        let mut b = Vm::new();
+        let err = b.run_job(t).unwrap_err();
+        assert!(err.error().0.contains("another VM"));
+        assert!(err.token().is_some());
+        assert!(format!("{err}").contains("another VM"));
+        // std::error::Error::source exposes the underlying Error.
+        assert!(std::error::Error::source(&err).is_some());
+        let recovered = err.into_token().expect("foreign-token refusal must return token");
+        // Running the recovered token on its owning VM still executes the job.
+        a.run_job(recovered).unwrap();
+        assert_eq!(eval(&mut a, "ran"), "1");
+
+        // HandleScope::run_job also returns the foreign token in RunJobError::Refused.
+        eval(&mut a, "Promise.resolve().then(() => ran = 2)");
+        let t2 = a.dequeue_job().unwrap();
+        let recovered2 = b.with_handles(|s| {
+            let err = s.run_job(t2).unwrap_err();
+            assert!(err.error().message().contains("another VM"));
+            err.into_token().expect("scoped foreign-token refusal must return token")
+        });
+        a.run_job(recovered2).unwrap();
+        assert_eq!(eval(&mut a, "ran"), "2");
+
+        // A token may be dropped after its VM.
+        eval(&mut a, "Promise.resolve().then(() => 3)");
+        let t = a.dequeue_job().unwrap();
+        drop(a);
+        drop(t);
+    }
+
+    #[test]
+    fn dequeue_job_returns_none_during_js_and_checkpoint_without_removing() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            s.run(&js("var log = [];")).unwrap();
+            let try_dequeue = s.host_function("tryDequeue", 0, |cx, _| {
+                cx.scope(|s| {
+                    assert!(s.jobs_pending());
+                    assert!(s.dequeue_job().is_none(), "dequeue_job must return None inside JS/checkpoint");
+                    assert!(s.jobs_pending(), "refused dequeue_job must leave the queue intact");
+                });
+                Ok(Local::UNDEFINED)
+            });
+            let g = s.global_object();
+            let k = s.intern("tryDequeue");
+            s.set(g, k, try_dequeue).unwrap();
+
+            // 1. Mid-JS: dequeue_job returns None and leaves the queued job intact.
+            s.run(&js("Promise.resolve().then(() => log.push('from-js')); tryDequeue();")).unwrap();
+            assert!(s.jobs_pending());
+            s.checkpoint().unwrap();
+            let out = s.run(&js("log.join(',')")).unwrap();
+            assert_eq!(s.display(out), "from-js");
+
+            // 2. Mid-checkpoint: dequeue_job returns None and leaves subsequent jobs intact.
+            s.enqueue_host_job(try_dequeue).unwrap();
+            s.run(&js("Promise.resolve().then(() => log.push('after-host'));")).unwrap();
+            s.checkpoint().unwrap();
+            let out = s.run(&js("log.join(',')")).unwrap();
+            assert_eq!(s.display(out), "from-js,after-host");
+        });
+    }
+
+    #[test]
+    fn refused_run_job_returns_token_for_later_execution() {
+        thread_local! {
+            static STASHED: RefCell<Option<JobToken>> = const { RefCell::new(None) };
+        }
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            s.run(&js("var settled = 0; Promise.resolve().then(() => settled = 42);")).unwrap();
+            let token = s.dequeue_job().unwrap();
+            STASHED.with(|slot| *slot.borrow_mut() = Some(token));
+
+            let try_run = s.host_function("tryRun", 0, |cx, _| {
+                cx.scope(|s| {
+                    let tok = STASHED.with(|slot| slot.borrow_mut().take()).expect("stashed token");
+                    match s.run_job(tok) {
+                        Err(RunJobError::Refused { token, error }) => {
+                            assert!(error.message().contains("checkpoint"), "{}", error.message());
+                            STASHED.with(|slot| *slot.borrow_mut() = Some(token));
+                        }
+                        other => panic!("expected RunJobError::Refused, got {other:?}"),
+                    }
+                });
+                Ok(Local::UNDEFINED)
+            });
+            let g = s.global_object();
+            let k = s.intern("tryRun");
+            s.set(g, k, try_run).unwrap();
+
+            // Attempt inside a host callback invoked by JS: refused, token recovered.
+            s.run(&js("tryRun()")).unwrap();
+            let before = s.run(&js("settled")).unwrap();
+            assert_eq!(s.display(before), "0");
+
+            // Attempt inside a host job invoked by checkpoint: refused, token recovered.
+            s.enqueue_host_job(try_run).unwrap();
+            s.checkpoint().unwrap();
+            let still_before = s.run(&js("settled")).unwrap();
+            assert_eq!(s.display(still_before), "0");
+
+            // Now at a job boundary: running the recovered token settles the promise.
+            let recovered = STASHED.with(|slot| slot.borrow_mut().take()).expect("recovered token");
+            s.run_job(recovered).unwrap();
+            let after = s.run(&js("settled")).unwrap();
+            assert_eq!(s.display(after), "42");
+
+            // Contrast: when a job runs and throws, RunJobError::Failed consumes the token.
+            let thrower = s.run(&js("(() => { throw new Error('boom'); })")).unwrap();
+            s.enqueue_host_job(thrower).unwrap();
+            let tok = s.dequeue_job().unwrap();
+            let err = s.run_job(tok).unwrap_err();
+            assert!(matches!(err, RunJobError::Failed(_)));
+            assert!(err.token().is_none());
+            assert!(err.error().message().contains("boom"));
+            assert!(err.into_token().is_none());
+        });
+    }
+
+    #[test]
+    fn atomics_wait_async_notified_from_worker_settles_in_host_controlled_mode() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            s.run(&js("var sab = new SharedArrayBuffer(8); \
+                 var ia = new Int32Array(sab); \
+                 var first = 'pending', second = 'pending'; \
+                 Atomics.waitAsync(ia, 0, 0).value.then(v => first = v); \
+                 Atomics.waitAsync(ia, 1, 0).value.then(v => second = v);"))
+                .unwrap();
+            assert!(!s.jobs_pending(), "unnotified waiters must not report pending");
+            // checkpoint must not block waiting for external notification.
+            s.checkpoint().unwrap();
+            let state = s.run(&js("first + ',' + second")).unwrap();
+            assert_eq!(s.display(state), "pending,pending");
+
+            s.run(&js("$262.agent.start(`$262.agent.receiveBroadcast(function (buf) { \
+                    var a = new Int32Array(buf); \
+                    Atomics.notify(a, 0, 1); \
+                    Atomics.notify(a, 1, 1); \
+                    $262.agent.report('notified'); \
+                    $262.agent.leaving(); \
+                });`); \
+                $262.agent.broadcast(sab);"))
+                .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let r = s.run(&js("$262.agent.getReport()")).unwrap();
+                if s.string_of(r).as_deref() == Some("notified") {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for worker notify");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            assert!(s.jobs_pending(), "notified waitAsync waiters must make jobs_pending() true");
+            let token = s.dequeue_job().expect("dequeue_job must poll ready waiters");
+            s.run_job(token).unwrap();
+            let v1 = s.run(&js("first")).unwrap();
+            assert_eq!(s.display(v1), "ok");
+            assert!(s.jobs_pending(), "second waiter reaction must still be pending");
+            s.checkpoint().unwrap();
+            assert!(!s.jobs_pending());
+            let both = s.run(&js("first + ',' + second")).unwrap();
+            assert_eq!(s.display(both), "ok,ok");
+        });
+    }
+
+    #[test]
+    fn atomics_wait_async_timeout_settles_in_host_controlled_mode() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            // 1. Timed-out waiter settled via dequeue_job() + run_job().
+            s.run(&js("var ia = new Int32Array(new SharedArrayBuffer(12)); \
+                 var out1 = 'pending', out2 = 'pending', out3 = 'pending'; \
+                 Atomics.waitAsync(ia, 0, 0, 10).value.then(v => out1 = v);"))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !s.jobs_pending() {
+                assert!(Instant::now() < deadline, "waiter 1 never became ready");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let token = s.dequeue_job().expect("timed-out waiter must be dequeuable");
+            s.run_job(token).unwrap();
+            let v1 = s.run(&js("out1")).unwrap();
+            assert_eq!(s.display(v1), "timed-out");
+            assert!(!s.jobs_pending());
+
+            // 2. Timed-out waiter settled via checkpoint().
+            s.run(&js("Atomics.waitAsync(ia, 1, 0, 10).value.then(v => out2 = v);")).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !s.jobs_pending() {
+                assert!(Instant::now() < deadline, "waiter 2 never became ready");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            s.checkpoint().unwrap();
+            let v2 = s.run(&js("out2")).unwrap();
+            assert_eq!(s.display(v2), "timed-out");
+            assert!(!s.jobs_pending());
+
+            // 3. Timed-out waiter with no .then() attached yet still settles on checkpoint.
+            s.run(&js("var p3 = Atomics.waitAsync(ia, 2, 0, 10).value;")).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !s.jobs_pending() {
+                assert!(Instant::now() < deadline, "waiter 3 never became ready");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            s.checkpoint().unwrap();
+            assert!(!s.jobs_pending());
+            s.run(&js("p3.then(v => out3 = v);")).unwrap();
+            assert!(s.jobs_pending());
+            s.checkpoint().unwrap();
+            let v3 = s.run(&js("out3")).unwrap();
+            assert_eq!(s.display(v3), "timed-out");
+        });
+    }
+
+    #[test]
+    fn thrown_host_job_is_consumed_and_remaining_work_is_preserved() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            let bad = s.run(&js("(() => { throw undefined; })")).unwrap();
+            s.enqueue_host_job(bad).unwrap();
+            s.run(&js("var done = false; Promise.resolve().then(() => done = true)")).unwrap();
+            assert!(s.run_next_job().is_err());
+            assert!(s.jobs_pending());
+            s.checkpoint().unwrap();
+        });
+        assert_eq!(eval(&mut vm, "done"), "true");
+    }
+
+    #[test]
+    fn explicit_one_job_does_not_drain_automatic_queue() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        eval(&mut vm, "var n = 0; Promise.resolve().then(() => { ++n; Promise.resolve().then(() => ++n); })");
+        let token = vm.dequeue_job().unwrap();
+        vm.set_job_policy(JobPolicy::Automatic);
+        vm.run_job(token).unwrap();
+        assert!(vm.jobs_pending());
+        vm.set_job_policy(JobPolicy::HostControlled);
+        assert_eq!(eval(&mut vm, "n"), "1");
+        vm.checkpoint().unwrap();
+        assert_eq!(eval(&mut vm, "n"), "2");
+    }
+
+    #[test]
+    fn nested_checkpoint_is_rejected_without_dequeuing() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            let f = s.host_function("nested", 0, |cx, _| {
+                cx.scope(|s| {
+                    assert!(s.run_next_job().is_err());
+                    assert!(s.jobs_pending());
+                });
+                Ok(Local::UNDEFINED)
+            });
+            s.enqueue_host_job(f).unwrap();
+            s.run(&js("var nestedDone = false; Promise.resolve().then(() => nestedDone = true)")).unwrap();
+            s.checkpoint().unwrap();
+        });
+        assert_eq!(eval(&mut vm, "nestedDone"), "true");
+    }
+
+    #[test]
+    fn queue_compacts_without_reordering() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        eval(
+            &mut vm,
+            "var n = 0; for (let i = 0; i < 4200; ++i) Promise.resolve(i).then(x => { if (x !== n++) throw Error('order'); });",
+        );
+        vm.checkpoint().unwrap();
+        assert_eq!(eval(&mut vm, "n"), "4200");
+    }
+
+    #[test]
+    fn policy_getter_and_switching_does_not_drain() {
+        let mut vm = Vm::new();
+        assert_eq!(vm.job_policy(), JobPolicy::Automatic);
+        vm.with_handles(|s| {
+            assert_eq!(s.job_policy(), JobPolicy::Automatic);
+            s.set_job_policy(JobPolicy::HostControlled);
+            assert_eq!(s.job_policy(), JobPolicy::HostControlled);
+            s.run(&js("var ran = false; Promise.resolve().then(() => ran = true)")).unwrap();
+            assert!(s.jobs_pending());
+            // Switching back to Automatic must not drain on its own.
+            s.set_job_policy(JobPolicy::Automatic);
+            assert_eq!(s.job_policy(), JobPolicy::Automatic);
+            assert!(s.jobs_pending());
+        });
+        assert_eq!(vm.job_policy(), JobPolicy::Automatic);
+        assert!(vm.jobs_pending());
+        vm.set_job_policy(JobPolicy::HostControlled);
+        assert_eq!(eval(&mut vm, "ran"), "false");
+        vm.checkpoint().unwrap();
+        assert_eq!(eval(&mut vm, "ran"), "true");
+    }
+
+    #[test]
+    fn enqueue_rejects_non_callables_and_accepts_callable_proxy() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            let undef = s.root(Local::UNDEFINED);
+            assert!(s.enqueue_host_job(undef).is_err());
+            let obj = s.run(&js("({})")).unwrap();
+            assert!(s.enqueue_host_job(obj).is_err());
+            let non_call_proxy = s.run(&js("new Proxy({}, {})")).unwrap();
+            assert!(s.enqueue_host_job(non_call_proxy).is_err());
+            assert!(!s.jobs_pending());
+
+            let call_proxy = s.run(&js("var hit = 0; new Proxy(() => { hit = 7; }, {})")).unwrap();
+            s.enqueue_host_job(call_proxy).unwrap();
+            assert!(s.jobs_pending());
+            s.checkpoint().unwrap();
+            let v = s.run(&js("hit")).unwrap();
+            assert_eq!(s.display(v), "7");
+        });
+    }
+
+    #[test]
+    fn held_tokens_survive_between_run_evacuating_collection() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            s.run(&js("var sum = 0; var hostHit = 0;")).unwrap();
+            for i in 0..100 {
+                s.run(&js(&format!(
+                    "Promise.resolve({{ payload: 'item-' + {i}, n: {i} }}).then(o => sum += o.n + o.payload.length)"
+                )))
+                .unwrap();
+            }
+            let host_cb = s.run(&js("(() => { let box = { v: 13 }; return () => { hostHit += box.v; }; })()")).unwrap();
+            s.enqueue_host_job(host_cb).unwrap();
+        });
+        let mut tokens = Vec::new();
+        while let Some(t) = vm.dequeue_job() {
+            tokens.push(t);
+        }
+        assert_eq!(tokens.len(), 101);
+        assert!(!vm.jobs_pending());
+        // Full between-runs collection (unmovable == 0, cells evacuate under EVACUATE=all)
+        // plus in-run collection.
+        vm.collect_garbage();
+        eval(&mut vm, "for (let i = 0; i < 2000; ++i) ({ k: i }); $262.gc();");
+        vm.collect_garbage();
+        for token in tokens {
+            vm.run_job(token).unwrap();
+        }
+        let expected_sum: usize = (0..100).map(|i| i + format!("item-{i}").len()).sum();
+        assert_eq!(eval(&mut vm, "sum"), expected_sum.to_string());
+        assert_eq!(eval(&mut vm, "hostHit"), "13");
+    }
+
+    #[test]
+    fn thrown_error_object_identity_is_preserved_across_checkpoint() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            let sentinel = s.run(&js("var sentinel = { tag: 'boom' }; sentinel")).unwrap();
+            let thrower = s.run(&js("(() => { throw sentinel; })")).unwrap();
+            s.enqueue_host_job(thrower).unwrap();
+            s.run(&js("var after = 0; Promise.resolve().then(() => after = 1)")).unwrap();
+
+            let err = s.checkpoint().unwrap_err();
+            let thrown = err.thrown().expect("thrown sentinel object should be rooted");
+            assert_eq!(s.unrooted(thrown).to_bits(), s.unrooted(sentinel).to_bits());
+            assert!(s.jobs_pending());
+            s.checkpoint().unwrap();
+            let v = s.run(&js("after")).unwrap();
+            assert_eq!(s.display(v), "1");
+        });
+    }
+
+    #[test]
+    fn checkpoint_allowed_in_direct_host_call_and_rejected_in_js_call() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            s.run(&js("var log = '';")).unwrap();
+            let drain = s.host_function("drain", 0, |cx, _| {
+                cx.scope(|s| match s.checkpoint() {
+                    Ok(()) => Ok(Local::from(true)),
+                    Err(_) => Ok(Local::from(false)),
+                })
+            });
+            let g = s.global_object();
+            let name = s.intern("drain");
+            s.set(g, name, drain).unwrap();
+
+            // Called from JS: must reject without dequeuing.
+            s.run(&js("Promise.resolve().then(() => log += 'A');")).unwrap();
+            let from_js = s.run(&js("drain()")).unwrap();
+            assert_eq!(s.display(from_js), "false");
+            assert!(s.jobs_pending());
+            let before = s.run(&js("log")).unwrap();
+            assert_eq!(s.display(before), "");
+
+            // Called directly from host (no JS frame below): checkpoint succeeds.
+            let undef = s.root(Local::UNDEFINED);
+            let from_host = s.call(drain, undef, &[]).unwrap();
+            assert_eq!(s.display(from_host), "true");
+            assert!(!s.jobs_pending());
+            let after = s.run(&js("log")).unwrap();
+            assert_eq!(s.display(after), "A");
+        });
+    }
+
+    #[test]
+    fn weakref_kept_objects_clear_at_host_controlled_job_boundaries() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        // After a top-level script finishes, ClearKeptObjects clears kept_alive.
+        eval(&mut vm, "var wr = new WeakRef({}); wr.deref();");
+        vm.collect_garbage();
+        assert_eq!(eval(&mut vm, "wr.deref() === undefined"), "true");
+
+        // Inside a job, a nested script run must NOT clear kept_alive mid-job;
+        // after the job itself returns, ClearKeptObjects clears it.
+        vm.with_handles(|s| {
+            let job = s.host_function("weakJob", 0, |cx, _| {
+                cx.scope(|s| {
+                    s.run(&js("globalThis.wr2 = new WeakRef({}); wr2.deref();")).unwrap();
+                    // Nested run + GC inside the same job: target must still be kept!
+                    s.run(&js("$262.gc();")).unwrap();
+                    let alive = s.run(&js("wr2.deref() !== undefined")).unwrap();
+                    assert_eq!(s.display(alive), "true");
+                });
+                Ok(Local::UNDEFINED)
+            });
+            s.enqueue_host_job(job).unwrap();
+            s.checkpoint().unwrap();
+        });
+        vm.collect_garbage();
+        assert_eq!(eval(&mut vm, "wr2.deref() === undefined"), "true");
+    }
+
+    #[test]
+    fn thenable_and_host_jobs_preserve_enqueue_realm() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        vm.with_handles(|s| {
+            // 1. A thenable job whose `then` belongs to realm r — even when
+            // enqueued from realm 0 — must run in GetFunctionRealm(then) = r
+            // so its resolving functions inherit from r.global.Function.prototype.
+            s.run(&js(
+                "var r = $262.createRealm(); \
+                 var rThen = r.evalScript('(function then(res) { globalThis.resProto = Object.getPrototypeOf(res); res(1); })'); \
+                 Promise.resolve({ then: rThen });",
+            ))
+            .unwrap();
+            assert!(s.jobs_pending());
+            s.checkpoint().unwrap();
+            let same_proto = s
+                .run(&js(
+                    "r.global.resProto === r.global.Function.prototype && r.global.resProto !== Function.prototype",
+                ))
+                .unwrap();
+            assert_eq!(s.display(same_proto), "true");
+
+            // 2. A reaction job whose handler belongs to realm r — enqueued
+            // from realm 0 — runs in GetFunctionRealm(handler) = r, while
+            // resolving the derived intrinsic capability still executes in
+            // the capability's own creation realm (NewPromiseReactionJob +
+            // CreateResolvingFunctions).
+            // 2a: returning the derived promise itself produces a chaining-cycle
+            // TypeError in the capability's creation realm (realm 0 here, and
+            // realm r when the derived promise was created by r.global.Promise).
+            s.run(&js(
+                "var cycleErr, cycleErrR; \
+                 var cycleP = Promise.resolve().then(r.evalScript('() => globalThis.getCycleP()')); \
+                 r.global.getCycleP = () => cycleP; \
+                 cycleP.catch(e => cycleErr = e); \
+                 r.global.getCyclePR = () => r.global.cyclePR; \
+                 r.evalScript('var cyclePR = Promise.resolve().then(getCyclePR);'); \
+                 r.global.cyclePR.catch(e => cycleErrR = e);",
+            ))
+            .unwrap();
+            assert!(s.jobs_pending());
+            s.checkpoint().unwrap();
+            let cycle_in_0 = s
+                .run(&js("(cycleErr instanceof TypeError) && !(cycleErr instanceof r.global.TypeError)"))
+                .unwrap();
+            assert_eq!(s.display(cycle_in_0), "true");
+            let cycle_in_r = s
+                .run(&js("(cycleErrR instanceof r.global.TypeError) && !(cycleErrR instanceof TypeError)"))
+                .unwrap();
+            assert_eq!(s.display(cycle_in_r), "true");
+
+            // 2b: a revocable proxy handler whose target is in realm r,
+            // enqueued from realm 0 and revoked before checkpoint, throws a
+            // TypeError from realm r (trampoline runs in the job's recorded realm).
+            s.run(&js(
+                "var revErr; \
+                 var rev = r.evalScript('Proxy.revocable(() => {}, {})'); \
+                 var revP = Promise.resolve().then(rev.proxy); \
+                 revP.catch(e => revErr = e); \
+                 rev.revoke();",
+            ))
+            .unwrap();
+            s.checkpoint().unwrap();
+            let rev_in_r =
+                s.run(&js("(revErr instanceof r.global.TypeError) && !(revErr instanceof TypeError)")).unwrap();
+            assert_eq!(s.display(rev_in_r), "true");
+
+            // 2c: rejecting an intrinsic capability when a foreign handler throws
+            // runs in the capability's own creation realm (not the handler's), so
+            // a downstream already-revoked proxy rejection handler falls back to
+            // the capability's realm in both directions.
+            s.run(&js(
+                "var rejErr0, rejErrR; \
+                 const failR = r.evalScript('() => { throw 42; }'); \
+                 const rev0 = Proxy.revocable(() => {}, {}); \
+                 const p0 = Promise.resolve().then(failR); \
+                 p0.catch(rev0.proxy).catch(e => { rejErr0 = e; }); \
+                 rev0.revoke(); \
+                 r.global.fail0 = () => { throw 42; }; \
+                 const revR = Proxy.revocable(() => {}, {}); \
+                 r.global.revRProxy = revR.proxy; \
+                 r.evalScript('var pR = Promise.resolve().then(fail0); var qR = pR.catch(revRProxy);'); \
+                 r.global.qR.catch(e => { rejErrR = e; }); \
+                 revR.revoke();",
+            ))
+            .unwrap();
+            s.checkpoint().unwrap();
+            let rej_in_0 = s
+                .run(&js("(rejErr0 instanceof TypeError) && !(rejErr0 instanceof r.global.TypeError)"))
+                .unwrap();
+            assert_eq!(s.display(rej_in_0), "true");
+            let rej_in_r = s
+                .run(&js("(rejErrR instanceof r.global.TypeError) && !(rejErrR instanceof TypeError)"))
+                .unwrap();
+            assert_eq!(s.display(rej_in_r), "true");
+
+            // 3. Host jobs record GetFunctionRealm(callback), falling back to
+            // the enqueue realm when GetFunctionRealm fails (e.g. an already-
+            // revoked callable proxy, whose trampoline has no realm of its own).
+            let r2 = s.create_realm();
+            let g0 = s.global_object();
+            let g2 = s.global_of(r2);
+            let k_r2_te = s.intern("r2TypeError");
+            let r2_te = s.with_realm(r2, |s| s.run(&js("TypeError")).unwrap());
+            s.set(g0, k_r2_te, r2_te).unwrap();
+
+            // 3a: an already-revoked callable proxy created in realm 0,
+            // enqueued while in realm r2, falls back to enqueue realm r2 and
+            // throws r2's TypeError when executed from realm 0. (Fails without
+            // the recorded realm word, since proxy trampolines run in vm.realm.)
+            let revoked_proxy = s
+                .run(&js("(() => { const p = Proxy.revocable(() => {}, {}); p.revoke(); return p.proxy; })()"))
+                .unwrap();
+            s.with_realm(r2, |s| s.enqueue_host_job(revoked_proxy)).unwrap();
+            let err = s.checkpoint().unwrap_err();
+            let thrown = err.thrown().expect("revoked proxy TypeError should be materialized");
+            let k_caught = s.intern("caughtErr");
+            s.set(g0, k_caught, thrown).unwrap();
+            let is_r2_err = s
+                .run(&js("(caughtErr instanceof r2TypeError) && !(caughtErr instanceof TypeError)"))
+                .unwrap();
+            assert_eq!(s.display(is_r2_err), "true");
+
+            // 3b: a revocable proxy targeting a function in r2, enqueued from
+            // realm 0 and revoked before checkpoint, records GetFunctionRealm = r2.
+            let (proxy2, revoke2) = s.with_realm(r2, |s| {
+                let pair = s.run(&js("Proxy.revocable(() => {}, {})")).unwrap();
+                let kp = s.intern("proxy");
+                let kr = s.intern("revoke");
+                (s.get(pair, kp).unwrap(), s.get(pair, kr).unwrap())
+            });
+            s.enqueue_host_job(proxy2).unwrap();
+            let undef = s.root(Local::UNDEFINED);
+            s.call(revoke2, undef, &[]).unwrap();
+            let err2 = s.checkpoint().unwrap_err();
+            let thrown2 = err2.thrown().expect("revoked proxy TypeError should be materialized");
+            s.set(g0, k_caught, thrown2).unwrap();
+            let is_r2_err2 = s
+                .run(&js("(caughtErr instanceof r2TypeError) && !(caughtErr instanceof TypeError)"))
+                .unwrap();
+            assert_eq!(s.display(is_r2_err2), "true");
+
+            // 3c: a host_function created in realm r2 and enqueued runs with
+            // r2 current and restores realm 0 afterwards.
+            let host_cb = s.with_realm(r2, |s| {
+                s.host_function("inR2", 0, |cx, _| {
+                    cx.scope(|s| {
+                        let g = s.global_object();
+                        let k = s.intern("hostRanInR2");
+                        let v = s.run(&js("new TypeError('from-r2')")).map_err(|e| s.owned_error(e))?;
+                        s.set(g, k, v).map_err(|e| s.owned_error(e))?;
+                        Ok(Local::UNDEFINED)
+                    })
+                })
+            });
+            s.enqueue_host_job(host_cb).unwrap();
+            s.checkpoint().unwrap();
+            // Realm 0 is restored.
+            let cur_g = s.global_object();
+            assert_eq!(s.unrooted(cur_g).to_bits(), s.unrooted(g0).to_bits());
+            let k_ran = s.intern("hostRanInR2");
+            let from_r2 = s.get(g2, k_ran).unwrap();
+            s.set(g0, k_caught, from_r2).unwrap();
+            let is_r2_host_err = s
+                .run(&js("(caughtErr instanceof r2TypeError) && !(caughtErr instanceof TypeError)"))
+                .unwrap();
+            assert_eq!(s.display(is_r2_host_err), "true");
+        });
+    }
+
+    #[test]
+    fn async_continuation_after_foreign_thenable_keeps_coroutine_realm() {
+        for policy in [JobPolicy::Automatic, JobPolicy::HostControlled] {
+            let mut vm = Vm::new();
+            vm.set_job_policy(policy);
+            vm.with_handles(|s| {
+                s.run(&js("var out = 'pending'; \
+                     const r = $262.createRealm(); \
+                     const then = r.evalScript('(res => res(1))'); \
+                     const second = Promise.resolve(2); \
+                     Object.defineProperty(second, 'then', { \
+                         get() { throw Error('unexpected lookup'); } \
+                     }); \
+                     (async () => { \
+                         await { then }; \
+                         return await second; \
+                     })().then(v => { out = 'ok:' + v; }, e => { out = 'err:' + e; });"))
+                    .unwrap();
+                if policy == JobPolicy::HostControlled {
+                    s.checkpoint().unwrap();
+                }
+                let v = s.run(&js("out")).unwrap();
+                assert_eq!(s.display(v), "ok:2", "policy = {policy:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn async_from_sync_iterator_keeps_originating_realm_after_foreign_thenable() {
+        for policy in [JobPolicy::Automatic, JobPolicy::HostControlled] {
+            let mut vm = Vm::new();
+            vm.set_job_policy(policy);
+            vm.with_handles(|s| {
+                s.run(&js("var out = 'pending'; \
+                     const r = $262.createRealm(); \
+                     const then = r.evalScript(\"\
+                         Object.defineProperty(Object.prototype, 'then', {\
+                             get() { throw Error('wrong realm'); }\
+                         });\
+                         res => res(1)\
+                     \"); \
+                     (async () => { \
+                         for await (const x of [{ then }]) return x; \
+                     })().then(v => { out = 'ok:' + v; }, e => { out = 'err:' + e; });"))
+                    .unwrap();
+                if policy == JobPolicy::HostControlled {
+                    s.checkpoint().unwrap();
+                }
+                let v = s.run(&js("out")).unwrap();
+                assert_eq!(s.display(v), "ok:1", "policy = {policy:?}");
+            });
+        }
+    }
+}
+
+#[test]
+fn host_jobs_module_evaluation_leaves_reactions_pending() {
+    use cloison::vm::JobPolicy;
+    let path = std::env::temp_dir().join(format!("cloison-host-jobs-{}.mjs", std::process::id()));
+    std::fs::write(&path, "globalThis.moduleDone = false; Promise.resolve().then(() => globalThis.moduleDone = true);")
+        .unwrap();
+    let mut vm = Vm::new();
+    vm.set_job_policy(JobPolicy::HostControlled);
+    let result = vm.run_module(path.to_str().unwrap());
+    std::fs::remove_file(path).unwrap();
+    result.unwrap();
+    vm.with_handles(|s| {
+        let v = s.run(&js("moduleDone")).unwrap();
+        assert_eq!(s.display(v), "false");
+        s.checkpoint().unwrap();
+        let v = s.run(&js("moduleDone")).unwrap();
+        assert_eq!(s.display(v), "true");
+    });
+}
+
+#[test]
+fn host_jobs_restore_realms_and_recover_from_callback_panic() {
+    use cloison::vm::JobPolicy;
+    let mut vm = Vm::new();
+    vm.set_job_policy(JobPolicy::HostControlled);
+    vm.with_handles(|s| {
+        s.run(&js("var marker = 'outer'; var r = $262.createRealm(); r.evalScript(\"var marker = 'inner'; Promise.resolve().then(() => globalThis.seen = marker)\");")).unwrap();
+        s.checkpoint().unwrap();
+        let v = s.run(&js("marker + ',' + r.global.seen")).unwrap();
+        assert_eq!(s.display(v), "outer,inner");
+        let f = s.host_function("panicJob", 0, |_, _| panic!("job panic"));
+        s.enqueue_host_job(f).unwrap();
+    });
+    assert!(catch_unwind(AssertUnwindSafe(|| vm.run_next_job())).is_err());
+    vm.with_handles(|s| {
+        s.run(&js("Promise.resolve().then(() => marker = 'recovered')")).unwrap();
+        s.checkpoint().unwrap();
+        let v = s.run(&js("marker")).unwrap();
+        assert_eq!(s.display(v), "recovered");
+    });
+}
+
+#[test]
+fn host_jobs_thenable_records_remain_distinct_from_host_callbacks() {
+    let mut vm = Vm::new();
+    vm.set_job_policy(cloison::vm::JobPolicy::HostControlled);
+    vm.with_handles(|s| {
+        s.run(&js(
+            "var thenableResult = 0; Promise.resolve({then(resolve) { resolve(42); }}).then(x => thenableResult = x)",
+        ))
+        .unwrap();
+        s.checkpoint().unwrap();
+        let v = s.run(&js("thenableResult")).unwrap();
+        assert_eq!(s.display(v), "42");
+    });
+}

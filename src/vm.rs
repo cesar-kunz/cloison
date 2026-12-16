@@ -1189,6 +1189,10 @@ pub struct Vm {
     /// Nested drains put back what they found, as `Vm::in_js` does (see
     /// `Vm::draining`).
     pub(crate) draining_jobs: bool,
+    // gc: none (checkpoint policy)
+    job_policy: JobPolicy,
+    // gc: none (word offset into the shared job queue)
+    pub(crate) job_head: usize,
     /// The running native's activation, and each atom's last to take it
     /// (one takes it once).
     // gc: none (a serial number)
@@ -2108,6 +2112,8 @@ impl Vm {
             holding: false,
             in_js: false,
             draining_jobs: false,
+            job_policy: JobPolicy::Automatic,
+            job_head: 0,
             held_serial: 0,
             held_next: 0,
             held_by: Vec::new(),
@@ -9900,13 +9906,20 @@ impl Vm {
         !self.in_js
     }
 
-    /// Whether a microtask checkpoint may run here: JavaScript has
-    /// finished ([`Vm::js_finished`]) and no checkpoint is running
-    /// already ([`Vm::draining_jobs`]), the two apart because a job runs
-    /// a native of the host's with no JavaScript below it, where the
-    /// first says yes and the second no.
-    fn can_checkpoint(&self) -> bool {
+    /// Whether execution is at a job boundary: no JavaScript is suspended
+    /// below ([`Vm::js_finished`]) and no checkpoint is running already
+    /// ([`Vm::draining_jobs`]), the two apart because a job runs a native of
+    /// the host's with no JavaScript below it, where the first says yes and
+    /// the second no.
+    fn at_job_boundary(&self) -> bool {
         self.js_finished() && !self.draining_jobs
+    }
+
+    /// Whether an automatic microtask checkpoint may run here: execution is
+    /// at a job boundary ([`Vm::at_job_boundary`]) and the policy allows
+    /// automatic draining ([`JobPolicy::Automatic`]).
+    fn can_checkpoint(&self) -> bool {
+        self.at_job_boundary() && self.job_policy == JobPolicy::Automatic
     }
 
     /// After the outermost run's value `v`, the jobs it queued
@@ -9975,7 +9988,9 @@ impl Vm {
             match r {
                 Ok(p) => {
                     vm.handles.push(p);
-                    if outer { vm.run_event_loop() } else { vm.run_jobs() }.map_err(ModuleError::Thrown)?;
+                    if vm.can_checkpoint() {
+                        if outer { vm.run_event_loop() } else { vm.run_jobs() }.map_err(ModuleError::Thrown)?;
+                    }
                     match crate::promise::state(p) {
                         (2, v) => Err(ModuleError::Thrown(Error::thrown(v))),
                         _ => Ok(()),
@@ -9989,6 +10004,145 @@ impl Vm {
             Ok(()) => r,
             Err(e) => r.and(Err(ModuleError::Thrown(e))),
         }
+    }
+
+    /// Select automatic checkpoints or leave jobs for explicit host execution.
+    /// Changing policy does not itself execute jobs.
+    pub fn set_job_policy(&mut self, policy: JobPolicy) {
+        self.job_policy = policy;
+    }
+
+    /// The current checkpoint policy.
+    pub fn job_policy(&self) -> JobPolicy {
+        self.job_policy
+    }
+
+    /// Whether jobs are queued or ready `Atomics.waitAsync` waiters are
+    /// waiting to settle (excludes outstanding [`JobToken`]s).
+    /// Returns `false` if the VM is [`poisoned`](Vm::poisoned).
+    pub fn jobs_pending(&self) -> bool {
+        if self.poisoned() {
+            return false;
+        }
+        crate::promise::jobs_pending(self) || crate::shared::has_ready_waiters(self)
+    }
+
+    /// Enqueue a callable with no arguments in the shared FIFO queue.
+    pub fn enqueue_host_job(&mut self, callback: Local) -> Result<()> {
+        assert_eq!(self.heap.gc.in_finalize, 0, "VM operation inside a host finalizer");
+        self.usable()?;
+        let callback = self.host_value(callback, "Vm::enqueue_host_job");
+        self.host_op(|vm| {
+            if vm.running() {
+                crate::promise::enqueue_host(vm, callback)
+            } else {
+                vm.host(&[callback], &[], |vm| crate::promise::enqueue_host(vm, callback))
+            }
+        })
+    }
+
+    /// Remove the next job without executing it. Its roots survive subsequent runs.
+    /// Dropping the returned [`JobToken`] abandons the job, so any promise waiting
+    /// on it will never settle. Returns `None` if the queue is empty, if the VM is
+    /// [`poisoned`](Vm::poisoned), or while JavaScript or another checkpoint is
+    /// running.
+    pub fn dequeue_job(&mut self) -> Option<JobToken> {
+        assert_eq!(self.heap.gc.in_finalize, 0, "VM operation inside a host finalizer");
+        if self.poisoned() || !self.at_job_boundary() {
+            return None;
+        }
+        if crate::shared::has_ready_waiters(self) && self.poll_ready_waiters().is_err() {
+            return None;
+        }
+        crate::promise::dequeue(self).map(|record| JobToken::from_record(&self.globals, record))
+    }
+
+    /// Execute exactly one token. Rejects foreign tokens, poisoned VMs, and
+    /// nested checkpoints, returning the unconsumed token in
+    /// [`RunJobError::Refused`]. Jobs enqueued by it remain pending, even with
+    /// automatic policy selected.
+    pub fn run_job(&mut self, token: JobToken) -> std::result::Result<(), RunJobError> {
+        assert_eq!(self.heap.gc.in_finalize, 0, "VM operation inside a host finalizer");
+        if !token.is_of(self) {
+            return Err(RunJobError::Refused { token, error: Error::type_error("A job token belongs to another VM") });
+        }
+        if let Err(error) = self.check_job_entry() {
+            return Err(RunJobError::Refused { token, error });
+        }
+        self.run_checked_job(&token).map_err(RunJobError::Failed)
+    }
+
+    /// Execute `token` after verifying VM ownership and [`Vm::check_job_entry`].
+    fn run_checked_job(&mut self, token: &JobToken) -> Result<()> {
+        self.host_op(|vm| vm.run_job_inner(token))
+    }
+
+    /// Enter a job-level execution frame (`Running` + `RunState`) and invoke
+    /// `f` strictly below `RunState::new`'s `stack_base` (`here`).
+    fn run_entered<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T>) -> Result<T> {
+        let _running = crate::interp::Running::new(self);
+        let here = 0u8;
+        let entered = RunState::new(self, &raw const here as usize);
+        // SAFETY: `entered` owns this entry and restores its state on return or unwind.
+        let vm = unsafe { &mut *entered.vm };
+        let r = Self::call_below_stack_base(vm, f);
+        vm.no_pending_error(r)
+    }
+
+    #[inline(never)]
+    fn call_below_stack_base<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<T>) -> Result<T> {
+        f(vm)
+    }
+
+    /// [`Vm::run_job`], within the VM.
+    fn run_job_inner(&mut self, token: &JobToken) -> Result<()> {
+        self.run_entered(|vm| vm.run_token_below(token))
+    }
+
+    /// Run `token`'s record in a frame strictly below `RunState::new`'s
+    /// `stack_base` (`here`), so the conservative stack scan covers the copied
+    /// record under `pin` mode (matching `promise::run_jobs`), while `token`'s
+    /// `Global`s keep every word rooted under `drop` mode and evacuation stays
+    /// enabled for the rest of the heap.
+    #[inline(never)]
+    fn run_token_below(&mut self, token: &JobToken) -> Result<()> {
+        self.kept_alive.clear();
+        let record = token.record();
+        self.draining(|vm| crate::promise::run_record(vm, &record))
+    }
+
+    /// Move any ready `Atomics.waitAsync` waiters into the promise job queue.
+    /// Caller must be at a job boundary with a usable (non-poisoned) VM.
+    fn poll_ready_waiters(&mut self) -> Result<()> {
+        if !crate::shared::has_ready_waiters(self) {
+            return Ok(());
+        }
+        self.host_op(|vm| vm.run_entered(|vm| vm.draining(crate::shared::poll).map(|_| ())))
+    }
+
+    fn check_job_entry(&self) -> Result<()> {
+        assert_eq!(self.heap.gc.in_finalize, 0, "VM operation inside a host finalizer");
+        self.usable()?;
+        if !self.at_job_boundary() {
+            return Err(Error::type_error("A checkpoint cannot run during JavaScript or another checkpoint"));
+        }
+        Ok(())
+    }
+
+    /// Run one queued job: false means empty; errors are distinct from empty.
+    pub fn run_next_job(&mut self) -> Result<bool> {
+        self.check_job_entry()?;
+        self.poll_ready_waiters()?;
+        match crate::promise::dequeue(self).map(|record| JobToken::from_record(&self.globals, record)) {
+            Some(token) => self.run_checked_job(&token).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Drain queued jobs and jobs they enqueue, without waiting for external events.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        while self.run_next_job()? {}
+        Ok(())
     }
 
     /// Run the promise jobs queued (see `promise::run_jobs`).
@@ -12356,6 +12510,168 @@ impl Globals {
     }
 }
 
+/// Who chooses when queued jobs execute. Automatic preserves standalone behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JobPolicy {
+    #[default]
+    Automatic,
+    HostControlled,
+}
+
+/// A dequeued job, rooted until consumed or dropped. Dropping it abandons
+/// the job without running it, so any promise waiting on it never settles.
+/// Tokens belong to one VM and cannot be cloned or sent to another thread.
+///
+/// ```compile_fail,E0277
+/// fn send<T: Send>(_: T) {}
+/// fn check(t: cloison::vm::JobToken) { send(t); }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn share<T: Sync>(_: &T) {}
+/// fn check(t: &cloison::vm::JobToken) { share(t); }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn dup<T: Clone>(_: &T) {}
+/// fn check(t: &cloison::vm::JobToken) { dup(t); }
+/// ```
+pub struct JobToken {
+    globals: std::rc::Rc<Globals>,
+    tag: i32,
+    realm: u32,
+    slots: [u32; crate::promise::JOB_VALUES],
+}
+
+impl JobToken {
+    fn from_record(globals: &std::rc::Rc<Globals>, record: [Value; crate::promise::JOB]) -> JobToken {
+        let tag = record[0].as_i32_unchecked();
+        let realm = record[crate::promise::JOB - 1].as_i32_unchecked() as u32;
+        let mut all = globals.slots.borrow_mut();
+        let mut free = globals.free.borrow_mut();
+        let slots = std::array::from_fn(|i| {
+            let v = record[i + 1];
+            match free.pop() {
+                Some(idx) => {
+                    all[idx as usize] = v;
+                    idx
+                }
+                None => {
+                    all.push(v);
+                    all.len() as u32 - 1
+                }
+            }
+        });
+        JobToken { globals: globals.clone(), tag, realm, slots }
+    }
+
+    fn is_of(&self, vm: &Vm) -> bool {
+        std::rc::Rc::ptr_eq(&self.globals, &vm.globals)
+    }
+
+    fn record(&self) -> [Value; crate::promise::JOB] {
+        let all = self.globals.slots.borrow();
+        let mut out = [Value::UNDEFINED; crate::promise::JOB];
+        out[0] = Value::from_i32(self.tag);
+        for (i, &slot) in self.slots.iter().enumerate() {
+            out[i + 1] = all[slot as usize];
+        }
+        out[crate::promise::JOB - 1] = Value::from_i32(self.realm as i32);
+        out
+    }
+}
+
+impl Drop for JobToken {
+    fn drop(&mut self) {
+        let mut all = self.globals.slots.borrow_mut();
+        let mut free = self.globals.free.borrow_mut();
+        for &slot in &self.slots {
+            all[slot as usize] = Value::UNDEFINED;
+            free.push(slot);
+        }
+    }
+}
+
+impl fmt::Debug for JobToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobToken")
+            .field("tag", &self.tag)
+            .field("realm", &self.realm)
+            .field("slots", &self.slots)
+            .finish()
+    }
+}
+
+/// How [`Vm::run_job`] or [`HandleScope::run_job`](crate::handles::HandleScope::run_job)
+/// failed.
+///
+/// If execution was refused before running the job (another VM's token, a
+/// poisoned VM, or a call during JavaScript or another checkpoint),
+/// [`RunJobError::Refused`] returns the unconsumed [`JobToken`] alongside the
+/// error. If the job ran and threw, [`RunJobError::Failed`] carries the error
+/// and the token is consumed.
+///
+/// ```compile_fail,E0277
+/// fn send<T: Send>(_: T) {}
+/// fn check(e: cloison::vm::RunJobError) { send(e); }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn share<T: Sync>(_: &T) {}
+/// fn check(e: &cloison::vm::RunJobError) { share(e); }
+/// ```
+#[derive(Debug)]
+pub enum RunJobError<E = Error> {
+    /// Execution was refused before the job ran; the unconsumed token is returned.
+    Refused { token: JobToken, error: E },
+    /// The job ran and threw; the token was consumed.
+    Failed(E),
+}
+
+impl<E> RunJobError<E> {
+    /// The underlying error.
+    pub fn error(&self) -> &E {
+        match self {
+            RunJobError::Refused { error, .. } | RunJobError::Failed(error) => error,
+        }
+    }
+
+    /// Consume this error and return the underlying error, dropping any refused token.
+    pub fn into_error(self) -> E {
+        match self {
+            RunJobError::Refused { error, .. } | RunJobError::Failed(error) => error,
+        }
+    }
+
+    /// The unconsumed token if execution was refused before running the job.
+    pub fn token(&self) -> Option<&JobToken> {
+        match self {
+            RunJobError::Refused { token, .. } => Some(token),
+            RunJobError::Failed(_) => None,
+        }
+    }
+
+    /// Consume this error and return the unconsumed token if execution was refused.
+    pub fn into_token(self) -> Option<JobToken> {
+        match self {
+            RunJobError::Refused { token, .. } => Some(token),
+            RunJobError::Failed(_) => None,
+        }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for RunJobError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.error(), f)
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for RunJobError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error())
+    }
+}
+
 /// A value the host keeps from a VM across its runs and operations: a
 /// root of the VM's while it lasts, where a collection finds it and
 /// updates it as it moves the cell (#142). (A [`Local`] is valid only
@@ -12569,8 +12885,8 @@ impl Drop for RunState {
         // run inside one, whose caller is suspended in the frames below
         // and whose `WeakRef` targets this would stop keeping in the
         // middle of its job -- found by review on 2026-12-15. The same
-        // boundary the jobs themselves wait for, see `Vm::js_finished`.)
-        if vm.can_checkpoint() {
+        // boundary the jobs themselves wait for, see `Vm::at_job_boundary`.)
+        if vm.at_job_boundary() {
             vm.kept_alive.clear();
         }
         vm.native_limit = self.native_limit;
@@ -13200,6 +13516,43 @@ out.join();"#;
         let (o, k) = (vm.global_object().value(), vm.intern("a"));
         assert!(poisoned(vm.get(o, k)));
         assert!(matches!(vm.run_module("nowhere.mjs"), Err(ModuleError::Thrown(e)) if e.0.contains("poisoned")));
+        assert!(!vm.jobs_pending());
+        assert!(vm.dequeue_job().is_none());
+        assert!(vm.enqueue_host_job(Local::UNDEFINED).is_err_and(|e| e.0.contains("poisoned")));
+        assert!(vm.run_next_job().is_err_and(|e| e.0.contains("poisoned")));
+        assert!(vm.checkpoint().is_err_and(|e| e.0.contains("poisoned")));
+    }
+
+    #[test]
+    fn host_jobs_reject_poisoned_vm_and_in_finalize() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+        let m = crate::js::compile("Promise.resolve().then(() => 1); Promise.resolve().then(() => 2);").unwrap();
+        vm.run(&m).unwrap();
+        let token = vm.dequeue_job().unwrap();
+        assert!(vm.jobs_pending());
+        // Finalize guard rejects dequeue and checkpoint operations.
+        vm.heap.gc.in_finalize = 1;
+        assert!(catch_unwind(AssertUnwindSafe(|| vm.dequeue_job())).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| vm.run_next_job())).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| vm.checkpoint())).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| vm.enqueue_host_job(Local::UNDEFINED))).is_err());
+        vm.heap.gc.in_finalize = 0;
+        // Poisoned VM fails safely without touching the half-collected queue.
+        vm.heap.gc.unfinished = true;
+        assert!(!vm.jobs_pending());
+        assert!(vm.dequeue_job().is_none());
+        let err = vm.run_job(token).unwrap_err();
+        assert!(err.error().0.contains("poisoned"));
+        let recovered = err.into_token().expect("poisoned VM refusal must return token");
+        vm.with_handles(|s| {
+            let err = s.run_job(recovered).unwrap_err();
+            assert!(err.error().message().contains("poisoned"));
+            assert!(err.into_token().is_some());
+        });
+        assert!(vm.enqueue_host_job(Local::UNDEFINED).is_err_and(|e| e.0.contains("poisoned")));
+        assert!(vm.run_next_job().is_err_and(|e| e.0.contains("poisoned")));
+        assert!(vm.checkpoint().is_err_and(|e| e.0.contains("poisoned")));
     }
 
     /// `boom(panics)`: if `panics`, a conversion's state left pending (a

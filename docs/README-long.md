@@ -367,6 +367,42 @@ The engine's own rooting types, its natives' (`Fresh`, `Scope`,
 take raw values, which only the engine's code can vouch for (a cell of
 this VM, still alive), so they are private to the crate.
 
+### Host-controlled jobs
+
+`Vm::set_job_policy(JobPolicy::HostControlled)` leaves promise reactions and
+host jobs queued after scripts, calls and module evaluation; `job_policy` reads
+the current policy. The default, `JobPolicy::Automatic`, retains standalone
+checkpoints. Changing policy does not itself execute jobs.
+
+`enqueue_host_job` appends a callable, invoked with no arguments, to the same
+FIFO queue as promise jobs. `jobs_pending` inspects that queue and any ready
+`Atomics.waitAsync` waiters (notified or timed out). `dequeue_job` transfers
+one job into a `JobToken` without executing it (polling any ready
+`Atomics.waitAsync` waiters into the queue first), returning `None` when empty,
+poisoned, or while JavaScript or another checkpoint is running; the token owns
+movable persistent roots and may survive intervening runs and collections.
+Dropping a token abandons the job, so any promise waiting on it never settles.
+`run_job` runs exactly that job in its recorded realm (`GetFunctionRealm` of
+the handler, `then`, or host callback, falling back to the enqueue realm); jobs
+it adds stay queued. If execution is refused before running the job (another
+VM's token, a poisoned VM, or a call during JavaScript or another checkpoint),
+`RunJobError::Refused` returns the unconsumed token alongside the error; if the
+job runs and throws, `RunJobError::Failed` carries the error and consumes the
+token. `run_next_job` returns `Ok(false)` for an empty queue, `Ok(true)` for
+success, or an error from execution. `checkpoint` runs until the queue and any
+ready `Atomics.waitAsync` waiters are drained or a job fails, without waiting
+for external events. The remaining jobs survive a failure. These operations are
+also available on `HandleScope`, with scoped exceptions.
+
+Explicit checkpoints and `dequeue_job` are guarded while JavaScript or another
+checkpoint is running; `jobs_pending` and `enqueue_host_job` remain usable
+inside callbacks (returning `false` / an error on a poisoned VM). Tokens are
+thread-bound and cannot be cloned. Outstanding tokens are not included in
+`jobs_pending`; the host owns their scheduling and cancellation. A token may be
+dropped after its VM. Host-controlled module evaluation can return while
+top-level await is still pending; this scheduling API does not provide the
+asynchronous module-completion interface.
+
 ## Testing
 
 The differential tests run each program in four engine configurations
@@ -1078,4 +1114,3 @@ bench/gc/        the collector's microbenchmarks;  bench/sparse/  sparse-array w
 bench/compare/   against other engines (scripts/compare/)
 docs/            designs (the design log is the commit messages)
 ```
-

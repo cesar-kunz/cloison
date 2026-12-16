@@ -8305,6 +8305,32 @@ impl Vm {
         nparams: u32,
         data: Option<std::rc::Rc<dyn std::any::Any>>,
     ) -> Obj {
+        self.host_callable(name, f, nparams, data, false)
+    }
+
+    /// [`Vm::host_function_with`] that `new` may call: `constructs` is
+    /// set on its code, which is what `intrinsics::is_constructor` reads
+    /// for a `Class::Native` object, so `new` reaches the callback
+    /// instead of failing. The callback is told by
+    /// `crate::cx::HostCall::is_construct` and must return an object.
+    pub(crate) fn host_constructor_with(
+        &mut self,
+        name: &str,
+        f: crate::cx::HostFn,
+        nparams: u32,
+        data: Option<std::rc::Rc<dyn std::any::Any>>,
+    ) -> Obj {
+        self.host_callable(name, f, nparams, data, true)
+    }
+
+    fn host_callable(
+        &mut self,
+        name: &str,
+        f: crate::cx::HostFn,
+        nparams: u32,
+        data: Option<std::rc::Rc<dyn std::any::Any>>,
+        constructs: bool,
+    ) -> Obj {
         // (From outside the crate, so bounded here: `nregs` is `1 +
         // nparams` and `Function.length` an `i32`, which `u32::MAX`
         // overflowed in a debug build and made negative in a release one.
@@ -8312,7 +8338,8 @@ impl Vm {
         debug_assert!(nparams <= 255, "a host function's arity is at most 255, not {nparams}");
         let nparams = nparams.min(255);
         let trampoline = crate::cx::host_trampoline as NativeFn;
-        let code = self.native_code_with(name, trampoline, nparams, crate::jit::Ty::Any, false, false, Some(f), data);
+        let code =
+            self.native_code_with(name, trampoline, nparams, crate::jit::Ty::Any, constructs, false, Some(f), data);
         self.native_object(code)
     }
 
@@ -8913,6 +8940,19 @@ impl Vm {
     /// with another target, and Get it: OrdinaryCreateFromConstructor's
     /// read (which the runtime leaves to `f` then: see
     /// `intrinsics::construct_with`).
+    /// `new.target` for a host constructor's call (`crate::cx::
+    /// HostCall::new_target`): the subclass whose `super()` reached it,
+    /// which `intrinsics::construct` left here, or the function itself
+    /// for a plain `new f()`, where there is nothing to leave.
+    ///
+    /// Read, not taken, unlike [`Vm::take_new_target`]: taking it tells
+    /// `intrinsics::construct` that the constructor gave its object the
+    /// prototype itself, and a host callback that returns a plain object
+    /// has not, so the engine must still do it.
+    pub(crate) fn host_new_target(&self, callee: Value) -> Value {
+        if self.native_new_target.0 == callee { self.native_new_target.1 } else { callee }
+    }
+
     pub(crate) fn take_new_target(&mut self, f: Obj, default: Value) -> Result<Value> {
         if self.native_new_target.0 != object_value(f.ptr()) {
             return Ok(default);

@@ -317,7 +317,14 @@ fn agent_broadcast(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
         let mut slot = lock(&m.slot);
         // (The one before taken first.)
         while slot.message.is_some() && !slot.closed {
-            slot = m.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+            let (s, _) = m.cv.wait_timeout(slot, Duration::from_millis(10)).unwrap_or_else(|e| e.into_inner());
+            if s.message.is_some() && !s.closed {
+                drop(s);
+                vm.poll_interrupt()?;
+                slot = lock(&m.slot);
+            } else {
+                slot = s;
+            }
         }
         if slot.closed {
             continue;
@@ -331,7 +338,14 @@ fn agent_broadcast(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     for m in &agents {
         let mut slot = lock(&m.slot);
         while slot.message.is_some() && !slot.closed {
-            slot = m.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+            let (s, _) = m.cv.wait_timeout(slot, Duration::from_millis(10)).unwrap_or_else(|e| e.into_inner());
+            if s.message.is_some() && !s.closed {
+                drop(s);
+                vm.poll_interrupt()?;
+                slot = lock(&m.slot);
+            } else {
+                slot = s;
+            }
         }
     }
     // (Each agent's taking the message, after what it had done, happens
@@ -376,7 +390,11 @@ fn agent_leaving(vm: &mut Vm, _: Value, _: Args<'_>) -> Result<Value> {
 fn agent_sleep(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let ms = crate::typed::integer(vm, arg(&a, 0))?;
     if ms > 0.0 {
-        std::thread::sleep(Duration::from_secs_f64(ms.min(1e9) / 1000.0));
+        let until = Instant::now() + Duration::from_secs_f64(ms.min(1e9) / 1000.0);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            vm.poll_interrupt()?;
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
     }
     Ok(Value::UNDEFINED)
 }

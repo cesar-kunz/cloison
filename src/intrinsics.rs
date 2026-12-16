@@ -127,6 +127,13 @@ pub(crate) const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("decorated_get", crate::decorators::decorated_get),
     ("super_call_n", super_call_n),
     ("derived_this", derived_this),
+    ("leave_cleanup", |vm, a| {
+        if a.first().is_some_and(|v| v.is_int32() && vm.is_cleanup_handler(v.as_i32_unchecked() as u32)) {
+            Err(Error::termination())
+        } else {
+            Ok(Value::UNDEFINED)
+        }
+    }),
 ];
 
 /// `using x = v` (`[state, v, async]`): `v` added to the statement list's

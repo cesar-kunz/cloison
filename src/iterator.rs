@@ -229,6 +229,9 @@ fn step_result_raw(vm: &mut Vm, it: Value, next: Value) -> Result<Option<Value>>
 /// IteratorClose with a throw completion: `it.return()`, its own errors
 /// ignored, then `e`.
 fn close_throw<T>(vm: &mut Vm, it: Value, e: Error) -> Result<T> {
+    if e.is_terminated() {
+        return Err(e);
+    }
     // (What was thrown, held across `return()`: rooted.)
     let _ = {
         let held = Scope::new(vm);

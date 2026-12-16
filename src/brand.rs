@@ -948,6 +948,7 @@ impl Vm {
         /// Call `f` with `this` and `args`.
         #[inline(always)]
         fn call_b(&mut self, f: Value, this: Value, args: &[Value]) -> Result<Fresh<'_>> {
+            self.poll_interrupt()?;
             crate::interp::call_function(self, f, this, args).map(Fresh::new)
         }
     }
@@ -955,6 +956,7 @@ impl Vm {
     /// Construct `f` with `args`, `nt` its `new.target`.
     #[inline(always)]
     pub(crate) fn construct_b(&mut self, f: Value, args: &[Value], nt: Value) -> Result<Fresh<'_>> {
+        self.poll_interrupt()?;
         crate::intrinsics::construct_with(self, f, args, nt).map(Fresh::new)
     }
 

@@ -342,7 +342,7 @@ pub(crate) fn run_in<T>(vm: &mut Vm, r: u32, f: impl FnOnce(&mut Vm) -> Result<T
 
 /// Error `e` with its value made in the current realm.
 pub(crate) fn own_error(vm: &mut Vm, e: Error) -> Error {
-    if e.1.is_some() || e.0.starts_with("unsupported") || is_callers(&e) {
+    if e.is_terminated() || e.1.is_some() || e.0.starts_with("unsupported") || is_callers(&e) {
         return e;
     }
     let v = crate::builtins::caught(vm, &e);

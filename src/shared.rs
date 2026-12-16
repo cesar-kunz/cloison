@@ -194,13 +194,25 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        let mut list = WAITERS.lock().unwrap_or_else(|e| e.into_inner());
-        list.retain(|w| !self.waits.iter().any(|(x, _, _)| Arc::ptr_eq(w, x)));
-        drop(list);
+        remove_waiters(std::mem::take(&mut self.waits));
         for &b in &self.blocks {
             release(b);
         }
     }
+}
+
+/// Remove `waits` from the global waiter list in one linear pass, building the
+/// pointer set before acquiring the lock and dropping `waits` after releasing it.
+fn remove_waiters(waits: Vec<(Arc<Waiter>, Value, Value)>) {
+    if waits.is_empty() {
+        return;
+    }
+    let dead: crate::jit::HashSet<usize> = waits.iter().map(|(w, _, _)| Arc::as_ptr(w) as usize).collect();
+    {
+        let mut list = waiters();
+        list.retain(|x| !dead.contains(&(Arc::as_ptr(x) as usize)));
+    }
+    drop(waits);
 }
 
 /// The least block bytes a VM refers to that make for a full collection.
@@ -876,6 +888,9 @@ fn do_wait(vm: &mut Vm, a: &[Value], async_: bool) -> Result<Value> {
     if !async_ && !can_block(vm) {
         return Err(Error::type_error("Atomics.wait: this agent can't block"));
     }
+    if !async_ {
+        vm.poll_interrupt()?;
+    }
     let b = crate::typed::buffer_of(o);
     let block = block_of(b);
     let index = i * k.size() + crate::typed::offset_of(o);
@@ -905,10 +920,20 @@ fn do_wait(vm: &mut Vm, a: &[Value], async_: bool) -> Result<Value> {
         vm.shared.waits.push((waiter, p, resolve));
         return wait_result(vm, true, p).map(Fresh::take);
     }
+    struct WaiterGuard(Option<Arc<Waiter>>);
+    impl Drop for WaiterGuard {
+        fn drop(&mut self) {
+            if let Some(w) = self.0.take() {
+                waiters().retain(|x| !Arc::ptr_eq(x, &w));
+            }
+        }
+    }
     let waiter = Waiter::new(block, index, deadline, Arc::new(Condvar::new()));
     list.push(waiter.clone());
+    let mut guard = WaiterGuard(Some(waiter.clone()));
     loop {
         if waiter.is_notified() {
+            guard.0 = None;
             drop(list);
             catch_up(vm);
             return Ok(str_value(vm, "ok"));
@@ -917,12 +942,20 @@ fn do_wait(vm: &mut Vm, a: &[Value], async_: bool) -> Result<Value> {
         match deadline {
             Some(d) if now >= d => {
                 list.retain(|x| !Arc::ptr_eq(x, &waiter));
+                guard.0 = None;
                 drop(list);
                 catch_up(vm);
                 return Ok(str_value(vm, "timed-out"));
             }
-            Some(d) => list = waiter.wake.wait_timeout(list, d - now).unwrap_or_else(|e| e.into_inner()).0,
-            None => list = waiter.wake.wait(list).unwrap_or_else(|e| e.into_inner()),
+            _ => {
+                let slice = Duration::from_millis(10);
+                let delay = deadline.map_or(slice, |d| slice.min(d - now));
+                list = waiter.wake.wait_timeout(list, delay).unwrap_or_else(|e| e.into_inner()).0;
+                // Never invoke host code under the process-wide waiter lock.
+                drop(list);
+                vm.poll_interrupt()?;
+                list = waiters();
+            }
         }
     }
 }
@@ -1004,6 +1037,12 @@ pub(crate) fn has_ready_waiters(vm: &Vm) -> bool {
     }
     let now = Instant::now();
     vm.shared.waits.iter().any(|(w, _, _)| w.is_notified() || w.deadline.is_some_and(|d| now >= d))
+}
+
+/// Cancel all outstanding `Atomics.waitAsync` waiters for this VM, removing
+/// them from the global waiter list and releasing their retained values.
+pub(crate) fn clear_waiters(vm: &mut Vm) {
+    remove_waiters(std::mem::take(&mut vm.shared.waits));
 }
 
 /// Settle the VM's async waiters notified or timed out: their promises
@@ -1090,7 +1129,7 @@ pub(crate) fn idle_until(vm: &mut Vm, ready: impl Fn() -> bool) {
     let d = first.unwrap_or_else(|| Instant::now() + RECHECK);
     let now = Instant::now();
     if d > now {
-        drop(signal.wait_timeout(list, d - now));
+        drop(signal.wait_timeout(list, (d - now).min(Duration::from_millis(10))));
     }
 }
 

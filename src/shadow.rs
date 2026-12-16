@@ -254,7 +254,7 @@ fn import_value(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
             let bad = native_closure(vm, root(vm, Root::ImportFailed), &[reject]);
             crate::promise::await_then(vm, done, ok, bad)?;
         }
-        Err(e) if e.0.starts_with("unsupported") => return Err(e),
+        Err(e) if e.is_terminated() || e.0.starts_with("unsupported") => return Err(e),
         Err(e) => {
             let m = thrown_message(vm, &e);
             let v = crate::builtins::caught(vm, &Error::type_error(format!("importValue failed: {m}")));
@@ -283,7 +283,7 @@ fn imported(vm: &mut Vm, _: Value, _: Args<'_>) -> Result<Value> {
     })();
     match r {
         Ok(v) => vm.call_b(resolve, Value::UNDEFINED, &[v]).map(Fresh::take),
-        Err(e) if e.0.starts_with("unsupported") => Err(e),
+        Err(e) if e.is_terminated() || e.0.starts_with("unsupported") => Err(e),
         Err(e) => {
             let m = thrown_message(vm, &e);
             let v = crate::builtins::caught(vm, &Error::type_error(m));

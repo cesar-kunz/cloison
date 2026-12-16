@@ -388,10 +388,10 @@ pub(crate) fn async_step(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<(
             Ok((awaited, false)) => match crate::promise::await_coroutine(vm, awaited, g) {
                 Ok(()) => return Ok(()),
                 // (PromiseResolve threw: the `await` throws it, now.)
-                Err(e) => (mode, v) = (THROW, thrown(vm, e)),
+                Err(e) => (mode, v) = (THROW, thrown(vm, e)?),
             },
             Err(e) => {
-                let reason = thrown(vm, e);
+                let reason = thrown(vm, e)?;
                 let p = get(vm, st, 5);
                 return crate::promise::reject_own(vm, p, reason);
             }
@@ -400,11 +400,14 @@ pub(crate) fn async_step(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<(
 }
 
 /// What error `e` throws, as a value.
-fn thrown(vm: &mut Vm, e: Error) -> Value {
-    match e.1 {
+fn thrown(vm: &mut Vm, e: Error) -> Result<Value> {
+    if e.is_terminated() {
+        return Err(e);
+    }
+    Ok(match e.1 {
         Some(v) => v,
         None => crate::builtins::caught(vm, &e),
-    }
+    })
 }
 
 /// The value of async generator `[g]`'s coming suspension is `yield`ed
@@ -501,7 +504,7 @@ fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<b
             Ok(()) => return Ok(false),
             Err(e) => {
                 set(vm, st, AG_YIELD, Value::FALSE);
-                Err(thrown(vm, e))
+                Err(thrown(vm, e)?)
             }
         }
     } else {
@@ -515,10 +518,10 @@ fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<b
                 Ok((awaited, false)) => match crate::promise::await_coroutine(vm, awaited, g) {
                     Ok(()) => return Ok(false),
                     // (PromiseResolve threw: the `await` throws it, now.)
-                    Err(e) => (mode, v) = (THROW, thrown(vm, e)),
+                    Err(e) => (mode, v) = (THROW, thrown(vm, e)?),
                 },
                 Ok((out, true)) => break Ok((out, true)),
-                Err(e) => break Err(thrown(vm, e)),
+                Err(e) => break Err(thrown(vm, e)?),
             }
         }
     };

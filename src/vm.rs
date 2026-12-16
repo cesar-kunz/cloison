@@ -11,6 +11,182 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 // FxHash: interning the builtins' names at startup was mostly SipHash.
 use crate::jit::{HashMap, HashSet};
 use std::fmt;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+
+/// Requests coalesce until the VM thread polls. Termination takes priority.
+pub mod interrupt {
+    /// Ask the owner thread to run its interrupt callback.
+    pub const INTERRUPT: u32 = 1;
+    /// Stop execution, including a cleanup already in progress.
+    pub const TERMINATE: u32 = 2;
+}
+
+/// Per-VM exit record and thread-safe interrupt word, kept adjacent in one
+/// 8-byte aligned cell so direct calls check both with a single 64-bit compare
+/// against `-1` (`NO_EXIT` and no bits requested) and compiled back edges poll
+/// `bits` at `[ctx + 4]` without loading an immediate.
+#[derive(Debug)]
+#[repr(C, align(8))]
+pub(crate) struct InterruptCell {
+    /// Exit record written by compiled code on the VM's owner thread.
+    /// `AtomicU32` so [`InterruptHandle`] is `Send + Sync` without `unsafe`.
+    pub(crate) exit: AtomicU32,
+    /// Inverted coalesced request bits: `u32::MAX` when idle; requesting bits
+    /// clears them (`fetch_and(!bits)`).
+    pub(crate) bits: AtomicU32,
+}
+
+const _: () = {
+    assert!(std::mem::align_of::<InterruptCell>() >= 8);
+    assert!(std::mem::offset_of!(InterruptCell, exit) == 0);
+    assert!(std::mem::offset_of!(InterruptCell, bits) == 4);
+};
+
+/// A thread-safe handle to request an interrupt or termination on a [`Vm`].
+///
+/// Obtained from [`Vm::interrupt_handle`]. Holds only atomic words (no heap
+/// cells), so it is `Send + Sync + Clone` and harmless to call after the VM
+/// has been dropped.
+///
+/// Interrupts are observed at JavaScript execution entries, loop back edges,
+/// proper tail calls, promise job draining, and blocking waits (`Atomics.wait`,
+/// `$262.agent.sleep`, and async-waiter idling poll at a 10 ms wakeup cadence).
+/// Native loops with no JavaScript back edge (such as regular-expression
+/// backtracking or large built-ins) are not interruptible mid-operation.
+#[derive(Clone, Debug)]
+pub struct InterruptHandle(pub(crate) Arc<InterruptCell>);
+
+impl InterruptHandle {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(InterruptCell { exit: AtomicU32::new(u32::MAX), bits: AtomicU32::new(u32::MAX) }))
+    }
+
+    /// Request one or both [`interrupt`] actions.
+    pub fn request(&self, bits: u32) {
+        self.0.bits.fetch_and(!(bits & (interrupt::INTERRUPT | interrupt::TERMINATE)), Ordering::Release);
+    }
+
+    /// Request uncatchable termination of execution on the VM.
+    pub fn terminate(&self) {
+        self.request(interrupt::TERMINATE);
+    }
+
+    /// Clear any pending interrupt or termination request that has not yet
+    /// been observed by the VM thread.
+    pub fn clear(&self) {
+        self.0.bits.store(u32::MAX, Ordering::Release);
+    }
+}
+
+impl Vm {
+    /// A thread-safe handle that can request an interrupt or termination on
+    /// this VM from another thread.
+    ///
+    /// Interrupts are observed at JavaScript execution entries, loop back
+    /// edges, proper tail calls, promise job draining, and blocking waits
+    /// (`Atomics.wait` and idle waits wake every 10 ms to poll). Native loops
+    /// with no JavaScript back edge (such as regular-expression backtracking
+    /// or large built-ins) are not interruptible mid-operation.
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.interrupt.clone()
+    }
+
+    /// Run on the VM thread for a soft interrupt (`interrupt::INTERRUPT`).
+    /// Return `true` to continue execution, or `false` to terminate it.
+    /// Without a callback, a soft interrupt terminates execution too.
+    pub fn set_interrupt_callback(&mut self, callback: impl FnMut() -> bool + 'static) {
+        self.interrupt_callback = Some(Box::new(callback));
+    }
+
+    /// Remove any callback installed with
+    /// [`set_interrupt_callback`](Self::set_interrupt_callback).
+    pub fn clear_interrupt_callback(&mut self) {
+        self.interrupt_callback = None;
+    }
+
+    /// Clear any pending interrupt or termination request that has not yet
+    /// been observed by the VM thread. Does not clear an already-active
+    /// termination (see [`clear_termination`](Self::clear_termination)).
+    pub fn clear_interrupt(&mut self) {
+        self.interrupt.clear();
+    }
+
+    /// Whether execution has been terminated. Sticky until
+    /// [`clear_termination`](Self::clear_termination) is called; teardown
+    /// operations such as [`collect_garbage`](Self::collect_garbage) and
+    /// host-data inspection remain available.
+    pub fn terminated(&self) -> bool {
+        self.terminating
+    }
+
+    /// Clear a sticky termination state so this VM can execute new scripts and
+    /// host operations again.
+    ///
+    /// Fails if the VM is [`poisoned`](Self::poisoned) or if JavaScript or
+    /// promise job execution is currently active (for example, from a host
+    /// callback running inside a `finally` cleanup). Clears any pending
+    /// interrupt request bits, stale error state, queued promise jobs, and
+    /// outstanding `Atomics.waitAsync` waiters.
+    pub fn clear_termination(&mut self) -> Result<()> {
+        assert_eq!(self.heap.gc.in_finalize, 0, "VM operation inside a host finalizer");
+        self.check_poisoned()?;
+        if self.running() || self.in_js || self.draining_jobs {
+            return Err(Error::type_error("Cannot clear termination while JavaScript is running"));
+        }
+        self.terminating = false;
+        self.interrupt.clear();
+        self.error = None;
+        self.host_error = None;
+        self.cleanup_frames.clear();
+        crate::promise::clear_jobs(self);
+        crate::shared::clear_waiters(self);
+        Ok(())
+    }
+
+    pub(crate) fn poll_interrupt(&mut self) -> Result<()> {
+        if self.interrupt.0.bits.load(Ordering::Relaxed) != u32::MAX {
+            let bits = !self.interrupt.0.bits.swap(u32::MAX, Ordering::Acquire);
+            if bits == 0 {
+                return Ok(());
+            }
+            if bits & interrupt::TERMINATE != 0 || !self.interrupt_callback.as_mut().is_some_and(|f| f()) {
+                self.terminating = true;
+                self.termination_epoch = self.termination_epoch.wrapping_add(1);
+                return Err(Error::termination());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cleanup_handler(&self, regs: *mut Value) -> Option<u32> {
+        let key = regs as usize;
+        self.cleanup_frames.iter().rev().find_map(|&(f, h)| (f == key).then_some(h))
+    }
+
+    pub(crate) fn set_cleanup_handler(&mut self, regs: *mut Value, target: u32) {
+        let key = regs as usize;
+        if let Some(last) = self.cleanup_frames.last_mut().filter(|e| e.0 == key) {
+            last.1 = target;
+        } else {
+            self.cleanup_frames.push((key, target));
+        }
+    }
+
+    pub(crate) fn pop_cleanup_handler(&mut self, regs: *mut Value) {
+        let key = regs as usize;
+        if let Some(pos) = self.cleanup_frames.iter().rposition(|&(f, _)| f == key) {
+            self.cleanup_frames.remove(pos);
+        }
+    }
+
+    pub(crate) fn is_cleanup_handler(&self, handler: u32) -> bool {
+        let top = self.interp_top;
+        !top.is_null() && self.cleanup_handler(top) == Some(handler)
+    }
+}
 
 use crate::asm::Module;
 use crate::heap::Heap;
@@ -75,9 +251,8 @@ pub trait ModuleLoader {
     fn load(&self, key: &str) -> std::result::Result<Vec<u8>, String>;
 }
 
-/// A JS exception, or a feature not implemented yet: its message, and for
-/// a `throw`, the value thrown. There is no `try` yet, so every error ends
-/// the run.
+/// A JS exception, unsupported feature or termination. Only a thrown
+/// exception carries a JavaScript value. See [`Error::is_terminated`].
 ///
 /// The value is raw: no operation takes it. [`Vm::uncaught_message`] is
 /// what reads it, and only for the error of the VM's last run or
@@ -105,6 +280,15 @@ pub enum ModuleError {
 }
 
 impl Error {
+    pub(crate) fn termination() -> Self {
+        Self("Execution terminated".into(), None, u64::MAX)
+    }
+
+    /// Execution stopped without throwing a JavaScript value.
+    pub fn is_terminated(&self) -> bool {
+        self.2 == u64::MAX && self.1.is_none()
+    }
+
     pub fn type_error(m: impl fmt::Display) -> Error {
         Error(format!("TypeError: {m}"), None, 0)
     }
@@ -491,8 +675,15 @@ const SHORT_STRING_UNITS: usize = 32;
 pub(crate) const SPLIT_CACHE: usize = 64;
 pub(crate) const SPLIT_CACHE_PIECES: usize = 256;
 
+/// Maximum interpreter back edges between interrupt polls. When the
+/// configured tiering threshold (`Vm::frame_budget`) exceeds this slice,
+/// `Code::osr_remaining` tracks the rest so OSR still triggers at the
+/// configured threshold.
+pub(crate) const POLL_BACK_EDGES: i64 = 4096;
+
 /// A function's code, shared by its closures.
 pub struct Code {
+    pub(crate) osr_enabled: bool,
     pub name: String,
     /// Where it starts in its source, 1-based line and column, for
     /// `CLOISON_JIT_LOG` (see `asm::FunctionDef::line`).
@@ -687,6 +878,9 @@ pub struct Code {
     /// it returns, so loops tier up after that many back edges over all
     /// calls, however few each call runs.
     pub(crate) loop_budget: Cell<i64>,
+    /// Remaining OSR/tiering back edges beyond the current `loop_budget`
+    /// interrupt-polling slice (see [`POLL_BACK_EDGES`]).
+    pub(crate) osr_remaining: Cell<i64>,
     /// What calls to the function are predicted to give, by its latest
     /// compilation, or the one in progress: a direct call to it from a
     /// function compiled meanwhile (mutual recursion) has no version of it
@@ -1102,6 +1296,15 @@ pub(crate) const STACK_SPARE: usize = 1;
 // addresses stay put as the vectors grow.
 #[allow(clippy::vec_box)]
 pub struct Vm {
+    // gc: rust (shared atomic words)
+    pub(crate) interrupt: InterruptHandle,
+    // gc: rust (host closure with no access to the VM)
+    interrupt_callback: Option<Box<dyn FnMut() -> bool>>,
+    terminating: bool,
+    // gc: none (a counter)
+    pub(crate) termination_epoch: u64,
+    // gc: rust (VM stack frame addresses and bytecode offsets)
+    cleanup_frames: Vec<(usize, u32)>,
     // gc: rust (the heap: its tables are the collector's own, see gc.rs)
     pub(crate) heap: Heap,
     // gc: pruned sweep_shapes
@@ -2178,6 +2381,11 @@ impl Vm {
             stack,
             stack_end,
             warm_tier: std::env::var_os("CLOISON_WARM").is_some(),
+            interrupt: InterruptHandle::new(),
+            interrupt_callback: None,
+            terminating: false,
+            termination_epoch: 0,
+            cleanup_frames: Vec::new(),
             frame_budget: if std::env::var_os("CLOISON_NO_JIT").is_some() {
                 i64::MAX
             } else {
@@ -2702,7 +2910,7 @@ impl Vm {
     /// not run through here are the built-in ones `interp::leaf_call`
     /// calls (`vm::is_leaf`: `Math`'s and the like), which swap nothing.
     #[inline(always)]
-    pub(crate) fn run_native<R>(&mut self, f: impl FnOnce(&mut Vm) -> R) -> R {
+    pub(crate) fn run_native<R>(&mut self, f: impl FnOnce(&mut Vm) -> Result<R>) -> Result<R> {
         /// The check, on unwinding too: what unwinding puts back
         /// (`RunState`, `interp::Running`), it writes to the VM here.
         struct Given<'a>(&'a mut Vm, u64);
@@ -2716,6 +2924,7 @@ impl Vm {
             }
         }
         let saved = (self.held_atoms.len(), self.holding, self.held_serial);
+        let epoch = self.termination_epoch;
         self.held_next += 1;
         (self.holding, self.held_serial) = (true, self.held_next);
         let serial = self.serial;
@@ -2724,6 +2933,11 @@ impl Vm {
         drop(given);
         self.held_atoms.truncate(saved.0);
         (self.holding, self.held_serial) = (saved.1, saved.2);
+        if self.termination_epoch != epoch {
+            self.conv_thrown = false;
+            self.conv_error = None;
+            return Err(Error::termination());
+        }
         r
     }
 
@@ -4652,6 +4866,9 @@ impl Vm {
     /// The message is the host's own, so it stays: the throw keeps its
     /// text and loses only the value no one can vouch for.
     pub(crate) fn host_thrown_error(&self, e: Error) -> Error {
+        if e.is_terminated() {
+            return e;
+        }
         // (`e.2` is the tag the error was handed out with, 0 within the
         // VM, where the value is the engine's own and always live.)
         match e.1 {
@@ -4744,6 +4961,10 @@ impl Vm {
     /// The run or operation [`Vm::host_enter`] began ends with `r`: its
     /// error is the one [`Vm::uncaught_message`] reads the value of.
     fn host_leave<T>(&mut self, mut r: Result<T>) -> Result<T> {
+        if self.terminating {
+            self.host_error = None;
+            return Err(Error::termination());
+        }
         if let Err(e) = &mut r {
             // An error the engine made carries a message and no object
             // until something asks for one, and the object made then is
@@ -4887,7 +5108,7 @@ impl Vm {
     /// TypeError in its place.
     fn host_op<T>(&mut self, f: impl FnOnce(&mut Vm) -> Result<T>) -> Result<T> {
         self.host_enter();
-        let r = f(self);
+        let r = self.usable().and_then(|_| f(self));
         let r = if self.conv_failed() { Err(self.take_conv_error()) } else { r };
         self.host_leave(r)
     }
@@ -8778,7 +8999,9 @@ impl Vm {
             calls_interpret: Cell::new(false),
             closures_made: Cell::new(0),
             upvalues_folded: Cell::new(false),
-            loop_budget: Cell::new(i64::MAX),
+            osr_enabled: false,
+            loop_budget: Cell::new(POLL_BACK_EDGES),
+            osr_remaining: Cell::new(0),
             ret_hint: Cell::new(ret),
             mark: Default::default(),
             // (A host function's is not: one is made per function the
@@ -9624,7 +9847,9 @@ impl Vm {
                 // leaves at a `yield` or an `await`, for the interpreter to
                 // suspend it. Not its calls, nor with a mapped `arguments`.)
                 let osr = !only_interpreted || matches!(f.kind, 4..=6) && !scan.mapped_arguments && f.lazy.is_none();
-                let loop_budget = if osr && !huge { self.frame_budget } else { i64::MAX };
+                let osr_enabled = osr && !huge && self.frame_budget != i64::MAX;
+                let loop_budget = if osr_enabled { self.frame_budget.min(POLL_BACK_EDGES) } else { POLL_BACK_EDGES };
+                let osr_remaining = if osr_enabled { self.frame_budget.saturating_sub(POLL_BACK_EDGES) } else { 0 };
                 if let Some(into) = into.filter(|_| i == 0) {
                     // The stub's runtime state stays (its constructor's
                     // slack tracking, its liveness): it has never run.
@@ -9660,7 +9885,9 @@ impl Vm {
                         (*c).catches_only = catches_only;
                         c.live().calls_left.set(calls_left);
                         c.live().runtime_calls_left.set(runtime_calls_left);
+                        (*c).osr_enabled = osr_enabled;
                         c.live().loop_budget.set(loop_budget);
+                        c.live().osr_remaining.set(osr_remaining);
                         (*c).lazy = None;
                         crate::gc::code_bytes(c.live().footprint().saturating_sub(before));
                     }
@@ -9717,7 +9944,9 @@ impl Vm {
                     upvalues_folded: Cell::new(false),
                     calls_left: Cell::new(calls_left),
                     runtime_calls_left: Cell::new(runtime_calls_left),
+                    osr_enabled,
                     loop_budget: Cell::new(loop_budget),
+                    osr_remaining: Cell::new(osr_remaining),
                     mark: crate::gc::code_epoch().into(),
                     pinned: Cell::new(false),
                     lazy: f.lazy.map(Box::new),
@@ -9800,6 +10029,7 @@ impl Vm {
     /// [`Vm::run_owned`], its value raw.
     fn run_script(&mut self, module: crate::asm::Checked, event_loop: bool) -> Result<Value> {
         self.usable()?;
+        self.poll_interrupt()?;
         let _running = crate::interp::Running::new(self);
         self.declare_script(&module)?;
         let big = module.functions.len() >= RELEASE_FUNCTIONS;
@@ -9835,7 +10065,7 @@ impl Vm {
     }
 
     /// An error if the VM is [`poisoned`](Vm::poisoned).
-    fn usable(&self) -> Result<()> {
+    fn check_poisoned(&self) -> Result<()> {
         if let Some(e) = self.marker_panic() {
             return Err(Error(
                 format!("Error: the VM is poisoned: the collector's marker thread panicked: {e}"),
@@ -9847,6 +10077,14 @@ impl Vm {
             return Err(Error("Error: the VM is poisoned: a panic unwound out of a collection".into(), None, 0));
         }
         Ok(())
+    }
+
+    /// An error if the VM is terminated or [`poisoned`](Vm::poisoned).
+    fn usable(&self) -> Result<()> {
+        if self.terminating {
+            return Err(Error::termination());
+        }
+        self.check_poisoned()
     }
 
     /// `r`, or the error a conversion or a string past the longest left
@@ -9875,6 +10113,7 @@ impl Vm {
     /// async waiters settled (see `agent`).
     pub(crate) fn enter_then(&mut self, event_loop: bool, f: impl FnOnce(&mut Vm) -> Result<Value>) -> Result<Value> {
         self.usable()?;
+        self.poll_interrupt()?;
         let _running = crate::interp::Running::new(self);
         let here = 0u8;
         let entered = RunState::new(self, &raw const here as usize);
@@ -9975,6 +10214,7 @@ impl Vm {
     /// [`Vm::run_module`], within the VM.
     fn run_main_module(&mut self, path: &str) -> std::result::Result<(), ModuleError> {
         self.usable().map_err(ModuleError::Thrown)?;
+        self.poll_interrupt().map_err(ModuleError::Thrown)?;
         let _running = crate::interp::Running::new(self);
         let here = 0u8;
         let entered = RunState::new(self, &raw const here as usize);
@@ -10019,9 +10259,10 @@ impl Vm {
 
     /// Whether jobs are queued or ready `Atomics.waitAsync` waiters are
     /// waiting to settle (excludes outstanding [`JobToken`]s).
-    /// Returns `false` if the VM is [`poisoned`](Vm::poisoned).
+    /// Returns `false` if the VM is [`poisoned`](Vm::poisoned) or
+    /// [`terminated`](Vm::terminated).
     pub fn jobs_pending(&self) -> bool {
-        if self.poisoned() {
+        if self.poisoned() || self.terminated() {
             return false;
         }
         crate::promise::jobs_pending(self) || crate::shared::has_ready_waiters(self)
@@ -10044,11 +10285,11 @@ impl Vm {
     /// Remove the next job without executing it. Its roots survive subsequent runs.
     /// Dropping the returned [`JobToken`] abandons the job, so any promise waiting
     /// on it will never settle. Returns `None` if the queue is empty, if the VM is
-    /// [`poisoned`](Vm::poisoned), or while JavaScript or another checkpoint is
-    /// running.
+    /// [`poisoned`](Vm::poisoned) or [`terminated`](Vm::terminated), or while
+    /// JavaScript or another checkpoint is running.
     pub fn dequeue_job(&mut self) -> Option<JobToken> {
         assert_eq!(self.heap.gc.in_finalize, 0, "VM operation inside a host finalizer");
-        if self.poisoned() || !self.at_job_boundary() {
+        if self.poisoned() || self.terminated() || !self.at_job_boundary() {
             return None;
         }
         if crate::shared::has_ready_waiters(self) && self.poll_ready_waiters().is_err() {
@@ -10096,6 +10337,7 @@ impl Vm {
 
     /// [`Vm::run_job`], within the VM.
     fn run_job_inner(&mut self, token: &JobToken) -> Result<()> {
+        self.poll_interrupt()?;
         self.run_entered(|vm| vm.run_token_below(token))
     }
 
@@ -10132,6 +10374,7 @@ impl Vm {
     /// Run one queued job: false means empty; errors are distinct from empty.
     pub fn run_next_job(&mut self) -> Result<bool> {
         self.check_job_entry()?;
+        self.poll_interrupt()?;
         self.poll_ready_waiters()?;
         match crate::promise::dequeue(self).map(|record| JobToken::from_record(&self.globals, record)) {
             Some(token) => self.run_checked_job(&token).map(|()| true),
@@ -10147,6 +10390,8 @@ impl Vm {
 
     /// Run the promise jobs queued (see `promise::run_jobs`).
     fn run_jobs(&mut self) -> Result<()> {
+        self.usable()?;
+        self.poll_interrupt()?;
         self.draining(crate::promise::run_jobs)
     }
 
@@ -12400,7 +12645,12 @@ impl Local {
     /// a bound function or a proxy. A TypeError if it isn't callable.
     pub fn call_other(self, vm: &mut Vm, this: Local, args: &[Local]) -> Result<Local> {
         let (f, this) = (vm.host_value(self, "Local::call_other"), vm.host_value(this, "Local::call_other"));
-        let v = vm.host_args(args, "Local::call_other", |vm, args| vm.host_op(|vm| vm.call_other(f, this, args)))?;
+        let v = vm.host_args(args, "Local::call_other", |vm, args| {
+            vm.host_op(|vm| {
+                vm.poll_interrupt()?;
+                vm.call_other(f, this, args)
+            })
+        })?;
         Ok(vm.local(v))
     }
 
@@ -12409,8 +12659,12 @@ impl Local {
     /// not a constructor.
     pub fn construct_other(self, vm: &mut Vm, args: &[Local]) -> Result<Local> {
         let f = vm.host_value(self, "Local::construct_other");
-        let v =
-            vm.host_args(args, "Local::construct_other", |vm, args| vm.host_op(|vm| vm.construct_other(f, args)))?;
+        let v = vm.host_args(args, "Local::construct_other", |vm, args| {
+            vm.host_op(|vm| {
+                vm.poll_interrupt()?;
+                vm.construct_other(f, args)
+            })
+        })?;
         Ok(vm.local(v))
     }
 
@@ -12790,6 +13044,7 @@ struct RunState {
     unmovable: u32,
     handles: usize,
     held_args: usize,
+    cleanup_frames: usize,
     eval_depth: usize,
     realm: u32,
     held: (usize, bool, u64),
@@ -12830,6 +13085,7 @@ impl RunState {
             unmovable: saved.2,
             handles: saved.3,
             held_args: vm.held_args.len(),
+            cleanup_frames: vm.cleanup_frames.len(),
             eval_depth: saved.4,
             realm: saved.5,
             held,
@@ -12881,6 +13137,7 @@ impl Drop for RunState {
         (vm.in_js, vm.draining_jobs) = (self.in_js, self.draining_jobs);
         vm.handles.truncate(self.handles);
         vm.held_args.truncate(self.held_args);
+        vm.cleanup_frames.truncate(self.cleanup_frames);
         // (ClearKeptObjects, at the end of the job: not at the end of a
         // run inside one, whose caller is suspended in the frames below
         // and whose `WeakRef` targets this would stop keeping in the

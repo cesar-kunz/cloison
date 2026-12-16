@@ -2887,6 +2887,8 @@ struct Gen<'a> {
     acc: Acc,
     reachable: bool,
     targets: Vec<Target>,
+    /// Active exceptional `finally` blocks being compiled: `(targets_depth, handler_pc)`.
+    cleanup_frames: Vec<(usize, u32)>,
     /// Labels for the statement being compiled (`a: for …`).
     pending_labels: Vec<Name>,
     /// Statements compiled at the end of the function: the `then` branches
@@ -3024,6 +3026,7 @@ impl<'a> Gen<'a> {
             acc: Acc::default(),
             reachable: true,
             targets: Vec::new(),
+            cleanup_frames: Vec::new(),
             pending_labels: Vec::new(),
             deferred: Vec::new(),
             handlers: Vec::new(),
@@ -4451,7 +4454,8 @@ impl<'a> Gen<'a> {
         self.reachable = false;
         self.bind(handler);
         let at = self.asm.offset() as u32;
-        self.handlers.extend(ranges.iter().map(|&(s, e)| (s, e, at)));
+        debug_assert!(at < crate::asm::FINALLY);
+        self.handlers.extend(ranges.iter().map(|&(s, e)| (s, e, at | crate::asm::FINALLY)));
         let mark = self.temp;
         let r = self.alloc(pos)?;
         self.star(r);
@@ -4459,10 +4463,12 @@ impl<'a> Gen<'a> {
             self.emit(Op::LdaUndefined, &[]);
             self.star(cv);
         }
+        self.cleanup_frames.push((self.targets.len(), at));
         self.enter_scope(f, pos)?;
         for s in f {
             self.stmt(s)?;
         }
+        self.cleanup_frames.pop();
         if self.reachable {
             self.ldar(r);
             self.emit(Op::Throw, &[]);
@@ -8973,6 +8979,22 @@ impl<'a> Gen<'a> {
                 // The `try` statements inside the target, left on the way.
                 let t = target.map(|t| t as *const Target).unwrap();
                 let at = self.targets.iter().position(|x| std::ptr::eq(x, t)).unwrap();
+                // A break or continue may replace a throw, but must not
+                // cancel termination. Check each exceptional `finally` exited
+                // by this jump against the frame's active termination handler.
+                let mut i = self.cleanup_frames.len();
+                while i > 0 {
+                    i -= 1;
+                    let (depth, handler_pc) = self.cleanup_frames[i];
+                    if at < depth {
+                        let mark = self.temp;
+                        let r = self.alloc(s.pos)?;
+                        self.lda_smi(handler_pc as i32);
+                        self.star(r);
+                        self.intrinsic("leave_cleanup", r, 1);
+                        self.temp = mark;
+                    }
+                }
                 let mut depth = self.trys.iter().position(|c| c.targets > at).unwrap_or(self.trys.len());
                 // (`continue` stays in a `for … of`'s own.)
                 if !brk && let Some(k) = self.targets[at].inner_try {

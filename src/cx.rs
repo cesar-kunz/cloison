@@ -483,6 +483,7 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
         v
     };
     let call = HostCall { this, args: a.slice(), callee: callee_v, stamp: vm.stamp(), new_target };
+    let epoch = vm.termination_epoch;
     let p: *mut Vm = vm;
     /// The call, ended as the callback returns or unwinds: what it was
     /// handed, what it made and the error it was given stop being this
@@ -509,6 +510,9 @@ pub(crate) fn host_trampoline(vm: &mut Vm, this: Value, a: crate::brand::Args<'_
     // SAFETY: the callback has returned, so nothing of its own holds the
     // VM; `p` is the reference this was called with.
     let vm = unsafe { &mut *p };
+    if vm.termination_epoch != epoch {
+        return Err(crate::vm::Error::termination());
+    }
     // (Checked as any value the host gives an operation: stale if the
     // callback made it and then ran something, another VM's if it came
     // from elsewhere. An error's thrown value is checked the same way,

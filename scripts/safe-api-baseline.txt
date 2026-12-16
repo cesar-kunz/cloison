@@ -37,6 +37,7 @@ value::Value::is_undefined -- bit tests and arithmetic on the value's bits: no c
 value::Value::to_bits -- bit tests and arithmetic on the value's bits: no cell is read
 vm::Code::constructor -- no `Code` reaches safe code outside but through a raw pointer: some of its fields are crate-private and no safe function gives one
 vm::Code::text_units -- no `Code` reaches safe code outside but through a raw pointer: some of its fields are crate-private and no safe function gives one
+vm::Error::is_terminated -- reads only the stamp and whether a thrown value is present; no cell is read
 vm::Local::inline_capacity -- `host_value` checks the `Local`'s stamp (refuses a stale one, or another VM's) before the shape is read
 # `RawCx::scope` and `handles::HandleScope::host_function` are the other
 # two doors this layer opens to code outside the crate. Neither is listed

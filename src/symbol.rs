@@ -973,6 +973,9 @@ pub(crate) fn iterate_with(
             }
             x_root.set(x);
             if let Err(e) = f(vm, x) {
+                if e.is_terminated() {
+                    return Err(e);
+                }
                 // (What `f` threw rooted across `return`.)
                 let _thrown = s.root(e.1.unwrap_or(Value::UNDEFINED));
                 let _ = open_state_close(vm, &st);
@@ -995,6 +998,9 @@ pub(crate) fn iterate_with(
     while let Some(x) = vm.step_b(it.v(), next.v())?.take() {
         x_root.set(x);
         if let Err(e) = f(vm, x) {
+            if e.is_terminated() {
+                return Err(e);
+            }
             let _thrown = s.root(e.1.unwrap_or(Value::UNDEFINED));
             let _ = close(vm, it.v());
             return Err(e);

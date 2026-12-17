@@ -358,6 +358,7 @@ pub(crate) fn is_constructor(f: Value) -> bool {
     match o.class() {
         Class::Function => o.code().live().constructor(),
         Class::Native => o.code().live().constructs,
+        Class::Host => crate::host_exotic::is_construct_host(o),
         _ => false,
     }
 }
@@ -422,6 +423,10 @@ fn construct_with_on(vm: &mut Vm, f: Value, args: &[Value], nt: Value) -> Result
     }
     if !is_constructor(f) {
         return Err(Error::type_error(format!("{} is not a constructor", crate::vm::shown(f))));
+    }
+    if Obj::of(f).class() == Class::Host {
+        let r = vm.construct_host_with_target(f, args, nt);
+        return if vm.conv_failed() { Err(vm.take_conv_error()) } else { r };
     }
     // (A proxy's trampoline takes `new.target`.)
     if vm.proxies_exist && crate::proxy::is_proxy(vm, Obj::of(f)) {
@@ -1062,9 +1067,13 @@ pub(crate) fn for_in_has(vm: &mut Vm, o: Value, k: Value) -> Result<bool> {
     if let Some(r) = for_in_has_fast(vm, o, k) {
         return Ok(r);
     }
-    // (Nor through a proxy's traps.)
-    if !crate::props::is_object(o) || crate::proxy::chain_has_proxy(vm, Obj::of(o)) {
+    if !crate::props::is_object(o) {
         return Ok(true);
+    }
+    let obj = Obj::of(o);
+    if crate::host_exotic::chain_has_exotic(vm, obj) {
+        let key = vm.property_key(k);
+        return crate::proxy::for_in_has_key(vm, obj, key);
     }
     vm.has_property(o, k)
 }
@@ -1079,7 +1088,10 @@ pub(crate) fn for_in_has_fast(vm: &Vm, o: Value, k: Value) -> Option<bool> {
         return Some(true);
     }
     let obj = Obj::of(o);
-    if vm.proxies_exist && (vm.proxy_protos || crate::proxy::is_proxy(vm, obj)) || obj.class() == Class::TypedArray {
+    if crate::host_exotic::chain_has_host_exotic(obj)
+        || vm.proxies_exist && (vm.proxy_protos || crate::proxy::is_proxy(vm, obj))
+        || obj.class() == Class::TypedArray
+    {
         return None;
     }
     let a = Vm::cached_atom(k)?;
@@ -1244,47 +1256,66 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
     // (Not kept with private names, which the place doesn't tell.)
     let hash = Vm::eval_hash(u, place).filter(|_| privates.is_empty());
     // (`kept`: its caches stay when it has run.)
-    let (code, own_strict, declared, annex_b, kept) = match vm.cached_eval(u, place, hash) {
-        Some(e) => (e.code, e.own_strict, e.declared.clone(), e.annex_b.clone(), true),
-        None => {
-            let source: Box<[u16]> = u.into();
-            let text = crate::js::lex::Source::from_units(u);
-            let mut module = crate::js::compile_direct_eval_source(
-                &text,
-                strict,
-                new_target,
-                home,
-                live_this,
-                field,
-                &chain.text(),
-                global,
-                &[],
-                &privates,
-            )
-            .map_err(eval_error)?;
-            let annex_b: std::rc::Rc<[crate::object::Atom]> =
-                module.annex_b.iter().map(|n| vm.intern_name(n)).collect();
-            // Strict code's `var`s are its own: in a scope object of its own.
-            let own_strict = module.functions.get(module.script).is_some_and(|f| f.strict);
-            let declared: std::rc::Rc<[crate::object::Atom]> =
-                std::mem::take(&mut module.declared).iter().map(|n| vm.intern_name(n)).collect();
-            // (Its `var`s are the scope objects', not globals.)
-            let code = vm.load(module);
-            let e = crate::vm::EvalCode {
-                source,
-                place,
-                code,
-                own_strict,
-                declared: declared.clone(),
-                annex_b: annex_b.clone(),
-                globals: None,
-                used: 0,
-                recent: true,
-            };
-            let kept = vm.keep_eval(hash, e);
-            (code, own_strict, declared, annex_b, kept)
-        }
-    };
+    let (code, own_strict, declared, plain_declared, function_names, annex_b, annex_b_decls, kept) =
+        match vm.cached_eval(u, place, hash) {
+            Some(e) => (
+                e.code,
+                e.own_strict,
+                e.declared.clone(),
+                e.plain_declared.clone(),
+                e.function_names.clone(),
+                e.annex_b.clone(),
+                e.annex_b_decls.clone(),
+                true,
+            ),
+            None => {
+                let source: Box<[u16]> = u.into();
+                let text = crate::js::lex::Source::from_units(u);
+                let mut module = crate::js::compile_direct_eval_source(
+                    &text,
+                    strict,
+                    new_target,
+                    home,
+                    live_this,
+                    field,
+                    &chain.text(),
+                    global,
+                    &[],
+                    &privates,
+                )
+                .map_err(eval_error)?;
+                let annex_b: std::rc::Rc<[crate::object::Atom]> =
+                    module.annex_b.iter().map(|n| vm.intern_name(n)).collect();
+                let annex_b_decls: std::rc::Rc<[crate::object::Atom]> =
+                    module.annex_b_decls.iter().map(|n| vm.intern_name(n)).collect();
+                // Strict code's `var`s are its own: in a scope object of its own.
+                let own_strict = module.functions.get(module.script).is_some_and(|f| f.strict);
+                let declared: std::rc::Rc<[crate::object::Atom]> =
+                    std::mem::take(&mut module.declared).iter().map(|n| vm.intern_name(n)).collect();
+                let plain_declared: std::rc::Rc<[crate::object::Atom]> =
+                    std::mem::take(&mut module.plain_declared).iter().map(|n| vm.intern_name(n)).collect();
+                let function_names: std::rc::Rc<[crate::object::Atom]> =
+                    std::mem::take(&mut module.function_names).iter().map(|n| vm.intern_name(n)).collect();
+                // (Its `var`s are the scope objects', not globals.)
+                let code = vm.load(module);
+                let e = crate::vm::EvalCode {
+                    source,
+                    place,
+                    code,
+                    own_strict,
+                    declared: declared.clone(),
+                    plain_declared: plain_declared.clone(),
+                    function_names: function_names.clone(),
+                    annex_b: annex_b.clone(),
+                    annex_b_decls: annex_b_decls.clone(),
+                    globals: None,
+                    used: 0,
+                    recent: true,
+                };
+                let kept = vm.keep_eval(hash, e);
+                (code, own_strict, declared, plain_declared, function_names, annex_b, annex_b_decls, kept)
+            }
+        };
     // (In parameter expressions, a `var` by a parameter's name, or
     // `arguments`, is an error.)
     let params = eval_param_names(vm, a[5]);
@@ -1323,9 +1354,12 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
     // B's function in a block by such a name, nor an error: see
     // `Vm::annex_b_skipped`.)
     let global_target = target == object_value(vm.global);
+    let exotic_global = global_target && crate::host_exotic::is_exotic(vm, Obj::of(target));
     let skipped = |vm: &mut Vm, n| {
         blocked.contains(&n)
-            || global_target && annex_b.contains(&n) && (vm.lexical_declared.contains(&n) || vm.annex_b_undefinable(n))
+            || global_target
+                && annex_b.contains(&n)
+                && (vm.lexical_declared.contains(&n) || (!exotic_global && vm.annex_b_undefinable(n)))
     };
     for &n in declared.iter().filter(|_| global_target) {
         if vm.lexical_declared.contains(&n) && !skipped(vm, n) {
@@ -1337,18 +1371,31 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
         }
     }
     let made: Vec<_> = declared.iter().copied().filter(|&n| !skipped(vm, n)).collect();
-    for atom in made {
-        if vm.own_property(Obj::of(target), Key::Name(atom)).is_none() {
-            vm.create_data_property(target, Key::Name(atom), Value::UNDEFINED)?;
+    let annex_b_skipped = if exotic_global {
+        Some(vm.validate_exotic_global_declarations(
+            &function_names,
+            &plain_declared,
+            &annex_b_decls,
+            &blocked,
+            true,
+        )?)
+    } else {
+        for atom in made {
+            if vm.own_property(Obj::of(target), Key::Name(atom)).is_none() {
+                vm.create_data_property(target, Key::Name(atom), Value::UNDEFINED)?;
+            }
         }
-    }
+        None
+    };
     let fenv = if crate::props::is_object(decl) { decl } else { local.v() };
     let envs = [Value::UNDEFINED, local.v(), fenv].into_iter().chain(scopes.iter().copied());
     // (Strict code's `var`s its own varEnv's, inside the parameters':
     // none blocked for its nested `eval`s.)
     let blocked = if own_strict { Vec::new() } else { params };
     let outer = std::mem::replace(&mut vm.eval_params_blocked, blocked);
-    let r = vm.with_eval_envs(envs, |vm| crate::interp::run_script_with(vm, code, this, kept, std::ptr::null_mut()));
+    let r = vm.with_exotic_annex_b_skipped(annex_b_skipped, |vm| {
+        vm.with_eval_envs(envs, |vm| crate::interp::run_script_with(vm, code, this, kept, std::ptr::null_mut()))
+    });
     vm.eval_params_blocked = outer;
     r
 }
@@ -1557,7 +1604,10 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
                 code,
                 own_strict,
                 declared: declared.clone(),
+                plain_declared: std::rc::Rc::new([]),
+                function_names: std::rc::Rc::new([]),
                 annex_b: std::rc::Rc::new([]),
+                annex_b_decls: std::rc::Rc::new([]),
                 globals: None,
                 used: 0,
                 recent: true,
@@ -1757,7 +1807,9 @@ fn with_has(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     // SetMutableBinding must ask again, a proxy's trap seeing it, see
     // `Gen::with_get`; without one, the answer can't have changed in a
     // way a sloppy read or write shows.)
-    let found = |vm: &Vm| if crate::proxy::chain_has_proxy(vm, Obj::of(o)) { Value::from_i32(1) } else { Value::TRUE };
+    let found = |vm: &Vm| {
+        if crate::host_exotic::chain_has_exotic(vm, Obj::of(o)) { Value::from_i32(1) } else { Value::TRUE }
+    };
     let au = vm.intern_name(&format!("{}Symbol.unscopables", crate::symbol::SYMBOL_MARK));
     // take: rooted below once an object; the check doesn't collect.
     let u = vm.get_atom_b(o, au)?.take();
@@ -1778,7 +1830,7 @@ fn with_has(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 /// `Gen::with_set_sloppy`).
 fn with_has_again(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     let (k, o) = (a[0], a[1]);
-    if crate::props::is_object(o) && crate::proxy::chain_has_proxy(vm, Obj::of(o)) {
+    if crate::props::is_object(o) && crate::host_exotic::chain_has_exotic(vm, Obj::of(o)) {
         vm.has_property(o, k)?;
     }
     Ok(Value::UNDEFINED)
@@ -2190,8 +2242,8 @@ fn private_add(vm: &mut Vm, o: Value, s: Value, d: &Desc, check: bool) -> Result
             crate::symbol::description_string(s)
         ))
     };
-    let proxy = crate::proxy::is_proxy(vm, Obj::of(o));
-    if proxy && check && !crate::proxy::is_extensible(vm, Obj::of(o))? {
+    let exotic = crate::host_exotic::is_exotic(vm, Obj::of(o));
+    if exotic && check && !crate::proxy::is_extensible(vm, Obj::of(o))? {
         return Err(non_extensible());
     }
     if private_property(vm, o, s).is_some() {
@@ -2202,7 +2254,7 @@ fn private_add(vm: &mut Vm, o: Value, s: Value, d: &Desc, check: bool) -> Result
     }
     let key = Key::Name(crate::symbol::symbol_atom(vm, s));
     let e = private_elements(vm, Obj::of(o), true).unwrap();
-    if !vm.define_own_property(e, key, d)? {
+    if !vm.define_own_property_ordinary(e, key, d)? {
         return Err(non_extensible());
     }
     Ok(())
@@ -2627,39 +2679,72 @@ fn eval_annex_b(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     Ok(Value::TRUE)
 }
 
-/// Whether Annex B's global `var` `[name, record]` of a script's or an
-/// `eval`'s function in a block was not made by the code's declarations
-/// (`fnDefinable` false, or a block-scoped binding of the name: see
-/// `Vm::annex_b_skipped`), as `annex_b_start` recorded them. Then
-/// evaluating the function stores nothing; else it is SetMutableBinding
-/// (B.3.2.2, B.3.2.3), a block-scoped binding made since found first
-/// (9.1.1.4.5), whatever has become of the global object since.
+/// Handle Annex B block-function global assignment `[slot, record, name, value]`
+/// of a script or global `eval` (ECMA-262 B.3.2.2 / B.3.2.3):
+/// - returns `true` if `slot` was skipped during declaration instantiation;
+/// - on an exotic global (when not shadowed by a global lexical binding),
+///   performs `GlobalEnvironmentRecord::SetMutableBinding(name, value, false)`
+///   (`HasProperty` followed by `Set`) and returns `true`;
+/// - otherwise returns `false` so the caller executes `Op::StaGlobal`.
 fn annex_b_skipped(vm: &mut Vm, a: &[Value]) -> Result<Value> {
-    let Key::Name(name) = to_property_key(vm, a[0])? else {
+    let Some(idx) = a[0].as_number().map(|n| n as u32) else {
         return Ok(Value::FALSE);
     };
-    let skipped = crate::props::is_object(a[1]) && vm.own_property(Obj::of(a[1]), Key::Name(name)).is_some();
-    Ok(Value::from_bool(skipped))
+    if crate::props::is_object(a[1]) && vm.own_property(Obj::of(a[1]), Key::Index(idx)).is_some() {
+        return Ok(Value::TRUE);
+    }
+    if crate::host_exotic::chain_has_exotic(vm, vm.global_obj()) {
+        let Key::Name(atom) = to_property_key(vm, a[2])? else {
+            return Ok(Value::FALSE);
+        };
+        if vm.global_lexical_slot(atom).is_some() {
+            return Ok(Value::FALSE);
+        }
+        let sc = Scope::new(vm);
+        let vh = sc.root(a[3]);
+        // ECMA-262 §9.1.1.2.5 ObjectEnvironmentRecord::SetMutableBinding(N, V, false):
+        // HasProperty(bindings, N) runs even in non-strict mode before Set(bindings, N, V, false).
+        let gv = object_value(vm.global);
+        let _ = crate::proxy::generic_has(vm, gv, Key::Name(atom))?;
+        let gv = object_value(vm.global);
+        let _ = crate::proxy::generic_set(vm, gv, Key::Name(atom), vh.v(), gv)?;
+        return Ok(Value::TRUE);
+    }
+    Ok(Value::FALSE)
 }
 
-/// Which of Annex B's global `var`s `[names]` (separated by spaces) of a
-/// script's or an `eval`'s functions in blocks were not made, where the
-/// code begins, right after its declarations: an object of those names,
-/// or `undefined` if none (see `annex_b_skipped`).
+/// Build the per-declaration skip record for Annex B block-function
+/// declarations `[decls]` (space-separated in source order): an object mapping
+/// skipped slot indices to `true`, or `undefined` if none were skipped.
+///
+/// On an exotic global, Annex B validation and binding creation already ran
+/// interleaved in `Vm::validate_exotic_global_declarations` (before lexical
+/// bindings were installed), so this materializes its recorded slot list.
 fn annex_b_start(vm: &mut Vm, a: &[Value]) -> Result<Value> {
-    let names = vm.string_units(a[0]).map(|u| String::from_utf16_lossy(&u)).unwrap_or_default();
-    let mut record = Value::UNDEFINED;
-    for n in names.split(' ').filter(|n| !n.is_empty()) {
+    let sc = Scope::new(vm);
+    let rec = sc.root(Value::UNDEFINED);
+    if let Some(Some(skipped)) = vm.exotic_annex_b_skipped.last() {
+        let slots = skipped.clone();
+        if !slots.is_empty() {
+            rec.set(vm.mu().new_plain(Value::NULL).v());
+            for idx in slots {
+                vm.create_data_property(rec.v(), Key::Index(idx), Value::TRUE)?;
+            }
+        }
+        return Ok(rec.v());
+    }
+    let decls = vm.string_units(a[0]).map(|u| String::from_utf16_lossy(&u)).unwrap_or_default();
+    for (idx, n) in decls.split(' ').filter(|n| !n.is_empty()).enumerate() {
         let name = vm.intern_name(n);
         if vm.global_lexical_slot(name).is_none() && !vm.annex_b_undefinable(name) {
             continue;
         }
-        if record.is_undefined() {
-            record = vm.mu().new_plain(Value::NULL).v();
+        if rec.v().is_undefined() {
+            rec.set(vm.mu().new_plain(Value::NULL).v());
         }
-        vm.create_data_property(record, Key::Name(name), Value::TRUE)?;
+        vm.create_data_property(rec.v(), Key::Index(idx as u32), Value::TRUE)?;
     }
-    Ok(record)
+    Ok(rec.v())
 }
 
 /// Whether an enclosing function's binding by `key` is shadowed by a `var`

@@ -5,7 +5,7 @@
 
 script                          ; r1 callee, r2 argument
         CreateClosure fib
-        StaGlobal fib
+        CreateGlobalFunctionBinding fib, 0
         LdaGlobal fib
         Star r1
         LdaSmi 27

@@ -334,16 +334,32 @@ define_ops! {
     /// inline-cache slot names (a script's top-level `let`, `const` or
     /// class) to `acc`.
     InitGlobal(Ic),
-    /// A script's `var`, or that of Annex B's function in a block of a
-    /// script or `eval` (B.3.2.2, B.3.2.3): its value at the start of the
-    /// code, `undefined` unless a global of the name exists
-    /// (`LdaGlobalInsideTypeof` then `StaGlobal`, but a read-only one's
-    /// store failing silently, in strict code too: CreateGlobalVarBinding,
-    /// ES2026 9.1.1.4.17), and nothing if the global scope has a block-scoped
-    /// binding of the name, or the global object can't take it: then no
-    /// such `var` was made (see `Vm::annex_b_skipped`), nor do the
-    /// function's stores (see `intrinsics::annex_b_skipped`).
-    InitGlobalAnnexB(Ic),
+    /// Global function declaration (`CreateGlobalFunctionBinding`, ES2026
+    /// §9.1.1.4.18): `acc` is the newly created function closure, `Ic` names
+    /// the binding, and `Count` is `1` if configurable (`eval`) or `0`
+    /// (script). On exotic globals performs `DefinePropertyOrThrow` followed
+    /// by sloppy `Set`; on ordinary globals stores into the declared slot.
+    CreateGlobalFunctionBinding(Ic, Count),
+    /// Global `var` or Annex B block-function binding
+    /// (`CreateGlobalVarBinding`, ES2026 §9.1.1.4.17): `Ic` names the
+    /// binding and `Count` is `1` if configurable (`eval`) or `0` (script).
+    /// Skips if blocked by a lexical binding, already an own property, or the
+    /// global is non-extensible; on exotic globals performs
+    /// `DefinePropertyOrThrow(undefined)` followed by `Set(undefined, false)`.
+    CreateGlobalVarBinding(Ic, Count),
+    /// Resolve a global assignment target before evaluating its RHS
+    /// (`ResolveBinding`, ES2026 §13.15.2): `undefined` on plain globals or
+    /// lexical bindings; on exotic globals performs `HasProperty` and returns
+    /// `true` (existing) or `false` (unresolvable).
+    ResolveGlobal(Ic),
+    /// Store `acc` into global `Ic` using the resolution result in `Reg`
+    /// produced by `ResolveGlobal`.
+    StaGlobalResolved(Reg, Ic),
+    /// Store `acc` into global `Ic` when no RHS evaluation occurred between
+    /// `ResolveBinding` and `PutValue` (literal RHS or already-evaluated
+    /// loop/pattern value): identical fast path to `StaGlobal`; on exotic
+    /// globals performs `HasProperty` before `SetMutableBinding`/`PutValue`.
+    StaGlobalAssign(Ic),
     /// Define the getter (`k` 0) or setter (1) `acc` of `r[a]`'s property
     /// named by constant `c` (an object literal's `get`/`set`).
     DefineAccessor(Reg, Const, Count),

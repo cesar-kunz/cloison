@@ -382,9 +382,11 @@ fn is_intrinsic(vm: &Vm, v: Value) -> bool {
 fn is_constructor(v: Value) -> bool {
     v.is_cell()
         && unsafe {
-            match Obj::of(v).class() {
+            let o = Obj::of(v);
+            match o.class() {
                 Class::Function => true,
-                Class::Native => (*Obj::of(v).code()).constructs,
+                Class::Native => (*o.code()).constructs,
+                Class::Host => crate::host_exotic::is_construct_host(o),
                 _ => false,
             }
         }

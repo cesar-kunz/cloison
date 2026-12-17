@@ -10,7 +10,6 @@ array::array_splice	passed to `_: value::Value` → `array::create`	# as array_f
 array::array_splice	passed to `_: value::Value` → `array::put`	# as array_copy_within: put at an index key
 array::array_unshift	passed to `_: value::Value` → `array::put`	# as array_copy_within: put at an index key
 array::concat_into	passed to `_: value::Value` → `array::create`	# as array_from: create defines an index, never `length`
-array::flatten	passed to `v: value::Value` → `array::create`	# as array_from: create defines an index, never `length`
 dispose::rejected_raw	live across `_: value::Value` → `brand::<impl vm::Vm>::call_b`	# as stack_dispose_async: `reject`, the rooted callee, holds the promise
 dispose::stack_dispose_async	live across `_: value::Value` → `brand::<impl vm::Vm>::call_b`	# the promise is in slot 0 of `resolve`, the callee call_function roots while it runs; returned with no safepoint after
 generator::async_gen_enqueue_raw	live across `_: value::Value` → `brand::<impl vm::Vm>::call_b`	# p is held by reject's slot 0, and reject is rooted as the callee while it runs (reject_fn only settles); nothing collects after
@@ -46,10 +45,9 @@ module::ns_define	passed to `d: &props::Desc` → `props::<impl vm::Vm>::define_
 props::<impl vm::Vm>::to_descriptor_rooted	live across `d: props::Desc` → `props::<impl vm::Vm>::to_descriptor_rooted::{closure#0}`	# d's values are pushed into vm.handles as they are read, in this handle scope
 props::assign_from	live across `shape: *const object::Shape` → `proxy::get_own_property`	# shape is only compared by address with so's shape at each name (std::ptr::eq), never read after the setters and traps run, and the name at the slot is checked too (a freed shape's address may be a new one's)
 props::object_group_by::{closure#0}	passed to `group: value::Value` → `vm::array_push`	# out is a new null-prototype object whose own properties are only arrays made here: defining on it and pushing onto them run no JS
-proxy::own_keys::{closure#1}::{closure#0}	passed to `k: value::Value` → `intrinsics::to_property_key`	# k is checked a string or a symbol first: to_property_key converts it without JS
+proxy::own_keys::{closure#0}::{closure#0}	passed to `k: value::Value` → `intrinsics::to_property_key`	# k is checked a string or a symbol first: to_property_key converts it without JS
 shadow::copy_name_and_length	passed to `d: &props::Desc` → `props::<impl vm::Vm>::define_own_property`	# f is always wrap's new native closure, an ordinary object: defining on it runs no JS
 shadow::imported	live across `r: std::result::Result<value::Value, vm::Error>` → `brand::<impl vm::Vm>::call_b`	# the Ok value is the call's argument (put on the VM stack); r is not used after the call
 typed::typed_from::{closure#0}	passed to `v: value::Value` → `vm::Vm::set_keyed`	# o is a typed array (create_from validates it) and the key an index: set_keyed only converts v with to_element, which roots it
-vm::Vm::global_declarations	passed to `d: &props::Desc` → `props::<impl vm::Vm>::define_own_property`	# defines on the global object, never a proxy nor an array: define_own_property runs no JS
 vm::Vm::run_main_module::{closure#0}	live across `r: std::result::Result<value::Value, std::result::Result<std::string::String, vm::Error>>` → `vm::Vm::run_event_loop`	# r's Ok value p is pushed to vm.handles before the event loop runs; its other arms don't run it
 vm::Vm::set_named_miss	live across `old: *const object::Shape` → `vm::Vm::typed_store`	# typed_store runs JS (and collects) only through element_set's to_element, on its path returning Some, after which set_named_miss returns; on the None path it reads a length or nothing and o keeps old

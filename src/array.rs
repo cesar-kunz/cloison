@@ -389,14 +389,15 @@ fn flatten(
             if let Some((f, that)) = f {
                 v = vm.call_b(f, that, &[v, Value::number(i), source])?.take();
             }
-            if depth > 0.0 && crate::proxy::is_array(vm, v)? {
-                // (Held across its reads: rooted.)
-                let step = Scope::new(vm);
-                let v = step.root(v);
+            // (`v` held across `is_array` — which may run a host trap — and
+            // its reads / recursive flatten: rooted.)
+            let step = Scope::new(vm);
+            let v = step.root(v);
+            if depth > 0.0 && crate::proxy::is_array(vm, v.v())? {
                 let n = vm.length_of_b(v.v())?;
                 at = flatten(vm, target, v.v(), n, at, depth - 1.0, None)?;
             } else {
-                create(vm, target, at, v)?;
+                create(vm, target, at, v.v())?;
                 at += 1.0;
             }
         }
@@ -461,7 +462,7 @@ fn create(vm: &mut Vm, o: Value, i: f64, v: Value) -> Result<()> {
 
 pub(crate) fn array_is_array(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let v = arg(&a, 0);
-    if vm.proxies_exist {
+    if v.is_cell() && (vm.proxies_exist || Obj::of(v).class() == Class::Host) {
         return crate::proxy::is_array(vm, v).map(Value::from_bool);
     }
     Ok(Value::from_bool(v.is_cell() && Obj::of(v).class() == Class::Array))

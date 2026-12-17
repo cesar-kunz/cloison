@@ -97,9 +97,9 @@ fn evaluate(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     crate::js::check_source(&src).map_err(|e| syntax(e.display_source(&src)))?;
     let module = crate::js::compile_indirect_eval_source(&src).map_err(syntax)?;
     let out = crate::realm::run_in(vm, r, |vm| {
-        vm.global_declarations(&module, true)?;
+        let annex_b_skipped = vm.global_declarations(&module, true)?;
         let code = vm.load(module);
-        crate::interp::run_script_at(vm, code)
+        vm.with_exotic_annex_b_skipped(annex_b_skipped, |vm| crate::interp::run_script_at(vm, code))
     });
     match out {
         Ok(v) => wrap(vm, v).map(Fresh::take),

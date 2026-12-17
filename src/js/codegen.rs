@@ -731,7 +731,22 @@ fn generate_with<'p>(
         }
     }
     let declared = if root == 0 && !p.eval_locals {
-        explicit_declarations(p, 0).iter().filter(|n| !p.lexicals.contains_key(**n)).map(|s| s.to_string()).collect()
+        declarations_with_opts(p, 0, true, false)
+            .iter()
+            .filter(|n| !p.lexicals.contains_key(**n))
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let plain_declared = if root == 0 && !p.eval_locals {
+        // Explicit non-Annex-B `var` and top-level function occurrences in
+        // source order, preserving duplicates for exotic global validation.
+        declarations_with_opts(p, 0, false, false)
+            .iter()
+            .filter(|n| !p.lexicals.contains_key(**n))
+            .map(|s| s.to_string())
+            .collect()
     } else {
         Vec::new()
     };
@@ -753,21 +768,45 @@ fn generate_with<'p>(
         .map(|n| original(n).to_string())
         .collect();
     let function_names = if root == 0 && !p.eval_locals {
-        p.functions[0]
-            .body
-            .iter()
-            .filter_map(|s| match &s.kind {
-                StmtKind::Function(i) => p.functions[*i].name.as_deref().map(|n| original(n).to_string()),
-                _ => None,
-            })
-            .collect()
+        // ECMA-262 GlobalDeclarationInstantiation / EvalDeclarationInstantiation:
+        // deduplicate top-level function declarations keeping only the last
+        // declaration of each name, preserving the order of surviving ones.
+        let mut seen = HashSet::default();
+        let mut names = Vec::new();
+        for s in p.functions[0].body.iter().rev() {
+            if let StmtKind::Function(i) = &s.kind
+                && let Some(n) = p.functions[*i].name.as_deref()
+            {
+                let orig = original(n);
+                if seen.insert(orig) {
+                    names.push(orig.to_string());
+                }
+            }
+        }
+        names.reverse();
+        names
     } else {
         Vec::new()
     };
     // (Annex B's `var`s alone: see `Module::annex_b`.)
     let annex_b = if root == 0 && !p.eval_locals {
         let plain = declarations_with(p, 0, false);
-        declared.iter().filter(|n| !plain.contains(&n.as_str())).cloned().collect()
+        let mut out = Vec::new();
+        for n in &declared {
+            if !plain.contains(&n.as_str()) && !out.contains(n) {
+                out.push(n.clone());
+            }
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    let annex_b_decls = if root == 0 && !p.eval_locals {
+        p.functions
+            .iter()
+            .filter(|f| f.annex_b && f.parent == Some(0))
+            .map(|f| original(f.name.as_deref().unwrap()).to_string())
+            .collect()
     } else {
         Vec::new()
     };
@@ -775,9 +814,11 @@ fn generate_with<'p>(
         lexical,
         constants,
         annex_b,
+        annex_b_decls,
         functions,
         script: 0,
         declared,
+        plain_declared,
         function_names,
         eval_upvalues: p.eval_upvalues.len(),
     };
@@ -1466,11 +1507,6 @@ fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Vec<&'a str>]) 
     Scopes { upvalues, captured }
 }
 
-/// The names expression `e` refers to (not its nested functions').
-fn expr_refs<'a>(e: &'a Expr, out: &mut Vec<&'a str>) {
-    expr_names(e, out, false)
-}
-
 /// The names expression `e` refers to, or with `forwarded`, only its
 /// `arguments` that `g.apply(x, arguments)` passes on (see
 /// [`forwards_arguments`]).
@@ -1791,18 +1827,24 @@ fn explicit_declarations<'a>(p: &'a Program<'_>, f: usize) -> Vec<&'a str> {
 /// `explicit_declarations`, the `var`s of Annex B's functions in blocks
 /// among them if `annex_b`.
 fn declarations_with<'a>(p: &'a Program<'_>, f: usize, annex_b: bool) -> Vec<&'a str> {
+    declarations_with_opts(p, f, annex_b, true)
+}
+
+/// Like [`declarations_with`], optionally preserving duplicate occurrences
+/// (`dedup = false`) for spec-order declaration validation.
+fn declarations_with_opts<'a>(p: &'a Program<'_>, f: usize, annex_b: bool, dedup: bool) -> Vec<&'a str> {
     let f = &p.functions[f];
     let mut out: Vec<&str> = f.params.iter().map(|p| &**p).collect();
     for s in &f.body {
-        declared_in(s, p, annex_b, &mut out);
+        declared_in(s, p, annex_b, dedup, &mut out);
     }
     out
 }
 
 /// What statement `s` declares, the statements in it too, added to `out`.
-fn declared_in<'a>(s: &'a Stmt, p: &'a Program, annex_b: bool, out: &mut Vec<&'a str>) {
+fn declared_in<'a>(s: &'a Stmt, p: &'a Program, annex_b: bool, dedup: bool, out: &mut Vec<&'a str>) {
     let add = |n: &'a str, out: &mut Vec<&'a str>| {
-        if !out.contains(&n) {
+        if !dedup || !out.contains(&n) {
             out.push(n)
         }
     };
@@ -1816,7 +1858,7 @@ fn declared_in<'a>(s: &'a Stmt, p: &'a Program, annex_b: bool, out: &mut Vec<&'a
             let mut ns = Vec::new();
             pat.names(&mut ns);
             for n in ns {
-                if !out.iter().any(|o| *o == &*n) {
+                if !dedup || !out.iter().any(|o| *o == &*n) {
                     // (The names live in the tree: find this one's.)
                     if let Some(n) = pattern_name(pat, &n) {
                         out.push(n);
@@ -1840,22 +1882,24 @@ fn declared_in<'a>(s: &'a Stmt, p: &'a Program, annex_b: bool, out: &mut Vec<&'a
     }
     match &s.kind {
         StmtKind::If(_, a, b) => {
-            declared_in(a, p, annex_b, out);
+            declared_in(a, p, annex_b, dedup, out);
             if let Some(b) = b {
-                declared_in(b, p, annex_b, out);
+                declared_in(b, p, annex_b, dedup, out);
             }
         }
         // (Its object's variable: `Function::hidden`.)
-        StmtKind::With(_, _, body) => declared_in(body, p, annex_b, out),
+        StmtKind::With(_, _, body) => declared_in(body, p, annex_b, dedup, out),
         StmtKind::For { body, .. }
         | StmtKind::ForIn { body, .. }
         | StmtKind::ForOf { body, .. }
         | StmtKind::While(_, body)
         | StmtKind::DoWhile(body, _)
-        | StmtKind::Labeled(_, body) => declared_in(body, p, annex_b, out),
-        StmtKind::Block(b) => b.iter().for_each(|s| declared_in(s, p, annex_b, out)),
-        StmtKind::Switch(_, cases) => cases.iter().flat_map(|(_, b)| b).for_each(|s| declared_in(s, p, annex_b, out)),
-        StmtKind::Try(b, c, f) => try_blocks(b, c, f).for_each(|s| declared_in(s, p, annex_b, out)),
+        | StmtKind::Labeled(_, body) => declared_in(body, p, annex_b, dedup, out),
+        StmtKind::Block(b) => b.iter().for_each(|s| declared_in(s, p, annex_b, dedup, out)),
+        StmtKind::Switch(_, cases) => {
+            cases.iter().flat_map(|(_, b)| b).for_each(|s| declared_in(s, p, annex_b, dedup, out))
+        }
+        StmtKind::Try(b, c, f) => try_blocks(b, c, f).for_each(|s| declared_in(s, p, annex_b, dedup, out)),
         _ => {}
     }
 }
@@ -1879,7 +1923,7 @@ fn loop_lexicals<'a>(p: &'a Program<'_>, f: usize, captured: bool) -> Vec<(&'a S
             | StmtKind::While(..)
             | StmtKind::DoWhile(..) => {
                 let mut ns = Vec::new();
-                declared_in(s, p, false, &mut ns);
+                declared_in(s, p, false, true, &mut ns);
                 ns.retain(|n| p.lexicals.contains_key(*n));
                 let hidden = p.functions[f].hidden.iter().filter(|n| p.loop_hidden.get(*n).map(|l| l.0) == Some(s.pos));
                 for n in hidden.map(|n| &**n) {
@@ -2009,7 +2053,7 @@ impl<'a> LoopBoxes<'a> {
         let mut own: Vec<&str> = names.to_vec();
         for l in &inner {
             let mut declared = Vec::new();
-            declared_in(l, p, false, &mut declared);
+            declared_in(l, p, false, true, &mut declared);
             let mut all = Vec::new();
             loops_in(l, true, &mut all);
             let hidden = |n: &str| p.loop_hidden.get(n).is_some_and(|h| all.iter().any(|l| l.pos == h.1));
@@ -2721,6 +2765,9 @@ enum TargetRef {
     /// A global strict code stores to, checked: the registers
     /// `Gen::global_ref` resolved it into.
     Global(u8, Name),
+    /// A global resolved before its RHS (`Op::ResolveGlobal`), stored via
+    /// `Op::StaGlobalResolved`.
+    GlobalResolved(u8, Name),
 }
 
 /// Where a name refers to.
@@ -2920,10 +2967,12 @@ struct Gen<'a> {
     /// The script's completion value (`eval`'s result): a register,
     /// in the script only.
     completion: Option<u8>,
-    /// The Annex B `var`s the script's declarations didn't make
-    /// (`intrinsics::annex_b_start`): a register, in a script whose
-    /// functions in blocks set globals (see `Gen::stmt`).
+    /// Per-declaration skip record (`intrinsics::annex_b_start`): a register,
+    /// in a script or global eval whose functions in blocks set globals.
     annex_b_skipped: Option<u8>,
+    /// Map from function index in `Program::functions` to its source-order
+    /// declaration slot in `annex_b_skipped`.
+    annex_b_slots: HashMap<usize, u32>,
     /// The statement that has cleared the completion value (so its own
     /// match arm doesn't again; nested ones do, each completing as
     /// `undefined` unless something in it says otherwise).
@@ -3058,6 +3107,7 @@ impl<'a> Gen<'a> {
             eval,
             completion: None,
             annex_b_skipped: None,
+            annex_b_slots: HashMap::default(),
             cleared: std::ptr::null(),
             depth: 0,
             fresh: Vec::new(),
@@ -3340,19 +3390,71 @@ impl<'a> Gen<'a> {
         self.entering = true;
         self.enter_scope(&self.f.body, self.f.pos)?;
         self.entering = false;
+        let global_decl = self.index == 0
+            && !self.f.module
+            && !self.p.eval_locals
+            && (!self.p.direct_eval || (self.p.eval_global && !self.f.strict));
+        let configurable = u8::from(!self.p.script);
         let mut fns = Vec::new();
         self.f.body.iter().for_each(|s| hoisted_vars(self.p, s, &mut fns));
+        if global_decl {
+            // Keep only the last declaration of each top-level function name,
+            // preserving the relative order of surviving declarations
+            // (ECMA-262 §16.1.7 step 5.c / §19.2.1.3 step 5.c).
+            let mut seen = HashSet::default();
+            let mut dedup = Vec::new();
+            for &i in fns.iter().rev() {
+                let name = original(self.p.functions[i].name.as_deref().unwrap());
+                if seen.insert(name) {
+                    dedup.push(i);
+                }
+            }
+            dedup.reverse();
+            fns = dedup;
+        }
+        let plain_global_decls = if global_decl { declarations_with(self.p, 0, false) } else { Vec::new() };
+        if self.index == 0 {
+            // Capture per-declaration Annex B skip flags (computed during
+            // declaration instantiation before lexical bindings are installed
+            // on exotic globals, or from ordinary global state otherwise).
+            let global_annex_b = !self.p.direct_eval || self.p.eval_global;
+            let annex_b_fns: Vec<(usize, &str)> = if global_annex_b {
+                self.p
+                    .functions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.annex_b && f.parent == Some(0))
+                    .map(|(i, f)| (i, original(f.name.as_deref().unwrap())))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !annex_b_fns.is_empty() {
+                for (slot, &(fn_idx, _)) in annex_b_fns.iter().enumerate() {
+                    self.annex_b_slots.insert(fn_idx, slot as u32);
+                }
+                let decls_str = annex_b_fns.iter().map(|&(_, n)| n).collect::<Vec<_>>().join(" ");
+                let r = self.alloc(self.f.pos)?;
+                self.string(&decls_str);
+                self.star(r);
+                self.intrinsic("annex_b_start", r, 1);
+                self.star(r);
+                self.annex_b_skipped = Some(r);
+            }
+        }
         // (Sloppy direct `eval` code's in its caller's variable scope
         // itself, `%e2` or the global object, not the binding its chain
         // finds first, a catch parameter's by the name (EvalDeclaration-
         // Instantiation step 17: varEnv.SetMutableBinding, or
         // CreateGlobalFunctionBinding).)
         let var_env = self.index == 0 && self.p.direct_eval && !self.f.strict && !self.p.eval_locals;
+        let mut global_fn_names: HashSet<&str> = HashSet::default();
         for i in fns {
             let name = self.p.functions[i].name.as_deref().unwrap();
-            if var_env && self.p.eval_global {
+            if global_decl {
+                global_fn_names.insert(original(name));
                 self.closure(i);
-                self.global(Op::StaGlobal, name);
+                self.global_flag(Op::CreateGlobalFunctionBinding, name, configurable);
             } else if var_env {
                 let mark = self.temp;
                 let env = self.alloc(self.f.pos)?;
@@ -3368,36 +3470,15 @@ impl<'a> Gen<'a> {
         }
         let body = &self.f.body;
         if self.index == 0 {
-            // `var x;` makes a global that reads as undefined.
-            // Declared before the script runs, `undefined` unless a global
-            // of that name exists (`var performance = performance || {}`).
-            // (Strict `eval` code's are its own: registers, `undefined`.)
-            let vars = self.script_vars();
-            // (Annex B's alone: not if a block-scoped binding stopped it,
-            // see `Module::annex_b`. A `var`'s, whose binding exists, never
-            // a store that fails, of a read-only global's (`var NaN;`):
-            // CreateGlobalVarBinding leaves an existing one as it is,
-            // ES2026 9.1.1.4.17.)
-            for name in vars.into_iter().filter(|_| !self.p.direct_eval && !self.p.eval_locals) {
-                self.global(Op::InitGlobalAnnexB, name);
-            }
-            // (Which Annex B `var`s the declarations didn't make, for the
-            // functions' stores to know: see `intrinsics::annex_b_start`.)
-            let global_annex_b = !self.p.direct_eval || self.p.eval_global;
-            let mut names: Vec<&str> = Vec::new();
-            for f in self.p.functions.iter().filter(|f| global_annex_b && f.annex_b && f.parent == Some(0)) {
-                let n = original(f.name.as_deref().unwrap());
-                if !names.contains(&n) {
-                    names.push(n);
+            // CreateGlobalVarBinding (ES2026 §9.1.1.4.17) for declared
+            // non-function global `var`s, emitted in declaration order AFTER
+            // global function bindings.
+            if global_decl {
+                for name in &plain_global_decls {
+                    if !self.p.lexicals.contains_key(*name) && !global_fn_names.contains(original(name)) {
+                        self.global_flag(Op::CreateGlobalVarBinding, name, configurable);
+                    }
                 }
-            }
-            if !names.is_empty() {
-                let r = self.alloc(self.f.pos)?;
-                self.string(&names.join(" "));
-                self.star(r);
-                self.intrinsic("annex_b_start", r, 1);
-                self.star(r);
-                self.annex_b_skipped = Some(r);
             }
             if self.eval {
                 // `eval`'s result is the script's completion value: each
@@ -3519,90 +3600,6 @@ impl<'a> Gen<'a> {
             length: if self.index == 0 { 0 } else { self.f.length as u32 },
             text: None,
         })
-    }
-
-    /// The script's `var`s to declare before it runs: those without an
-    /// initializer, or whose initializer reads them; not those assigned
-    /// first, whose first store then sets the global's field type (an int,
-    /// not `undefined`: 53, 80), nor function declarations.
-    fn script_vars(&self) -> Vec<&'a str> {
-        fn walk<'a>(s: &'a Stmt, init: &mut Vec<&'a str>, bare: &mut Vec<&'a str>, p: &'a Program<'a>) {
-            // An initializer reading its own variable (`var p = p || {}`)
-            // reads it declared, before it's assigned.
-            let mut decl = |ds: &'a [(Name, Option<Expr>)]| {
-                for (n, e) in ds.iter().filter(|(n, _)| !n.is_empty()) {
-                    let reads_itself = e.as_ref().is_some_and(|e| {
-                        let mut refs = Vec::new();
-                        expr_refs(e, &mut refs);
-                        refs.contains(&&**n)
-                    });
-                    if e.is_some() && !reads_itself { &mut *init } else { &mut *bare }.push(n);
-                }
-            };
-            match &s.kind {
-                StmtKind::Var(ds) => decl(ds),
-                StmtKind::For { init: Some(ForInit::Var(ds)), body, .. } => {
-                    decl(ds);
-                    walk(body, init, bare, p);
-                }
-                StmtKind::ForOf { kind, target, body, pattern, .. } => {
-                    if *kind == 1
-                        && let ExprKind::Ident(name) = &target.kind
-                    {
-                        init.push(name);
-                    }
-                    if *kind == 1
-                        && let Some(pat) = pattern
-                    {
-                        let mut ns = Vec::new();
-                        pat.names(&mut ns);
-                        init.extend(ns.iter().filter_map(|n| pattern_name(pat, n)));
-                    }
-                    walk(body, init, bare, p);
-                }
-                StmtKind::ForIn { var, name, body, .. } => {
-                    if *var {
-                        init.push(name);
-                    }
-                    walk(body, init, bare, p);
-                }
-                // (A function declaration's global exists from the start:
-                // hoisted, or Annex B's in a block, `undefined` until then.)
-                StmtKind::Function(i) => {
-                    let f = &p.functions[*i];
-                    if f.binding.is_none() || f.annex_b {
-                        bare.push(f.name.as_deref().unwrap())
-                    }
-                }
-                StmtKind::If(_, a, b) => {
-                    walk(a, init, bare, p);
-                    if let Some(b) = b {
-                        walk(b, init, bare, p);
-                    }
-                }
-                StmtKind::For { body, .. }
-                | StmtKind::While(_, body)
-                | StmtKind::DoWhile(body, _)
-                | StmtKind::With(_, _, body)
-                | StmtKind::Labeled(_, body) => walk(body, init, bare, p),
-                StmtKind::Block(b) => b.iter().for_each(|s| walk(s, init, bare, p)),
-                StmtKind::Switch(_, cases) => cases.iter().flat_map(|(_, b)| b).for_each(|s| walk(s, init, bare, p)),
-                StmtKind::Try(b, c, f) => try_blocks(b, c, f).for_each(|s| walk(s, init, bare, p)),
-                _ => {}
-            }
-        }
-        let (mut init, mut bare) = (Vec::new(), Vec::new());
-        self.f.body.iter().for_each(|s| walk(s, &mut init, &mut bare, self.p));
-        let mut fns = Vec::new();
-        self.f.body.iter().for_each(|s| hoisted(s, &mut fns));
-        let fns: Vec<&str> = fns.iter().map(|&i| self.p.functions[i].name.as_deref().unwrap()).collect();
-        let mut out: Vec<&str> = Vec::new();
-        for n in bare {
-            if !init.contains(&n) && !fns.contains(&n) && !out.contains(&n) {
-                out.push(n);
-            }
-        }
-        out
     }
 
     // ---- Emission ----
@@ -3741,6 +3738,16 @@ impl<'a> Gen<'a> {
         // `global_lexical`.)
         let ic = self.ic(op.name(), original(name));
         self.emit(op, &[ic]);
+    }
+
+    fn global_flag(&mut self, op: Op, name: &str, flag: u8) {
+        let ic = self.ic(op.name(), original(name));
+        self.emit(op, &[ic, Arg::Count(flag)]);
+    }
+
+    fn global_reg(&mut self, op: Op, reg: u8, name: &str) {
+        let ic = self.ic(op.name(), original(name));
+        self.emit(op, &[Arg::Reg(reg), ic]);
     }
 
     /// The property of a scope object that is variable `name`: a renamed
@@ -6381,6 +6388,21 @@ impl<'a> Gen<'a> {
                 self.temp = mark;
                 Ok(())
             }
+            ExprKind::Ident(n) if op.is_none() && literal(v) && self.is_global_binding(n, t.pos) => {
+                self.value(v)?;
+                self.global(Op::StaGlobalAssign, n);
+                Ok(())
+            }
+            ExprKind::Ident(n) if op.is_none() && self.is_global_binding(n, t.pos) => {
+                let mark = self.temp;
+                let res = self.alloc(pos)?;
+                self.global(Op::ResolveGlobal, n);
+                self.star(res);
+                self.value(v)?;
+                self.global_reg(Op::StaGlobalResolved, res, n);
+                self.temp = mark;
+                Ok(())
+            }
             ExprKind::Ident(n) => {
                 match (op, self.resolve(n, t.pos)?) {
                     (None, _) => self.value(v)?,
@@ -7882,11 +7904,11 @@ impl<'a> Gen<'a> {
         deep(pos)?;
         match p {
             Pattern::Name(n) => {
-                self.ldar(r);
                 if mode == 2 {
+                    self.ldar(r);
                     self.init_var(n, pos)?;
                 } else {
-                    self.store_var(n, pos)?;
+                    self.store_resolved_var(n, r, pos)?;
                 }
             }
             Pattern::Target(t) => match &t.kind {
@@ -8069,12 +8091,7 @@ impl<'a> Gen<'a> {
                             // reference, for a rest's list that converts it
                             // again; a literal's is one. Else the get's
                             // conversion is as soon, and costs no call.)
-                            let shows = keys.is_some()
-                                || match p {
-                                    Pattern::Target(_) => true,
-                                    Pattern::Name(n) => mode != 2 && self.in_with(n),
-                                    _ => false,
-                                };
+                            let shows = keys.is_some() || self.has_pattern_ref(p, mode, pos);
                             if shows && !matches!(e.kind, ExprKind::Str(_) | ExprKind::Num(_)) {
                                 self.intrinsic("property_key", kr, 1);
                                 self.star(kr);
@@ -8135,22 +8152,54 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
+    /// Whether `name` resolves to a global object binding (not a lexical
+    /// `let`/`const`/`class` binding).
+    fn is_global_binding(&self, name: &str, pos: Pos) -> bool {
+        !global_lexical(self.p, name) && matches!(self.resolve(name, pos), Ok(Var::Global))
+    }
+
+    /// Whether `p` in `mode` has a reference evaluated before its value
+    /// ([`Self::pattern_ref`]): a target, a `with` lookup, or a global
+    /// binding (which may invoke an exotic global's `has` trap or check
+    /// strict resolvability).
+    fn has_pattern_ref(&self, p: &Pattern, mode: u8, pos: Pos) -> bool {
+        match p {
+            Pattern::Target(_) => true,
+            Pattern::Name(n) => {
+                mode != 2 && (self.in_with(n) || self.may_be_unresolvable(n, pos) || self.is_global_binding(n, pos))
+            }
+            _ => false,
+        }
+    }
+
+    /// Store register `val` into variable `name`, emitting `StaGlobalAssign`
+    /// for a global object binding (where `val` is already evaluated so no
+    /// RHS runs between `ResolveBinding` and `PutValue`).
+    fn store_resolved_var(&mut self, name: &str, val: u8, pos: Pos) -> R<()> {
+        self.ldar(val);
+        if !self.in_with(name) && self.is_global_binding(name, pos) {
+            self.global(Op::StaGlobalAssign, name);
+            return Ok(());
+        }
+        self.store_var(name, pos)
+    }
+
     /// `v = d` if `v` is `undefined` (a pattern element's default).
     /// Whether destructuring `p` (with default `d`, in `mode`: see
     /// [`Self::destructure`]) may throw: a default not a literal, a nested
-    /// pattern, a target, an assignment to what isn't a local variable.
+    /// pattern, a target, a resolved reference (including global bindings on
+    /// exotic globals), or an assignment to what isn't a local variable.
     fn may_throw(&self, p: &Pattern, d: Option<&Expr>, mode: u8) -> bool {
-        if d.is_some_and(|e| !literal(e)) {
+        if d.is_some_and(|e| !literal(e)) || self.has_pattern_ref(p, mode, 0) {
             return true;
         }
         match p {
             Pattern::Name(n) => {
-                mode != 2 && (self.in_with(n) || self.may_be_unresolvable(n, 0))
-                    || mode == 0
-                        && !(self.locals.contains_key(&**n)
-                            && !self.in_with(n)
-                            && !self.needs_check(n, 0)
-                            && !self.p.lexicals.get(&**n).is_some_and(|l| l.constant))
+                mode == 0
+                    && !(self.locals.contains_key(&**n)
+                        && !self.in_with(n)
+                        && !self.needs_check(n, 0)
+                        && !self.p.lexicals.get(&**n).is_some_and(|l| l.constant))
             }
             _ => true,
         }
@@ -8158,10 +8207,10 @@ impl<'a> Gen<'a> {
 
     /// The reference of a pattern's element evaluated before its value,
     /// if it has one: a target's object and key ([`Self::target_ref`]), or
-    /// an identifier resolved inside `with` statements or a global checked
-    /// ([`Self::may_be_unresolvable`]), not one `mode` 2 initializes, a
-    /// block-scoped binding or a parameter: ResolveBinding
-    /// before the value's Get or IteratorStep (ECMA-262
+    /// an identifier resolved inside `with` statements or a global binding
+    /// ([`Self::may_be_unresolvable`], [`Self::is_global_binding`]), not one
+    /// `mode` 2 initializes, a block-scoped binding or a parameter:
+    /// ResolveBinding before the value's Get or IteratorStep (ECMA-262
     /// KeyedBindingInitialization, IteratorBindingInitialization's
     /// SingleNameBinding, KeyedDestructuringAssignmentEvaluation and
     /// IteratorDestructuringAssignmentEvaluation: the reference first).
@@ -8173,6 +8222,12 @@ impl<'a> Gen<'a> {
             }
             Pattern::Name(n) if mode != 2 && self.may_be_unresolvable(n, pos) => {
                 Some(TargetRef::Global(self.global_ref(n, pos)?, n.clone()))
+            }
+            Pattern::Name(n) if mode != 2 && self.is_global_binding(n, pos) => {
+                let res = self.alloc(pos)?;
+                self.global(Op::ResolveGlobal, n);
+                self.star(res);
+                Some(TargetRef::GlobalResolved(res, n.clone()))
             }
             _ => None,
         })
@@ -8262,6 +8317,10 @@ impl<'a> Gen<'a> {
             TargetRef::Super(h) => self.super_store(h, self.f.pos),
             TargetRef::With(r, n) => self.with_put(&n, r, v, self.f.pos),
             TargetRef::Global(r, n) => self.global_put(r, &n, v, self.f.pos),
+            TargetRef::GlobalResolved(res, n) => {
+                self.global_reg(Op::StaGlobalResolved, res, &n);
+                Ok(())
+            }
         }
     }
 
@@ -8784,20 +8843,29 @@ impl<'a> Gen<'a> {
                         self.store_var(f.name.as_deref().unwrap(), s.pos)?;
                     } else if self.index == 0 {
                         // (A global, unless a block-scoped binding or the
-                        // global object stopped it when the script's
-                        // declarations were made; else stored as any, a
-                        // block-scoped binding made since first.)
+                        // global object stopped this specific declaration when
+                        // the script's declarations were made; else stored as
+                        // any, a block-scoped binding made since first.)
                         let name = f.name.as_deref().unwrap();
+                        let slot = *self
+                            .annex_b_slots
+                            .get(i)
+                            .expect("Annex B declaration slot recorded where the script begins");
                         let record = self.annex_b_skipped.expect("Annex B functions recorded where the script begins");
                         let mark = self.temp;
                         let v = self.alloc(s.pos)?;
                         self.star(v);
-                        let n = self.alloc(s.pos)?;
-                        self.string(original(name));
-                        self.star(n);
+                        let idx_r = self.alloc(s.pos)?;
+                        self.lda_smi(slot as i32);
+                        self.star(idx_r);
                         let r = self.alloc(s.pos)?;
                         self.mov(record, r);
-                        self.intrinsic("annex_b_skipped", n, 2);
+                        let n_r = self.alloc(s.pos)?;
+                        self.string(original(name));
+                        self.star(n_r);
+                        let v_r = self.alloc(s.pos)?;
+                        self.mov(v, v_r);
+                        self.intrinsic("annex_b_skipped", idx_r, 4);
                         self.jump_if(Jmp::True, end);
                         self.ldar(v);
                         self.temp = mark;
@@ -9220,8 +9288,7 @@ impl<'a> Gen<'a> {
                 self.init_var(n, pos)?;
             }
             (_, ExprKind::Ident(n)) => {
-                self.ldar(v);
-                self.store_var(n, pos)?;
+                self.store_resolved_var(n, v, pos)?;
             }
             (_, ExprKind::Member(o, name)) => {
                 let ro = self.reg(o, &[])?;
@@ -9344,16 +9411,12 @@ impl<'a> Gen<'a> {
         self.ldar(o);
         self.emit(Op::ForInHas, &[Arg::Reg(k)]);
         self.jump_if(Jmp::False, cont);
-        self.ldar(k);
         if fresh {
-            let t = self.alloc(pos)?;
-            self.star(t);
             self.fresh_binding(name, false, pos)?;
-            self.ldar(t);
+            self.ldar(k);
             self.init_var(name, pos)?;
-            self.temp -= 1;
         } else {
-            self.store_var(name, pos)?;
+            self.store_resolved_var(name, k, pos)?;
         }
         self.targets.push(Target { labels, brk, cont: Some(cont), breakable: true, inner_try: None });
         self.stmt(body)?;
@@ -9412,6 +9475,19 @@ impl<'a> Gen<'a> {
                     let val = self.alloc(e.pos)?;
                     self.star(val);
                     self.global_put(r, name, val, e.pos)?;
+                    self.temp = mark;
+                }
+                Some(e) if literal(e) && self.is_global_binding(name, e.pos) => {
+                    self.value(e)?;
+                    self.global(Op::StaGlobalAssign, name);
+                }
+                Some(e) if self.is_global_binding(name, e.pos) => {
+                    let mark = self.temp;
+                    let res = self.alloc(e.pos)?;
+                    self.global(Op::ResolveGlobal, name);
+                    self.star(res);
+                    self.value(e)?;
+                    self.global_reg(Op::StaGlobalResolved, res, name);
                     self.temp = mark;
                 }
                 Some(e) => {

@@ -12,9 +12,9 @@
 
 script                          ; r1 temporary, r2 unused argument window
         CreateClosure Counter
-        StaGlobal Counter
+        CreateGlobalFunctionBinding Counter, 0
         CreateClosure main
-        StaGlobal main
+        CreateGlobalFunctionBinding main, 0
         LdaGlobal Counter
         Star r1
         GetNamed r1, prototype

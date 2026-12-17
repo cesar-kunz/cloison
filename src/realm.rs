@@ -365,6 +365,38 @@ pub(crate) fn own_pending_error(vm: &mut Vm) {
 
 /// A new realm, with its intrinsics: its number.
 pub(crate) fn create(vm: &mut Vm) -> u32 {
+    create_with(vm, None)
+}
+
+/// A new realm whose global object is a `Class::Host` instance of `class`
+/// carrying `data`: its number. If `class` uses `ProtoPolicy::FromRealm`
+/// (and has no dynamic `get_prototype` trap), the callback runs inside the
+/// newly initialized realm to compute the global's prototype and errors
+/// are propagated (the initialized realm slot is retained in case host
+/// code persisted objects or functions from it before failing).
+pub(crate) fn create_with_host_global(
+    vm: &mut Vm,
+    class: std::rc::Rc<crate::cx::HostClassInner>,
+    data: std::rc::Rc<dyn std::any::Any>,
+) -> crate::vm::Result<u32> {
+    let from_realm = if class.traps.get_prototype.is_none()
+        && let crate::cx::ProtoPolicy::FromRealm(f) = class.proto
+    {
+        Some(f)
+    } else {
+        None
+    };
+    let r = create_with(vm, Some((class, data)));
+    if let Some(f) = from_realm {
+        run_in(vm, r, |vm| vm.host_set_global_proto_from_realm(f))?;
+    }
+    Ok(r)
+}
+
+fn create_with(
+    vm: &mut Vm,
+    host_global: Option<(std::rc::Rc<crate::cx::HostClassInner>, std::rc::Rc<dyn std::any::Any>)>,
+) -> u32 {
     if vm.realms.is_empty() {
         // The first realm's slot (blank while it is current). Code compiled
         // when this was the only realm may have taken that for granted
@@ -384,7 +416,7 @@ pub(crate) fn create(vm: &mut Vm) -> u32 {
     // (What the realms share, which installing would make anew.)
     let kept = (vm.proxy_codes, vm.to_primitive_defined, vm.has_instance_defined);
     let old = enter(vm, r);
-    vm.init_realm();
+    vm.init_realm_with(host_global);
     enter(vm, old);
     (vm.proxy_codes, vm.to_primitive_defined, vm.has_instance_defined) = kept;
     r

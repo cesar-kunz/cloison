@@ -119,7 +119,12 @@ pub(crate) fn same_value(a: Value, b: Value) -> bool {
 
 /// Whether `v` is callable.
 pub(crate) fn is_callable(v: Value) -> bool {
-    v.is_cell() && matches!(Obj::of(v).class(), Class::Function | Class::Native)
+    if !v.is_cell() {
+        return false;
+    }
+    let o = Obj::of(v);
+    matches!(o.class(), Class::Function | Class::Native)
+        || (o.class() == Class::Host && crate::host_exotic::is_callable_host(o))
 }
 
 /// Whether native function object `o` (of class `Native`) has the
@@ -141,7 +146,7 @@ pub(crate) fn is_object(v: Value) -> bool {
 }
 
 /// The canonical array index `name` is, if any.
-fn index_of_name(name: &str) -> Option<u32> {
+pub(crate) fn index_of_name(name: &str) -> Option<u32> {
     let i = name.parse::<u32>().ok()?;
     (i != u32::MAX && i.to_string() == name).then_some(i)
 }
@@ -164,12 +169,13 @@ impl Vm {
         // (With no store's fast path for good: elements typed `Any`, so
         // no store generalizes them, which would give the shape an
         // `elems_code` of a type again, as `elements_transition` does.)
-        if s.unique && same_attrs && (!no_elements || s.elems_code == NO_ELEMENTS && s.elems == FieldType::Any) {
+        if s.unique && same_attrs && (!no_elements || s.elems_code.get() == NO_ELEMENTS && s.elems == FieldType::Any) {
             return;
         }
         let is_proto = o.flags() & crate::object::PROTOTYPE != 0;
         let relied = is_proto && !drop_code && self.prototype_relied(o);
         self.shape_left(s);
+        let exotic = s.exotic.get();
         let u = Shape {
             class: s.class,
             proto: s.proto,
@@ -179,7 +185,7 @@ impl Vm {
                 _ => s.slots.clone(),
             },
             elems: if no_elements { FieldType::Any } else { s.elems },
-            elems_code: if no_elements { NO_ELEMENTS } else { s.elems_code },
+            elems_code: Cell::new(if no_elements || exotic != 0 { NO_ELEMENTS } else { s.elems_code.get() }),
             family: std::ptr::null(),
             push: Cell::new(std::ptr::null_mut()),
             unique: true,
@@ -198,6 +204,7 @@ impl Vm {
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
             from_delete: false,
+            exotic: Cell::new(exotic),
         };
         crate::object::set_shape(o.ptr(), self.add_shape(u));
         if !is_proto {
@@ -250,7 +257,7 @@ impl Vm {
                         _ => s.slots.clone(),
                     },
                     elems: FieldType::Any,
-                    elems_code: NO_ELEMENTS,
+                    elems_code: Cell::new(NO_ELEMENTS),
                     family: std::ptr::null(),
                     push: Cell::new(std::ptr::null_mut()),
                     unique: false,
@@ -269,6 +276,7 @@ impl Vm {
                     proto_lineage: Cell::new(false),
                     ext_store_relied: Cell::new(false),
                     from_delete: false,
+                    exotic: Cell::new(s.exotic.get()),
                 });
                 self.add_transition(s, FIXED_KEY, level, t);
                 t
@@ -293,7 +301,7 @@ impl Vm {
             capacity: Cell::new(s.capacity.get()),
             slots: s.slots.clone(),
             elems: FieldType::Any,
-            elems_code: NO_ELEMENTS,
+            elems_code: Cell::new(NO_ELEMENTS),
             family: std::ptr::null(),
             push: Cell::new(std::ptr::null_mut()),
             unique: false,
@@ -312,6 +320,7 @@ impl Vm {
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
             from_delete: false,
+            exotic: Cell::new(s.exotic.get()),
         })
     }
 
@@ -359,13 +368,14 @@ impl Vm {
         let is_proto = o.flags() & crate::object::PROTOTYPE != 0;
         let relied = is_proto && self.prototype_relied(o);
         self.shape_left(s);
+        let exotic = s.exotic.get();
         let u = Shape {
             class: s.class,
             proto: s.proto,
             capacity: Cell::new(s.capacity.get()),
             slots: s.slots.clone(),
             elems,
-            elems_code: elems.encode(),
+            elems_code: Cell::new(if exotic != 0 { NO_ELEMENTS } else { elems.encode() }),
             family: std::ptr::null(),
             push: Cell::new(std::ptr::null_mut()),
             unique: true,
@@ -384,6 +394,7 @@ impl Vm {
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
             from_delete: false,
+            exotic: Cell::new(exotic),
         };
         crate::object::set_shape(o.ptr(), self.add_shape(u));
         if is_proto {
@@ -850,6 +861,9 @@ impl Vm {
     /// `Object.defineProperty`: whether it could be (ValidateAndApply-
     /// PropertyDescriptor; a `RangeError` for an array's bad `length`).
     pub(crate) fn define_own_property(&mut self, o: Obj, key: Key, d: &Desc) -> Result<bool> {
+        if crate::host_exotic::is_host_exotic(o) {
+            return crate::host_exotic::define_own_property(self, o, key, d);
+        }
         if self.proxies_exist && crate::proxy::is_proxy(self, o) {
             // (The proxy, and the values its checks read after the trap,
             // may be Rust's alone: rooted.)
@@ -858,6 +872,11 @@ impl Vm {
             let _held = sc.roots([object_value(o.ptr()), v, g, s]);
             return crate::proxy::proxy_define(self, o, key, d);
         }
+        self.define_own_property_ordinary(o, key, d)
+    }
+
+    /// Ordinary `[[DefineOwnProperty]]`, bypassing proxy and host traps.
+    pub(crate) fn define_own_property_ordinary(&mut self, o: Obj, key: Key, d: &Desc) -> Result<bool> {
         // A mapped `arguments` element: its parameter set too, and unmapped
         // by an accessor or a non-writable value.
         if let Key::Index(i) = key
@@ -1297,7 +1316,7 @@ impl Vm {
                     return true;
                 }
                 if o.shape().live().lookup(a).is_none() {
-                    if o == self.global_obj() {
+                    if o == self.global_obj() && !crate::host_exotic::is_host_exotic(o) {
                         return self.delete_global(a);
                     }
                     if matches!(class, Class::Function | Class::Native) {
@@ -1358,6 +1377,16 @@ impl Vm {
             }
             let is_proto = o.flags() & crate::object::PROTOTYPE != 0;
             let relied = is_proto && self.prototype_relied(o);
+            let old_exotic = s.exotic.get();
+            let own_exotic = old_exotic & crate::object::SHAPE_HOST_OWN;
+            let proto_exotic = if proto.is_cell()
+                && Obj::of(proto).shape().live().exotic.get() & crate::object::SHAPE_EXOTIC_MOP != 0
+            {
+                crate::object::SHAPE_EXOTIC_PROTO
+            } else {
+                0
+            };
+            let new_exotic = own_exotic | proto_exotic;
             self.shape_left(s);
             let u = Shape {
                 class: s.class,
@@ -1365,7 +1394,11 @@ impl Vm {
                 capacity: Cell::new(s.capacity.get()),
                 slots: s.slots.clone(),
                 elems: s.elems,
-                elems_code: s.elems_code,
+                elems_code: Cell::new(if new_exotic & crate::object::SHAPE_EXOTIC_MOP != 0 {
+                    NO_ELEMENTS
+                } else {
+                    s.elems_code.get()
+                }),
                 family: std::ptr::null(),
                 push: Cell::new(std::ptr::null_mut()),
                 unique: true,
@@ -1384,6 +1417,7 @@ impl Vm {
                 proto_lineage: Cell::new(false),
                 ext_store_relied: Cell::new(false),
                 from_delete: false,
+                exotic: Cell::new(new_exotic),
             };
             crate::object::set_shape(o.ptr(), self.add_shape(u));
             // Lookups through `o` find others now: if it is a prototype,
@@ -1396,7 +1430,13 @@ impl Vm {
             // prototype: dropping every compiled function for each made
             // them recompile till out of compilations.)
             if is_proto {
-                self.prototype_reshaped(relied);
+                if new_exotic & crate::object::SHAPE_EXOTIC_MOP != 0
+                    && old_exotic & crate::object::SHAPE_EXOTIC_MOP == 0
+                {
+                    self.propagate_exotic_proto(o);
+                } else {
+                    self.prototype_reshaped(relied);
+                }
             }
             true
         }
@@ -1562,7 +1602,7 @@ impl Vm {
     /// where the store couldn't happen): the spec's `Set` with `Throw`
     /// true, as the builtins use it.
     pub(crate) fn put_key(&mut self, o: Value, key: Key, v: Value) -> Result<()> {
-        if is_object(o) && crate::proxy::chain_has_proxy(self, Obj::of(o)) {
+        if is_object(o) && crate::host_exotic::chain_has_exotic(self, Obj::of(o)) {
             if !crate::proxy::generic_set(self, o, key, v, o)? {
                 let k = self.shown_key(key);
                 return Err(Error::type_error(format!("Cannot assign to property '{k}' of object")));
@@ -1889,8 +1929,8 @@ fn keys_array(vm: &mut Vm, o: Obj, all: bool) -> Result<Fresh<'_>> {
 }
 
 fn keys_array_raw(vm: &mut Vm, o: Obj, all: bool) -> Result<Value> {
-    // (A proxy's through its traps.)
-    if vm.proxies_exist && crate::proxy::is_proxy(vm, o) {
+    // (A proxy's or exotic host object's through its traps.)
+    if crate::host_exotic::is_exotic(vm, o) {
         let keys = if all {
             let ks = crate::proxy::own_keys(vm, o)?;
             ks.into_iter().filter(|k| !matches!(k, Key::Name(a) if crate::symbol::is_symbol_atom(vm, *a))).collect()
@@ -1982,7 +2022,7 @@ fn object_seal(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     // (A typed array's elements can't be made non-configurable, and one
     // whose length may change not non-extensible: SetIntegrityLevel's
     // steps, which fail there.)
-    if is_object(o) && (crate::proxy::is_proxy(vm, Obj::of(o)) || Obj::of(o).class() == Class::TypedArray) {
+    if is_object(o) && (crate::host_exotic::is_exotic(vm, Obj::of(o)) || Obj::of(o).class() == Class::TypedArray) {
         integrity(vm, Obj::of(o), false)?;
         return Ok(o);
     }
@@ -1995,7 +2035,7 @@ fn object_seal(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 fn object_freeze(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let o = arg(&a, 0);
     // (A typed array: as `object_seal`.)
-    if is_object(o) && (crate::proxy::is_proxy(vm, Obj::of(o)) || Obj::of(o).class() == Class::TypedArray) {
+    if is_object(o) && (crate::host_exotic::is_exotic(vm, Obj::of(o)) || Obj::of(o).class() == Class::TypedArray) {
         integrity(vm, Obj::of(o), true)?;
         return Ok(o);
     }
@@ -2007,7 +2047,7 @@ fn object_freeze(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 
 fn object_is_sealed(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let o = arg(&a, 0);
-    if is_object(o) && crate::proxy::is_proxy(vm, Obj::of(o)) {
+    if is_object(o) && crate::host_exotic::is_exotic(vm, Obj::of(o)) {
         return test_integrity(vm, Obj::of(o), false).map(Value::from_bool);
     }
     Ok(Value::from_bool(!is_object(o) || vm.is_sealed(Obj::of(o), false)))
@@ -2015,7 +2055,7 @@ fn object_is_sealed(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 
 fn object_is_frozen(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let o = arg(&a, 0);
-    if is_object(o) && crate::proxy::is_proxy(vm, Obj::of(o)) {
+    if is_object(o) && crate::host_exotic::is_exotic(vm, Obj::of(o)) {
         return test_integrity(vm, Obj::of(o), true).map(Value::from_bool);
     }
     Ok(Value::from_bool(!is_object(o) || vm.is_sealed(Obj::of(o), true)))
@@ -2303,7 +2343,7 @@ fn object_has_own_property(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Valu
     let key = vm.to_key(arg(&a, 0))?;
     // take: given at once to the next call.
     let o = vm.to_obj_b(this)?.take();
-    if vm.proxies_exist {
+    if crate::host_exotic::is_exotic(vm, o) {
         return Ok(Value::from_bool(crate::proxy::get_own_property(vm, o, key)?.is_some()));
     }
     Ok(Value::from_bool(vm.own_property(o, key).is_some()))
@@ -2316,8 +2356,13 @@ fn integrity(vm: &mut Vm, o: Obj, frozen: bool) -> Result<()> {
     }
     for key in crate::proxy::own_keys(vm, o)? {
         let mut d = Desc { configurable: Some(false), ..Desc::default() };
-        if frozen && crate::proxy::get_own_property(vm, o, key)?.is_some_and(|c| c.is_data()) {
-            d.writable = Some(false);
+        if frozen {
+            let Some(current) = crate::proxy::get_own_property(vm, o, key)? else {
+                continue;
+            };
+            if current.is_data() {
+                d.writable = Some(false);
+            }
         }
         if !crate::proxy::define_property(vm, o, key, &d)? {
             return Err(Error::type_error("Cannot redefine property"));

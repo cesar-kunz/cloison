@@ -6,9 +6,9 @@
 
 script                          ; r1 callee, r2 argument
         CreateClosure f
-        StaGlobal f
+        CreateGlobalFunctionBinding f, 0
         CreateClosure g
-        StaGlobal g
+        CreateGlobalFunctionBinding g, 0
         LdaGlobal f
         Star r1
         LdaSmi 27

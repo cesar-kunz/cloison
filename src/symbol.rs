@@ -249,7 +249,7 @@ fn get_own_property_symbols(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value>
     // (A primitive's new wrapper, held across a proxy's traps: rooted.)
     let s = Scope::new(vm);
     let o = Obj::of(vm.to_object_b(arg(&a, 0))?.root(&s).v());
-    let keys: Vec<Value> = if vm.proxies_exist && crate::proxy::is_proxy(vm, o) {
+    let keys: Vec<Value> = if crate::host_exotic::is_exotic(vm, o) {
         let ks = crate::proxy::own_keys(vm, o)?;
         ks.into_iter()
             .filter_map(|k| match k {
@@ -1095,7 +1095,7 @@ fn protector_again(vm: &mut Vm) -> u8 {
     for start in [vm.array_prototype, vm.string_prototype, mp.ptr(), sp.ptr(), tap].into_iter().chain(iterators) {
         let mut o = start;
         while !o.is_null() {
-            proxied |= crate::proxy::is_proxy(vm, unsafe { Obj::from_ptr(o) });
+            proxied |= crate::host_exotic::is_exotic(vm, unsafe { Obj::from_ptr(o) });
             vm.make_prototype(unsafe { Obj::from_ptr(o) });
             let p = unsafe { Obj::from_ptr(o) }.shape().live().proto;
             o = if p.is_cell() { as_object(p) } else { std::ptr::null_mut() };

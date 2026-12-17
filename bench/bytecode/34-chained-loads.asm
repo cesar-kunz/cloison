@@ -17,13 +17,13 @@
 
 script                          ; r1 callee
         CreateClosure S
-        StaGlobal S
+        CreateGlobalFunctionBinding S, 0
         CreateClosure V
-        StaGlobal V
+        CreateGlobalFunctionBinding V, 0
         CreateClosure C
-        StaGlobal C
+        CreateGlobalFunctionBinding C, 0
         CreateClosure main
-        StaGlobal main
+        CreateGlobalFunctionBinding main, 0
         LdaGlobal main
         Star r1
         CallUndefined r1, r2, 0

@@ -1001,7 +1001,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn get_from_b(&mut self, o: Obj, key: Key, receiver: Value) -> Result<Fresh<'_>> {
         let ov = object_value(o.ptr());
-        if crate::proxy::chain_has_proxy(self, o) {
+        if crate::host_exotic::chain_has_exotic(self, o) {
             crate::proxy::generic_get(self, ov, key, receiver)
         } else {
             crate::intrinsics::get_from(self, ov, key, receiver)

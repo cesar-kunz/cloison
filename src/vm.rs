@@ -1102,9 +1102,19 @@ pub(crate) struct EvalCode {
     /// Its `var`s and functions (sloppy code's): a direct one's made in
     /// the caller's scope object at each run, as `Module::declared`.
     pub(crate) declared: std::rc::Rc<[Atom]>,
+    /// Non-Annex-B `var` and top-level function occurrences in source order
+    /// (as `Module::plain_declared`), for exotic global validation in direct
+    /// `eval`.
+    pub(crate) plain_declared: std::rc::Rc<[Atom]>,
+    /// Deduplicated top-level function declarations (as `Module::function_names`),
+    /// for exotic global validation in direct `eval`.
+    pub(crate) function_names: std::rc::Rc<[Atom]>,
     /// Which of those only Annex B's functions in blocks declare (see
     /// `Module::annex_b`).
     pub(crate) annex_b: std::rc::Rc<[Atom]>,
+    /// Top-level Annex B block-function declarations in exact source order
+    /// (as `Module::annex_b_decls`), for exotic global direct `eval`.
+    pub(crate) annex_b_decls: std::rc::Rc<[Atom]>,
     /// A global one's declarations (`Module::declared`, `function_names`;
     /// no functions): made globals at each run (see
     /// `Vm::global_declarations`).
@@ -1335,7 +1345,7 @@ pub struct Vm {
     // gc: rust (a field cell, held for good)
     dictionary_cell: *const FieldCell,
     // gc: pinned address_keyed_cells; pruned sweep_shapes
-    roots: HashMap<(Class, u64, u32), *const Shape>,
+    roots: HashMap<(Class, u8, u64, u32), *const Shape>,
     /// The transitions of shapes with [`WIDE_TRANSITIONS`] or more, by
     /// shape, property and attributes, as their `transitions` lists them
     /// (see `Vm::find_transition`): an object given each of many names
@@ -1369,6 +1379,10 @@ pub struct Vm {
     /// what it calls back: `run_js`), so a callback's own names aren't.
     // gc: kept prune_atoms
     pub(crate) held_atoms: Vec<Atom>,
+    /// Atoms rooted by open [`crate::handles::HandleScope`]s (truncated on
+    /// scope drop, matching `Vm::handles` LIFO nesting).
+    // gc: kept prune_atoms
+    pub(crate) handle_atoms: Vec<Atom>,
     pub(crate) holding: bool,
     /// Whether an execution of JavaScript is running: a run of the host's,
     /// or a call the runtime or the host makes into JavaScript from a
@@ -2021,6 +2035,10 @@ pub struct Vm {
     /// can't be deleted.
     // gc: kept prune_atoms
     pub(crate) script_declared: crate::jit::HashSet<Atom>,
+    /// Per-invocation stack of skipped Annex B declaration slot indices
+    /// computed during exotic-global declaration instantiation (`None` for
+    /// ordinary globals).
+    pub(crate) exotic_annex_b_skipped: Vec<Option<Vec<u32>>>,
     /// Bound functions' templates, once made: one that calls only, one
     /// that constructs too (see `builtins::function_bind`).
     // gc: realm
@@ -2236,6 +2254,13 @@ pub struct Vm {
     /// `ShadowRealm.prototype`, … (see `shadow::Root`).
     // gc: realm
     pub(crate) shadow_roots: Vec<Obj>,
+    /// Active `(host_data_addr, key)` pairs currently inside a host
+    /// `resolve` hook, to prevent reentrant recursion.
+    // gc: rust (`Box<HostData>` addresses and held `Key`s: no GC cell addresses)
+    pub(crate) resolving: Vec<(usize, Key)>,
+    /// Active `host_data_addr`s currently inside a host `enumerate` hook.
+    // gc: rust (`Box<HostData>` addresses: no GC cell addresses)
+    pub(crate) enumerating: Vec<usize>,
 }
 
 // See `Vm`'s "Threads" for why neither is `Send` or `Sync`.
@@ -2312,6 +2337,7 @@ impl Vm {
             atom_strings: Vec::new(),
             atoms_free: Vec::new(),
             held_atoms: Vec::new(),
+            handle_atoms: Vec::new(),
             holding: false,
             in_js: false,
             draining_jobs: false,
@@ -2496,6 +2522,7 @@ impl Vm {
             declared: Default::default(),
             lexical_declared: Default::default(),
             script_declared: Default::default(),
+            exotic_annex_b_skipped: Vec::new(),
             regexps: HashMap::default(),
             regexp_literals: HashMap::default(),
             caps_buf: Vec::new(),
@@ -2560,6 +2587,8 @@ impl Vm {
             realms: Vec::new(),
             job_queue: std::ptr::null_mut(),
             shadow_roots: Vec::new(),
+            resolving: Vec::new(),
+            enumerating: Vec::new(),
         };
         let budget = vm.frame_budget;
         vm.set_tier_back_edges(budget);
@@ -2594,6 +2623,14 @@ impl Vm {
     /// builtins.
     #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
     pub(crate) fn init_realm(&mut self) {
+        self.init_realm_with(None);
+    }
+
+    #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
+    pub(crate) fn init_realm_with(
+        &mut self,
+        host_global: Option<(std::rc::Rc<crate::cx::HostClassInner>, std::rc::Rc<dyn std::any::Any>)>,
+    ) {
         let vm = self;
         vm.object_prototype = vm.new_object_with(Class::Plain, Value::NULL, 4).ptr();
         let op = object_value(vm.object_prototype);
@@ -2609,7 +2646,27 @@ impl Vm {
         // itself: out-of-line globals cost compiled code a load each, and
         // aren't folded as constants. (64 slots, the builtins took them
         // all: DeltaBlue +20% instructions.)
-        vm.global = vm.new_object_with(Class::Plain, op, GLOBAL_CAPACITY).ptr();
+        let global_exotic = if let Some((cls, data)) = host_global {
+            let proto = if cls.traps.get_prototype.is_some() {
+                Value::NULL
+            } else {
+                match &cls.proto {
+                    crate::cx::ProtoPolicy::ObjectPrototype => op,
+                    crate::cx::ProtoPolicy::Null => Value::NULL,
+                    crate::cx::ProtoPolicy::Fixed(g) => g.raw_value(),
+                    // Replaced by `realm::create_with_host_global` once the
+                    // realm's intrinsics exist.
+                    crate::cx::ProtoPolicy::FromRealm(_) => op,
+                }
+            };
+            let exotic = cls.shape_exotic;
+            let o = vm.alloc_host_object(proto, GLOBAL_CAPACITY, data, cls.slots, cls.finalize, Some(cls), 0);
+            vm.global = o.ptr();
+            exotic
+        } else {
+            vm.global = vm.new_object_with(Class::Plain, op, GLOBAL_CAPACITY).ptr();
+            0
+        };
         vm.global_lexicals = vm.new_object_with(Class::Plain, Value::NULL, LEXICAL_CAPACITY).ptr();
 
         let fp = object_value(vm.function_prototype);
@@ -2634,7 +2691,7 @@ impl Vm {
             vm.string_shape = vm.root_shape(Class::String, object_value(vm.string_prototype), 0);
             // No value fits a string's "elements" (its code units): element
             // stores' fast paths never take one.
-            unsafe { (*vm.string_shape.cast_mut()).elems_code = NO_ELEMENTS };
+            vm.string_shape.live().elems_code.set(NO_ELEMENTS);
         }
         let empty = vm.new_string(&[]);
         unsafe { (*vm.string_prototype).code.init(empty.to_bits() as *const Code) };
@@ -2725,6 +2782,53 @@ impl Vm {
             vm.add_property_with(unsafe { Obj::from_ptr(proto) }, a_c, object_value(c.ptr()), DONT_ENUM);
         }
         crate::builtins::install(vm);
+        // Activate exotic / resolve flags on a host global after standard
+        // intrinsics have been installed so bootstrapping does not trigger
+        // resolve or define traps.
+        if global_exotic != 0 {
+            let g = vm.global_obj();
+            let s = g.shape().live();
+            let proto_exotic = if s.proto.is_cell()
+                && Obj::of(s.proto).shape().live().exotic.get() & crate::object::SHAPE_EXOTIC_MOP != 0
+            {
+                crate::object::SHAPE_EXOTIC_PROTO
+            } else {
+                0
+            };
+            let full = global_exotic | proto_exotic;
+            let u = vm.add_shape(Shape {
+                class: s.class,
+                proto: s.proto,
+                capacity: Cell::new(s.capacity.get()),
+                slots: s.slots.clone(),
+                elems: s.elems,
+                elems_code: Cell::new(if full & crate::object::SHAPE_EXOTIC_MOP != 0 {
+                    NO_ELEMENTS
+                } else {
+                    s.elems_code.get()
+                }),
+                family: std::ptr::null(),
+                push: Cell::new(std::ptr::null_mut()),
+                unique: true,
+                fixed: false,
+                transitions: Default::default(),
+                elem_transitions: Default::default(),
+                relied: Cell::new(false),
+                left: Cell::new(false),
+                lineage_relied: Cell::new(false),
+                parent: std::ptr::null(),
+                mark: Default::default(),
+                traced: Cell::new(0),
+                pinned: Cell::new(false),
+                dictionary: false,
+                proto_relied: Cell::new(0),
+                proto_lineage: Cell::new(false),
+                ext_store_relied: Cell::new(false),
+                from_delete: false,
+                exotic: Cell::new(full),
+            });
+            crate::object::set_shape(g.ptr(), u);
+        }
     }
 
     // ---- Names ----
@@ -2848,6 +2952,15 @@ impl Vm {
         a
     }
 
+    /// Keep `a` alive in `handle_atoms` for the enclosing `HandleScope`
+    /// unless it is already permanently pinned (`PINNED_ATOM`).
+    #[inline]
+    pub(crate) fn root_handle_atom(&mut self, a: Atom) {
+        if self.atom_used.get(a.0 as usize).copied() != Some(PINNED_ATOM) {
+            self.handle_atoms.push(a);
+        }
+    }
+
     /// `a`, which a native took: kept while that native runs (see
     /// `held_atoms`).
     #[inline]
@@ -2873,6 +2986,33 @@ impl Vm {
         let r = f(self);
         self.unhold_atom(n);
         r
+    }
+
+    /// Run `f` while keeping every atom in `atoms` live across GC
+    /// (`prune_atoms`), releasing them on return or unwind without disturbing
+    /// atoms held by enclosing natives or frames.
+    pub(crate) fn holding_atoms<R>(
+        &mut self,
+        atoms: impl IntoIterator<Item = Atom>,
+        f: impl FnOnce(&mut Vm) -> R,
+    ) -> R {
+        struct Guard<'a> {
+            vm: &'a mut Vm,
+            base: usize,
+            count: usize,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                for i in (self.base..self.base + self.count).rev() {
+                    self.vm.unhold_atom(i);
+                }
+            }
+        }
+        let base = self.held_atoms.len();
+        self.held_atoms.extend(atoms);
+        let count = self.held_atoms.len() - base;
+        let guard = Guard { vm: self, base, count };
+        f(guard.vm)
     }
 
     /// Keep atom `a` till [`Vm::unhold_atom`] is given the place returned
@@ -3062,8 +3202,15 @@ impl Vm {
         for r in &self.realms {
             r.declared_atoms(&mut keep);
         }
-        self.eval_cache.values().flatten().for_each(|e| e.declared.iter().for_each(|&a| keep(a)));
+        self.eval_cache.values().flatten().for_each(|e| {
+            e.declared.iter().for_each(|&a| keep(a));
+            e.plain_declared.iter().for_each(|&a| keep(a));
+            e.function_names.iter().for_each(|&a| keep(a));
+            e.annex_b.iter().for_each(|&a| keep(a));
+            e.annex_b_decls.iter().for_each(|&a| keep(a));
+        });
         self.held_atoms.iter().for_each(|&a| keep(a));
+        self.handle_atoms.iter().for_each(|&a| keep(a));
         let mut freed = 0;
         for (i, &l) in live.iter().enumerate().skip(fixed) {
             if !l && let Some(name) = self.atoms[i].take() {
@@ -3539,7 +3686,20 @@ impl Vm {
     /// The shared root shape for `class`, `proto` and `capacity`. Marks
     /// `proto` as a prototype.
     pub(crate) fn root_shape(&mut self, class: Class, proto: Value, capacity: u32) -> *const Shape {
-        let key = (class, proto.to_bits(), capacity);
+        self.root_shape_with_exotic(class, 0, proto, capacity)
+    }
+
+    /// Like [`Vm::root_shape`], with host exotic flags `own_exotic`
+    /// (`SHAPE_HOST_*`). Non-zero `own_exotic` gets its own root shapes so
+    /// exotic and plain `Class::Host` objects never share shapes or caches.
+    pub(crate) fn root_shape_with_exotic(
+        &mut self,
+        class: Class,
+        own_exotic: u8,
+        proto: Value,
+        capacity: u32,
+    ) -> *const Shape {
+        let key = (class, own_exotic, proto.to_bits(), capacity);
         if let Some(&s) = self.roots.get(&key) {
             // (Live in a full marking under way: it may go to a cache, not
             // an object, as `CreateObject`'s.)
@@ -3549,6 +3709,13 @@ impl Vm {
         if proto.is_cell() {
             self.make_prototype(Obj::of(proto));
         }
+        let proto_exotic =
+            if proto.is_cell() && Obj::of(proto).shape().live().exotic.get() & crate::object::SHAPE_EXOTIC_MOP != 0 {
+                crate::object::SHAPE_EXOTIC_PROTO
+            } else {
+                0
+            };
+        let exotic = own_exotic | proto_exotic;
         let primitive = matches!(class, Class::BigInt | Class::Symbol);
         let s = self.add_shape(Shape {
             class,
@@ -3561,11 +3728,17 @@ impl Vm {
             elems: if primitive { FieldType::Any } else { FieldType::None },
             // (No value fits a typed array's or buffer's bytes, so stores'
             // fast paths never take them.)
-            elems_code: if primitive || matches!(class, Class::Array | Class::TypedArray) || class.no_elements() {
-                NO_ELEMENTS
-            } else {
-                0
-            },
+            elems_code: Cell::new(
+                if exotic & crate::object::SHAPE_EXOTIC_MOP != 0
+                    || primitive
+                    || matches!(class, Class::Array | Class::TypedArray)
+                    || class.no_elements()
+                {
+                    NO_ELEMENTS
+                } else {
+                    0
+                },
+            ),
             family: std::ptr::null(),
             push: Cell::new(std::ptr::null_mut()),
             unique: false,
@@ -3584,6 +3757,7 @@ impl Vm {
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
             from_delete: false,
+            exotic: Cell::new(exotic),
         });
         self.roots.insert(key, s);
         s
@@ -3595,13 +3769,19 @@ impl Vm {
         if proto.is_cell() {
             self.make_prototype(Obj::of(proto));
         }
+        let proto_exotic =
+            if proto.is_cell() && Obj::of(proto).shape().live().exotic.get() & crate::object::SHAPE_EXOTIC_MOP != 0 {
+                crate::object::SHAPE_EXOTIC_PROTO
+            } else {
+                0
+            };
         self.add_shape(Shape {
             class: Class::Plain,
             proto,
             capacity: Cell::new(capacity),
             slots: Slots::empty(),
             elems: FieldType::None,
-            elems_code: 0,
+            elems_code: Cell::new(if proto_exotic != 0 { NO_ELEMENTS } else { 0 }),
             family: std::ptr::null(),
             push: Cell::new(std::ptr::null_mut()),
             unique: false,
@@ -3620,6 +3800,7 @@ impl Vm {
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
             from_delete: false,
+            exotic: Cell::new(proto_exotic),
         })
     }
 
@@ -3660,7 +3841,7 @@ impl Vm {
             capacity: Cell::new(s.capacity.get()),
             slots,
             elems: s.elems,
-            elems_code: s.elems_code,
+            elems_code: Cell::new(s.elems_code.get()),
             family: std::ptr::null(),
             push: Cell::new(std::ptr::null_mut()),
             // (A fixed shape's successors are unique: see `Shape::fixed`.)
@@ -3683,6 +3864,7 @@ impl Vm {
                 let p = Self::lineage_parent(s);
                 !p.is_null() && p.live().from_delete
             },
+            exotic: Cell::new(s.exotic.get()),
         });
         if !s.unique {
             self.shape_left_stable(s);
@@ -3762,7 +3944,7 @@ impl Vm {
             capacity: Cell::new(s.capacity.get()),
             slots: s.slots.clone(),
             elems: s.elems,
-            elems_code: s.elems_code,
+            elems_code: Cell::new(s.elems_code.get()),
             family: std::ptr::null(),
             push: Cell::new(std::ptr::null_mut()),
             unique: true,
@@ -3784,6 +3966,7 @@ impl Vm {
                 let p = Self::lineage_parent(s);
                 !p.is_null() && p.live().from_delete
             },
+            exotic: Cell::new(s.exotic.get()),
         };
         crate::object::set_shape(o.ptr(), self.add_shape(u));
         // What compiled code assumed of `o` before must hold of it as a
@@ -3814,6 +3997,33 @@ impl Vm {
             }
             p = p.live().parent;
         }
+    }
+
+    /// Prototype `proto` just became exotic or gained an exotic prototype:
+    /// mark every live shape whose prototype chain reaches `proto` with
+    /// `SHAPE_EXOTIC_PROTO` and `NO_ELEMENTS`, and invalidate all prototype
+    /// caches and compiled code.
+    pub(crate) fn propagate_exotic_proto(&mut self, proto: Obj) {
+        let target = proto.ptr();
+        for s in &self.shapes {
+            if s.exotic.get() & crate::object::SHAPE_EXOTIC_PROTO != 0 {
+                continue;
+            }
+            let mut p = s.proto;
+            while p.is_cell() {
+                let po = Obj::of(p);
+                if po.ptr() == target {
+                    s.exotic.set(s.exotic.get() | crate::object::SHAPE_EXOTIC_PROTO);
+                    s.elems_code.set(NO_ELEMENTS);
+                    if !s.push.get().is_null() {
+                        s.with_push_cache(|c| *c = crate::object::PushCache::default());
+                    }
+                    break;
+                }
+                p = po.shape().live().proto;
+            }
+        }
+        self.prototypes_changed();
     }
 
     /// The parent of a shape made from `s`: `s`, or if it is unique (an
@@ -3920,7 +4130,11 @@ impl Vm {
     }
 
     pub(crate) fn new_object_with(&mut self, class: Class, proto: Value, capacity: u32) -> Obj {
-        let s = self.root_shape(class, proto, capacity);
+        self.new_object_with_exotic(class, 0, proto, capacity)
+    }
+
+    pub(crate) fn new_object_with_exotic(&mut self, class: Class, own_exotic: u8, proto: Value, capacity: u32) -> Obj {
+        let s = self.root_shape_with_exotic(class, own_exotic, proto, capacity);
         // SAFETY: a new cell.
         unsafe { Obj::from_ptr(self.heap.alloc_object(s.live())) }
     }
@@ -4454,13 +4668,14 @@ impl Vm {
             }
         }
         self.unique_left(s);
+        let exotic = s.exotic.get();
         let t = self.add_shape(Shape {
             class: s.class,
             proto: s.proto,
             capacity: Cell::new(s.capacity.get()),
             slots: s.slots.clone(),
             elems,
-            elems_code: elems.encode(),
+            elems_code: Cell::new(if exotic != 0 { NO_ELEMENTS } else { elems.encode() }),
             // (A unique shape's own family: no object has the one it
             // leaves, see `lineage_parent`.)
             family: if s.unique { std::ptr::null() } else { s.family },
@@ -4485,6 +4700,7 @@ impl Vm {
                 let p = Self::lineage_parent(s);
                 !p.is_null() && p.live().from_delete
             },
+            exotic: Cell::new(exotic),
         });
         if !s.unique {
             self.shape_left_stable(s);
@@ -4504,7 +4720,7 @@ impl Vm {
             if elems != s.elems {
                 let t = self.elements_transition(o.shape(), elems);
                 // For the `array_push` stencils (see `Shape::push_key`).
-                if !s.unique && s.class == crate::object::Class::Array {
+                if !s.unique && s.class == crate::object::Class::Array && s.exotic.get() == 0 {
                     if s.elems == FieldType::None {
                         s.with_push_cache(|c| {
                             c.to.rotate_right(1);
@@ -4606,6 +4822,9 @@ impl Vm {
             || o.flags() & PROTOTYPE != 0
             || o == self.global_obj()
             || o.shape().live().dictionary
+            || o.shape().live().exotic.get()
+                & (crate::object::SHAPE_HOST_TRAPS_FIRST | crate::object::SHAPE_HOST_DYN_PROTO)
+                != 0
         {
             return;
         }
@@ -4623,7 +4842,11 @@ impl Vm {
                 ..MegaStore::EMPTY
             }
         } else {
-            if old.live().unique || new.live().unique || new.live().parent != old {
+            if old.live().unique
+                || new.live().unique
+                || new.live().parent != old
+                || old.live().exotic.get() & crate::object::SHAPE_EXOTIC_MOP != 0
+            {
                 return;
             }
             let Some(slot) = new.live().lookup(name) else { return };
@@ -4677,9 +4900,11 @@ impl Vm {
         // prototype's property. No test reaches that through the stencils
         // today; the entry is left unmade for the invariant, not for a
         // failure seen.)
+        let ex = o.shape().live().exotic.get();
         if o.class() == Class::TypedArray && !self.typed_named(o, name)
             || o.shape().live().dictionary
             || self.realm_primitive(o)
+            || ex & (crate::object::SHAPE_HOST_TRAPS_FIRST | crate::object::SHAPE_HOST_DYN_PROTO) != 0
         {
             return;
         }
@@ -4688,9 +4913,13 @@ impl Vm {
             // Absent (Snap!'s, ECharts' and SiYuan's options and flags
             // tested for, 17-30 M times a run): `undefined`, while the
             // prototype epoch holds, unless a slotless property answers
-            // (a `name`), a typed array (a numeric name) or a proxy's
-            // trap (the receiver: none is on its chain, see above).
-            if name == self.a_name || self.maybe_numeric(name) || self.proxies_exist && crate::proxy::is_proxy(self, o)
+            // (a `name`), a typed array (a numeric name), an exotic or
+            // lazy-resolve host object, or a proxy's trap (the receiver:
+            // none is on its chain, see above).
+            if ex & crate::object::SHAPE_EXOTIC_MOP != 0
+                || name == self.a_name
+                || self.maybe_numeric(name)
+                || self.proxies_exist && crate::proxy::is_proxy(self, o)
             {
                 return;
             }
@@ -4705,6 +4934,9 @@ impl Vm {
             };
             return;
         };
+        if h != o && ex & (crate::object::SHAPE_HOST_RESOLVE | crate::object::SHAPE_EXOTIC_PROTO) != 0 {
+            return;
+        }
         // (Nor where a typed array before the holder answers a numeric
         // name: `get_named_miss` doesn't cache it either.)
         if name == self.a_name && self.virtual_before(o, h, name).is_some() || self.typed_holder(o, name).is_some() {
@@ -5011,7 +5243,7 @@ impl Vm {
             return None;
         }
         let o = Obj::of(v);
-        if crate::proxy::chain_has_proxy(self, o) {
+        if crate::host_exotic::chain_has_exotic(self, o) {
             return None;
         }
         let part = |vm: &mut Vm, name: Atom, missing: &str| {
@@ -5214,7 +5446,36 @@ impl Vm {
         {
             return self.get_through(p, name, obj);
         }
-        if crate::proxy::chain_has_proxy(self, o) {
+        if crate::host_exotic::chain_has_exotic(self, o) {
+            if !crate::proxy::chain_has_proxy(self, o)
+                && (o.shape().live().exotic.get()
+                    & (crate::object::SHAPE_EXOTIC_MOP & !crate::object::SHAPE_HOST_DEFINE))
+                    == crate::object::SHAPE_HOST_PROTO_FIRST
+            {
+                if let Some(t) = self.typed_holder(o, name) {
+                    return Ok(crate::typed::element_get(self, t, Key::Name(name)).unwrap_or(Value::UNDEFINED));
+                }
+                let found = self.lookup(o, name);
+                if let Some((h, _)) = found
+                    && let Some(v) = self.virtual_before(o, h, name)
+                {
+                    return Ok(v);
+                }
+                if let Some((h, slot)) = found {
+                    if self.is_accessor(h, slot) {
+                        let pair = h.field(slot);
+                        return self.call_getter(pair, obj);
+                    }
+                    return Ok(h.field(slot));
+                }
+                if name == self.a_length || name == self.a_name {
+                    let v = self.virtual_get(o, name);
+                    if !v.is_undefined() {
+                        return Ok(v);
+                    }
+                }
+                return crate::host_exotic::proto_first_get_miss(self, o, Key::Name(name), obj);
+            }
             return crate::proxy::generic_get(self, obj, Key::Name(name), obj);
         }
         if name == self.a_length && matches!(o.class(), Class::Array | Class::String) {
@@ -5645,7 +5906,7 @@ impl Vm {
 
     /// `p.[[Get]](name, receiver)`.
     fn get_through(&mut self, p: Obj, name: Atom, receiver: Value) -> Result<Value> {
-        if crate::proxy::chain_has_proxy(self, p) {
+        if crate::host_exotic::chain_has_exotic(self, p) {
             return crate::proxy::generic_get(self, object_value(p.ptr()), Key::Name(name), receiver);
         }
         let found = self.lookup(p, name);
@@ -5666,9 +5927,9 @@ impl Vm {
     }
 
     /// `p.[[Set]](name, value, receiver)` for a primitive `receiver`:
-    /// an inherited setter's call (or a proxy's trap), or nothing.
+    /// an inherited setter's call (or a proxy's / host exotic's trap), or nothing.
     fn set_through(&mut self, p: Obj, name: Atom, value: Value, receiver: Value) -> Result<()> {
-        if crate::proxy::chain_has_proxy(self, p) {
+        if crate::host_exotic::chain_has_exotic(self, p) {
             if !crate::proxy::generic_set(self, object_value(p.ptr()), Key::Name(name), value, receiver)? {
                 self.store_failed = true;
             }
@@ -5695,7 +5956,7 @@ impl Vm {
         if obj.is_number() || obj.is_bool() {
             let o =
                 unsafe { Obj::from_ptr(if obj.is_number() { self.number_prototype } else { self.boolean_prototype }) };
-            if name == self.a_length || name == self.a_name {
+            if crate::host_exotic::chain_has_exotic(self, o) || name == self.a_length || name == self.a_name {
                 return self.get_through(o, name, obj);
             }
             return match self.lookup(o, name) {
@@ -5728,7 +5989,7 @@ impl Vm {
         {
             return self.set_through(p, name, value, obj);
         }
-        if crate::proxy::chain_has_proxy(self, o) {
+        if crate::host_exotic::chain_has_exotic(self, o) {
             if !crate::proxy::generic_set(self, obj, Key::Name(name), value, obj)? {
                 self.store_failed = true;
             }
@@ -5888,8 +6149,20 @@ impl Vm {
         {
             return self.get_through(p, name, obj);
         }
-        // (Never cached through a proxy.)
-        if crate::proxy::chain_has_proxy(self, o) {
+        // (Never cached through a proxy or a TrapsFirst / DynProto / ExoticProto host object.)
+        let ex = o.shape().live().exotic.get();
+        if crate::proxy::chain_has_proxy(self, o)
+            || ex
+                & (crate::object::SHAPE_HOST_TRAPS_FIRST
+                    | crate::object::SHAPE_HOST_DYN_PROTO
+                    | crate::object::SHAPE_EXOTIC_PROTO)
+                != 0
+        {
+            return crate::proxy::generic_get(self, obj, Key::Name(name), obj);
+        }
+        // A lazy-resolve host object caches own-slot hits once resolved,
+        // and never caches misses or prototype hits (which must ask `resolve`).
+        if ex & crate::object::SHAPE_HOST_RESOLVE != 0 && o.shape().live().lookup(name).is_none() {
             return crate::proxy::generic_get(self, obj, Key::Name(name), obj);
         }
         unsafe {
@@ -5919,6 +6192,11 @@ impl Vm {
                     if !v.is_undefined() || matches!(o.class(), Class::Function | Class::Native | Class::Wrapper) {
                         return Ok(v);
                     }
+                }
+                // PrototypeFirst host object: own + static prototype chain
+                // missed, so ask traps and do not install a `missing_holder` IC.
+                if ex & crate::object::SHAPE_HOST_PROTO_FIRST != 0 {
+                    return crate::host_exotic::proto_first_get_miss(self, o, Key::Name(name), obj);
                 }
                 let e = Ic {
                     shape: o.shape(),
@@ -6035,7 +6313,7 @@ impl Vm {
         // A define IC's receiver is a fresh object literal, the only thing
         // `js::codegen` records one for, so it cannot be such a cell: the
         // test is here to keep the branch right if that changes.)
-        if (self.realm_primitive(o) || crate::proxy::chain_has_proxy(self, o)) && code.define_ics.contains(&k) {
+        if (self.realm_primitive(o) || crate::host_exotic::chain_has_exotic(self, o)) && code.define_ics.contains(&k) {
             return self.create_data_property(obj, Key::Name(name), value);
         }
         if !self.realms.is_empty()
@@ -6044,7 +6322,17 @@ impl Vm {
         {
             return self.set_through(p, name, value, obj);
         }
-        if crate::proxy::chain_has_proxy(self, o) {
+        let ex = o.shape().live().exotic.get();
+        if crate::proxy::chain_has_proxy(self, o)
+            || ex
+                & (crate::object::SHAPE_HOST_TRAPS_FIRST
+                    | crate::object::SHAPE_HOST_DYN_PROTO
+                    | crate::object::SHAPE_EXOTIC_PROTO
+                    | crate::object::SHAPE_HOST_DEFINE)
+                != 0
+            || (ex & (crate::object::SHAPE_HOST_RESOLVE | crate::object::SHAPE_HOST_PROTO_FIRST) != 0
+                && o.shape().live().lookup(name).is_none())
+        {
             if !crate::proxy::generic_set(self, obj, Key::Name(name), value, obj)? {
                 self.store_failed = true;
             }
@@ -6210,7 +6498,7 @@ impl Vm {
                 capacity: Cell::new(s.capacity.get()),
                 slots: Slots::new(s.keys(), &slot_attrs, s.fields()),
                 elems: s.elems,
-                elems_code: s.elems_code,
+                elems_code: Cell::new(s.elems_code.get()),
                 family: std::ptr::null(),
                 push: Cell::new(std::ptr::null_mut()),
                 unique: true,
@@ -6229,6 +6517,7 @@ impl Vm {
                 proto_lineage: Cell::new(false),
                 ext_store_relied: Cell::new(false),
                 from_delete: false,
+                exotic: Cell::new(s.exotic.get()),
             };
             crate::object::set_shape(o.ptr(), self.add_shape(u));
             // A prototype's: code that relied on it is dropped. Another
@@ -6334,7 +6623,7 @@ impl Vm {
     /// its prototypes, a proxy among them asked (its `has` trap).
     pub(crate) fn has_global(&mut self, name: Atom) -> Result<bool> {
         let g = self.global_obj();
-        if crate::proxy::chain_has_proxy(self, g) {
+        if crate::host_exotic::chain_has_exotic(self, g) {
             return crate::proxy::generic_has(self, object_value(g.ptr()), Key::Name(name));
         }
         Ok(self.lookup(g, name).is_some())
@@ -6346,14 +6635,22 @@ impl Vm {
             return r;
         }
         let (_, name) = code.ic(ic);
-        let g = self.global_obj();
         if !self.has_global(name)? {
             // (A script's `var`s are made before it runs: see
             // `global_declarations`.)
             return Err(Error::reference_error(format!("{} is not defined", self.atom_name(name))));
         }
+        // ECMA-262 §9.1.1.2.6 ObjectEnvironmentRecord::GetBindingValue(N, S):
+        // after ResolveBinding's HasBinding succeeded, GetBindingValue checks
+        // HasProperty(bindings, N) a second time before Get(bindings, N).
+        if crate::host_exotic::chain_has_exotic(self, self.global_obj()) && !self.has_global(name)? {
+            if code.strict {
+                return Err(Error::reference_error(format!("{} is not defined", self.atom_name(name))));
+            }
+            return Ok(Value::UNDEFINED);
+        }
         unsafe { global_way(code, ic) };
-        self.get_named_miss(code, ic, object_value(g.ptr()))
+        self.get_named_miss(code, ic, object_value(self.global))
     }
 
     /// `LdaGlobalInsideTypeof` miss: as `LdaGlobal`'s, but `undefined` for a
@@ -6364,6 +6661,12 @@ impl Vm {
         }
         let (_, name) = code.ic(ic);
         if !self.has_global(name)? {
+            return Ok(Value::UNDEFINED);
+        }
+        if crate::host_exotic::chain_has_exotic(self, self.global_obj()) && !self.has_global(name)? {
+            if code.strict {
+                return Err(Error::reference_error(format!("{} is not defined", self.atom_name(name))));
+            }
             return Ok(Value::UNDEFINED);
         }
         unsafe { global_way(code, ic) };
@@ -6431,6 +6734,7 @@ impl Vm {
                 }
                 Class::Symbol => 6,
                 Class::BigInt => 7,
+                Class::Host if crate::host_exotic::is_callable_host(Obj::of(v)) => 4,
                 _ => 5,
             }
         } else {
@@ -6445,6 +6749,81 @@ impl Vm {
         s
     }
 
+    /// `ResolveGlobal` on an exotic global (or a global with an exotic
+    /// prototype): performs `GlobalEnvironmentRecord::HasBinding` before the
+    /// assignment's RHS runs. Returns `undefined` if shadowed by a global
+    /// lexical binding, else `true` (existing) or `false` (unresolvable).
+    pub(crate) fn resolve_global_exotic(&mut self, code: &Code, ic: u32) -> Result<Value> {
+        let (_, name) = code.ic(ic);
+        if self.global_lexical_slot(name).is_some() {
+            return Ok(Value::UNDEFINED);
+        }
+        Ok(Value::from_bool(self.has_global(name)?))
+    }
+
+    /// `StaGlobalResolved` miss: uses the pre-RHS resolution state `resolved`
+    /// (`true` existing, `false` unresolvable, `undefined` plain/lexical) to
+    /// execute `PutValue` / `SetMutableBinding` in spec order.
+    pub(crate) fn set_global_resolved_miss(
+        &mut self,
+        code: &Code,
+        ic: u32,
+        value: Value,
+        resolved: Value,
+    ) -> Result<()> {
+        if resolved.is_undefined() {
+            return self.set_global_miss(code, ic, value);
+        }
+        let sc = crate::brand::Scope::new(self);
+        let vh = sc.root(value);
+        if let Some(r) = self.set_global_lexical(code, ic, vh.v()) {
+            return r;
+        }
+        let (_, name) = code.ic(ic);
+        if resolved == Value::TRUE {
+            // Existing binding: ObjectEnvironmentRecord::SetMutableBinding
+            // performs HasProperty(bindings, N) even in sloppy mode before Set.
+            let still_exists = self.has_global(name)?;
+            if code.strict && !still_exists {
+                return Err(Error::reference_error(format!("{} is not defined", self.atom_name(name))));
+            }
+        } else if code.strict {
+            // Unresolvable reference in strict mode: PutValue throws ReferenceError.
+            return Err(Error::reference_error(format!("{} is not defined", self.atom_name(name))));
+        }
+        let gv = object_value(self.global);
+        if !crate::proxy::generic_set(self, gv, Key::Name(name), vh.v(), gv)? {
+            self.store_failed = true;
+        }
+        Ok(())
+    }
+
+    /// `StaGlobalAssign` miss: when no RHS code ran between `ResolveBinding`
+    /// and `PutValue` (literal RHS, `for … of`, `for … in`, `Pattern::Name`),
+    /// ordinary globals and resolved own slots use `set_global_miss` (installing
+    /// a store IC), while exotic globals run `ResolveBinding` then
+    /// `SetMutableBinding`/`PutValue` in one opcode.
+    pub(crate) fn set_global_assign_miss(&mut self, code: &Code, ic: u32, value: Value) -> Result<()> {
+        let g = self.global_obj();
+        let ex = g.shape().live().exotic.get();
+        let needs_resolve = crate::proxy::chain_has_proxy(self, g)
+            || ex
+                & (crate::object::SHAPE_HOST_TRAPS_FIRST
+                    | crate::object::SHAPE_HOST_DYN_PROTO
+                    | crate::object::SHAPE_EXOTIC_PROTO
+                    | crate::object::SHAPE_HOST_DEFINE)
+                != 0
+            || (ex & (crate::object::SHAPE_HOST_RESOLVE | crate::object::SHAPE_HOST_PROTO_FIRST) != 0
+                && g.shape().live().lookup(code.ic(ic).1).is_none());
+        if !needs_resolve {
+            return self.set_global_miss(code, ic, value);
+        }
+        let sc = crate::brand::Scope::new(self);
+        let vh = sc.root(value);
+        let resolved = self.resolve_global_exotic(code, ic)?;
+        self.set_global_resolved_miss(code, ic, vh.v(), resolved)
+    }
+
     /// `StaGlobal` miss (sloppy mode: creates the global if missing). Only
     /// stores to existing globals are cached.
     pub(crate) fn set_global_miss(&mut self, code: &Code, ic: u32, value: Value) -> Result<()> {
@@ -6453,15 +6832,33 @@ impl Vm {
         }
         let (ic, name) = code.ic(ic);
         let g = self.global_obj();
-        // Not the global's own, past a proxy on its prototype chain: the
-        // proxy's `has` says if it exists, the store is [[Set]] on the global
-        // (its `set` trap).
-        if g.shape().live().lookup(name).is_none() && crate::proxy::chain_has_proxy(self, g) {
-            if code.strict && !self.has_global(name)? {
+        // Exotic or lazy-resolve global (or exotic prototype on its chain):
+        // TrapsFirst, dynamic-prototype, exotic-prototype, and PrototypeFirst
+        // with a `define_own_property` trap always go through generic dispatch
+        // (even for existing shape slots) and never install a store IC;
+        // lazy-resolve / PrototypeFirst without `define_own_property` only
+        // need generic dispatch on a slot miss.
+        let ex = g.shape().live().exotic.get();
+        let exotic_store = crate::proxy::chain_has_proxy(self, g)
+            || ex
+                & (crate::object::SHAPE_HOST_TRAPS_FIRST
+                    | crate::object::SHAPE_HOST_DYN_PROTO
+                    | crate::object::SHAPE_EXOTIC_PROTO
+                    | crate::object::SHAPE_HOST_DEFINE)
+                != 0
+            || (ex & (crate::object::SHAPE_HOST_RESOLVE | crate::object::SHAPE_HOST_PROTO_FIRST) != 0
+                && g.shape().live().lookup(name).is_none());
+        if exotic_store {
+            let sc = crate::brand::Scope::new(self);
+            let vh = sc.root(value);
+            // ObjectEnvironmentRecord::SetMutableBinding performs HasProperty
+            // even in non-strict mode before invoking Set.
+            let still_exists = self.has_global(name)?;
+            if code.strict && !still_exists {
                 return Err(Error::reference_error(format!("{} is not defined", self.atom_name(name))));
             }
-            let gv = object_value(g.ptr());
-            if !crate::proxy::generic_set(self, gv, Key::Name(name), value, gv)? {
+            let gv = object_value(self.global);
+            if !crate::proxy::generic_set(self, gv, Key::Name(name), vh.v(), gv)? {
                 self.store_failed = true;
             }
             return Ok(());
@@ -6532,7 +6929,9 @@ impl Vm {
         let function = f.is_cell() && matches!(Obj::of(f).class(), Class::Function | Class::Native);
         if !function
             || Obj::of(f).shape() != self.function_shape
-                && (self.has_instance_defined || self.proxies_exist && crate::proxy::is_proxy(self, Obj::of(f)))
+                && (self.has_instance_defined
+                    || crate::host_exotic::chain_has_host_exotic(Obj::of(f))
+                    || self.proxies_exist && crate::proxy::is_proxy(self, Obj::of(f)))
         {
             return self.instance_of_generic(v, f);
         }
@@ -6566,8 +6965,7 @@ impl Vm {
     /// `instanceof`).
     #[inline(always)]
     pub(crate) fn ordinary_has_instance(&mut self, v: Value, f: Value) -> Result<bool> {
-        let callable = f.is_cell() && matches!(Obj::of(f).class(), Class::Function | Class::Native);
-        if !callable {
+        if !crate::props::is_callable(f) {
             return Ok(false);
         }
         if let Some(t) = self.bound_target(f) {
@@ -6591,7 +6989,7 @@ impl Vm {
             // (only then: snap's every `instanceof` pushed both handles
             // once a proxy existed anywhere, 3% of its instructions).
             let ob = unsafe { Obj::from_ptr(o) };
-            if self.proxies_exist && crate::proxy::is_proxy(self, ob) {
+            if crate::host_exotic::has_dyn_proto(ob) || (self.proxies_exist && crate::proxy::is_proxy(self, ob)) {
                 let at = object_value(o);
                 return self.rooted(&[p, at], |vm| vm.has_instance_through_proxies(at, p));
             }
@@ -6697,7 +7095,7 @@ impl Vm {
         // step 6.)
         let key = crate::intrinsics::to_property_key(self, key)?;
         let mut o = Obj::of(obj);
-        if crate::proxy::chain_has_proxy(self, o) {
+        if crate::host_exotic::chain_has_exotic(self, o) {
             return crate::proxy::generic_has(self, obj, key);
         }
         match key {
@@ -6755,10 +7153,35 @@ impl Vm {
         // (ToPropertyKey's error thrown before a trap runs or a property
         // goes: 13.5.1.2.)
         let key = crate::intrinsics::to_property_key(self, key)?;
-        if self.proxies_exist {
+        if self.proxies_exist || crate::host_exotic::is_host_exotic(o) {
             return crate::proxy::delete(self, o, key);
         }
         Ok(self.delete_own(o, key))
+    }
+
+    /// `delete name` of an exotic or lazy-resolve host global object (or a
+    /// global with an exotic prototype): identifier resolution
+    /// (`GlobalEnvironmentRecord::HasBinding`, ECMA-262 §9.1.1.4.1) followed
+    /// by `DeleteBinding` (§9.1.1.4.7).
+    pub(crate) fn delete_global_exotic(&mut self, name: Atom) -> Result<bool> {
+        if self.global_lexical_slot(name).is_some() {
+            return Ok(false);
+        }
+        self.holding_atoms([name], |vm| {
+            let gv = object_value(vm.global);
+            if !crate::proxy::generic_has(vm, gv, Key::Name(name))? {
+                return Ok(true);
+            }
+            let g = vm.global_obj();
+            if crate::proxy::get_own_property(vm, g, Key::Name(name))?.is_none() {
+                return Ok(true);
+            }
+            let status = crate::proxy::delete(vm, vm.global_obj(), Key::Name(name))?;
+            if status {
+                vm.script_declared.remove(&name);
+            }
+            Ok(status)
+        })
     }
 
     /// Remove property `name` of `o`, unless it can't be deleted. The
@@ -6864,7 +7287,7 @@ impl Vm {
                             &fields,
                         ),
                         elems: s.elems,
-                        elems_code: s.elems_code,
+                        elems_code: Cell::new(s.elems_code.get()),
                         family: std::ptr::null(),
                         push: Cell::new(std::ptr::null_mut()),
                         unique: !shared,
@@ -6883,6 +7306,7 @@ impl Vm {
                         proto_lineage: Cell::new(false),
                         ext_store_relied: Cell::new(false),
                         from_delete: shared,
+                        exotic: Cell::new(s.exotic.get()),
                     };
                     let t = self.add_shape(u);
                     if shared {
@@ -6967,6 +7391,7 @@ impl Vm {
             }
             let cell = self.dictionary_cell();
             let fields = vec![cell; s.keys().len()];
+            let exotic = s.exotic.get();
             let d = self.add_shape(Shape {
                 class: s.class,
                 proto: s.proto,
@@ -6976,11 +7401,11 @@ impl Vm {
                 // the shape. A plain object's that no store's fast path
                 // fits still fits none: a mapped `arguments`'s, say.)
                 elems: FieldType::Any,
-                elems_code: if s.class == Class::Plain && s.elems_code == NO_ELEMENTS {
+                elems_code: Cell::new(if exotic != 0 || s.class == Class::Plain && s.elems_code.get() == NO_ELEMENTS {
                     NO_ELEMENTS
                 } else {
                     FieldType::Any.encode()
-                },
+                }),
                 family: std::ptr::null(),
                 push: Cell::new(std::ptr::null_mut()),
                 unique: true,
@@ -6999,6 +7424,7 @@ impl Vm {
                 proto_lineage: Cell::new(false),
                 ext_store_relied: Cell::new(false),
                 from_delete: false,
+                exotic: Cell::new(exotic),
             });
             crate::object::set_shape(o.ptr(), d);
         }
@@ -7079,7 +7505,7 @@ impl Vm {
                 capacity: Cell::new(s.capacity.get()),
                 slots: Slots::new(s.keys(), s.attrs(), &fields),
                 elems: s.elems,
-                elems_code: s.elems_code,
+                elems_code: Cell::new(s.elems_code.get()),
                 family: std::ptr::null(),
                 push: Cell::new(std::ptr::null_mut()),
                 unique: true,
@@ -7098,6 +7524,7 @@ impl Vm {
                 proto_lineage: Cell::new(false),
                 ext_store_relied: Cell::new(false),
                 from_delete: false,
+                exotic: Cell::new(s.exotic.get()),
             });
             crate::object::set_shape(o.ptr(), u);
         }
@@ -7174,8 +7601,10 @@ impl Vm {
             note_bytes(ic, Obj::of(obj));
         } else if obj.is_cell()
             // (Not a mapped `arguments` object's: its elements' values are
-            // the parameters', see `mapped_get`.)
+            // the parameters', see `mapped_get`. Not an exotic or lazy-resolve
+            // host object's either: indices must consult traps/resolve.)
             && !self.maps_elements(Obj::of(obj))
+            && !crate::host_exotic::is_host_exotic(Obj::of(obj))
         {
             let (ic, _) = code.ic(ic);
             unsafe {
@@ -7203,10 +7632,16 @@ impl Vm {
                 Key::Index(i) => i,
                 Key::Name(a) => return self.get(obj, a),
             };
-            let proto = if obj.is_number() { self.number_prototype } else { self.boolean_prototype };
-            return self.get_index_from(unsafe { Obj::from_ptr(proto) }, i, obj);
+            let proto =
+                unsafe { Obj::from_ptr(if obj.is_number() { self.number_prototype } else { self.boolean_prototype }) };
+            if crate::host_exotic::chain_has_exotic(self, proto) {
+                return crate::proxy::generic_get(self, object_value(proto.ptr()), Key::Index(i), obj);
+            }
+            return self.get_index_from(proto, i, obj);
         }
-        if crate::proxy::chain_has_proxy(self, Obj::of(obj)) {
+        if crate::host_exotic::chain_has_exotic(self, Obj::of(obj))
+            && (self.realms.is_empty() || self.realm_proto(Obj::of(obj)).is_none())
+        {
             let k = self.property_key(key);
             return crate::proxy::generic_get(self, obj, k, obj);
         }
@@ -7234,7 +7669,11 @@ impl Vm {
         } else if crate::bigint::is_bigint(obj) {
             o = self.bigint_prototype;
         }
-        self.get_index_from(unsafe { Obj::from_ptr(o) }, i, obj)
+        let po = unsafe { Obj::from_ptr(o) };
+        if crate::host_exotic::chain_has_exotic(self, po) {
+            return crate::proxy::generic_get(self, object_value(po.ptr()), Key::Index(i), obj);
+        }
+        self.get_index_from(po, i, obj)
     }
 
     /// Index `i` of `o` or the first of its prototypes to have it, for
@@ -7344,6 +7783,7 @@ impl Vm {
         if !(matches!(o.class(), Class::Plain | Class::Array | Class::Function) || self.typed_named(o, name))
             || o.flags() & crate::object::PROTOTYPE != 0
             || o == self.global_obj()
+            || crate::host_exotic::chain_has_host_exotic(o)
         {
             return None;
         }
@@ -7368,7 +7808,15 @@ impl Vm {
         } else {
             return None;
         };
-        if let Some(pair) = self.accessor(unsafe { Obj::from_ptr(holder) }, name) {
+        let ho = unsafe { Obj::from_ptr(holder) };
+        if crate::host_exotic::chain_has_host_exotic(ho)
+            || (!self.realms.is_empty()
+                && obj.is_cell()
+                && self.realm_proto(ho).is_some_and(crate::host_exotic::chain_has_host_exotic))
+        {
+            return None;
+        }
+        if let Some(pair) = self.accessor(ho, name) {
             let g = unsafe { *Obj::of(pair).elems() };
             if g.is_cell() && Obj::of(g).class() != Class::Native {
                 return None;
@@ -7391,13 +7839,23 @@ impl Vm {
             let o = Obj::of(obj);
             if !self.realms.is_empty() && self.realm_proto(o).is_some()
                 || crate::proxy::chain_has_proxy(self, o)
+                || o.shape().live().exotic.get()
+                    & (crate::object::SHAPE_HOST_RESOLVE
+                        | crate::object::SHAPE_HOST_TRAPS_FIRST
+                        | crate::object::SHAPE_HOST_DYN_PROTO
+                        | crate::object::SHAPE_EXOTIC_PROTO)
+                    != 0
                 || self.typed_holder(o, name).is_some()
             {
                 return None;
             }
             o
         } else if obj.is_number() {
-            self.number_prototype_obj()
+            let o = self.number_prototype_obj();
+            if crate::host_exotic::chain_has_exotic(self, o) {
+                return None;
+            }
+            o
         } else {
             // (A boolean's too, through `get_named_via`.)
             return None;
@@ -7429,7 +7887,9 @@ impl Vm {
                 }
             };
         }
-        if crate::proxy::chain_has_proxy(self, Obj::of(obj)) {
+        if crate::host_exotic::chain_has_exotic(self, Obj::of(obj))
+            && (self.realms.is_empty() || self.realm_proto(Obj::of(obj)).is_none())
+        {
             let k = self.property_key(key);
             if !crate::proxy::generic_set(self, obj, k, value, obj)? {
                 self.store_failed = true;
@@ -7542,7 +8002,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn set_primitive_element(&mut self, obj: Value, p: Value, i: u32, value: Value) -> Result<()> {
-        let done = if crate::proxy::chain_has_proxy(self, Obj::of(p)) {
+        let done = if crate::host_exotic::chain_has_exotic(self, Obj::of(p)) {
             crate::proxy::generic_set(self, p, Key::Index(i), value, obj)?
         } else {
             self.set_element_through(obj, p, i, value)?
@@ -7794,7 +8254,7 @@ impl Vm {
         // As a native, it holds the atoms of the keys it lists across the
         // traps, which may collect: the `ForInKeys` opcode isn't one, see
         // `Vm::held_atoms`.)
-        if v.is_cell() && crate::proxy::chain_has_proxy(self, Obj::of(v)) {
+        if v.is_cell() && crate::host_exotic::chain_has_exotic(self, Obj::of(v)) {
             let names = match self.run_native(|vm| crate::proxy::for_in_names(vm, Obj::of(v))) {
                 Ok(n) => n,
                 Err(e) => {
@@ -8335,7 +8795,7 @@ impl Vm {
     fn released_mark_value(&self, o: Obj) -> Option<Value> {
         let mark = self.released_mark?;
         let s = o.shape().live();
-        if o.class() != Class::Plain || s.elems_code != NO_ELEMENTS {
+        if o.class() != Class::Plain || s.elems_code.get() != NO_ELEMENTS {
             return None;
         }
         Some(o.slot_value(s.location(s.lookup(mark)?)))
@@ -8673,6 +9133,21 @@ impl Vm {
         slots: usize,
         finalize: Option<crate::cx::HostFinalizer>,
     ) -> Obj {
+        let op = object_value(self.object_prototype);
+        self.alloc_host_object(op, 4, data, slots, finalize, None, 0)
+    }
+
+    #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
+    pub(crate) fn alloc_host_object(
+        &mut self,
+        proto: Value,
+        inline_cap: u32,
+        data: std::rc::Rc<dyn std::any::Any>,
+        slots: usize,
+        finalize: Option<crate::cx::HostFinalizer>,
+        class: Option<std::rc::Rc<crate::cx::HostClassInner>>,
+        own_exotic: u8,
+    ) -> Obj {
         // The cell first, its slots next, the box last. Nothing between
         // them but allocation, which asks for a collection and never
         // makes one (`Heap::alloc_slow` sets `requested`, which the next
@@ -8682,8 +9157,7 @@ impl Vm {
         // holds until the caller roots it -- is neither freed nor moved
         // (as `promise::new_promise`'s "only calls that don't collect
         // follow").
-        let op = object_value(self.object_prototype);
-        let o = self.new_object_with(Class::Host, op, 4);
+        let o = self.new_object_with_exotic(Class::Host, own_exotic, proto, inline_cap);
         if slots > 0 {
             // Its slots, all `undefined`: a cell of its own, which the
             // object's `aux` word names and the marking traces from the
@@ -8705,6 +9179,7 @@ impl Vm {
             data,
             finalize,
             external_bytes: std::cell::Cell::new(0),
+            class,
         });
         let at: *const crate::cx::HostData = &*box_;
         self.host_data.push(box_);
@@ -8712,6 +9187,247 @@ impl Vm {
         // never written again (`gc::mark_host_data` reads it Relaxed).
         unsafe { (*o.ptr()).code.init(at.cast::<Code>()) };
         o
+    }
+
+    /// Register an immutable [`crate::cx::HostClass`] bound to this VM.
+    pub(crate) fn register_host_class(&mut self, spec: crate::cx::HostClassSpec) -> crate::cx::HostClass {
+        if let crate::cx::ProtoPolicy::Fixed(ref g) = spec.proto {
+            assert!(g.is_of(self), "register_class: ProtoPolicy::Fixed holds a Global of another VM");
+            let v = g.raw_value();
+            assert!(
+                v.is_null() || crate::props::is_object(v),
+                "register_class: ProtoPolicy::Fixed must hold an object or null"
+            );
+        }
+        let shape_exotic = crate::cx::HostClassInner::compute_shape_exotic(&spec.traps, spec.trap_order);
+        crate::cx::HostClass {
+            inner: std::rc::Rc::new(crate::cx::HostClassInner {
+                vm_serial: self.serial,
+                name: spec.name,
+                slots: spec.slots,
+                proto: spec.proto,
+                finalize: spec.finalize,
+                traps: spec.traps,
+                trap_order: spec.trap_order,
+                shape_exotic,
+            }),
+        }
+    }
+
+    /// Create an instance of `class` carrying `data`. If `proto_override`
+    /// is `Some(p)`, use `p` as the initial prototype (ignored when
+    /// `class` has a dynamic `get_prototype` trap, which always keeps a
+    /// null shape prototype).
+    pub(crate) fn host_object_of_class(
+        &mut self,
+        class: &crate::cx::HostClass,
+        data: std::rc::Rc<dyn std::any::Any>,
+        proto_override: Option<Value>,
+    ) -> Result<Obj> {
+        assert!(class.is_of(self), "new_host_object: a HostClass of another VM");
+        if let Some(p) = proto_override {
+            self.check_own(p, "Vm::host_object_of_class");
+            assert!(
+                p.is_null() || crate::props::is_object(p),
+                "new_host_object_with_proto: prototype must be an object or null"
+            );
+        }
+        let proto = if class.inner.traps.get_prototype.is_some() {
+            Value::NULL
+        } else if let Some(p) = proto_override {
+            p
+        } else {
+            match &class.inner.proto {
+                crate::cx::ProtoPolicy::ObjectPrototype => object_value(self.object_prototype),
+                crate::cx::ProtoPolicy::Null => Value::NULL,
+                crate::cx::ProtoPolicy::Fixed(g) => g.raw_value(),
+                crate::cx::ProtoPolicy::FromRealm(f) => self.host_proto_from_realm(*f)?,
+            }
+        };
+        let cls = std::rc::Rc::clone(&class.inner);
+        let slots = cls.slots;
+        let finalize = cls.finalize;
+        let own_exotic = cls.shape_exotic;
+        Ok(self.alloc_host_object(proto, 4, data, slots, finalize, Some(cls), own_exotic))
+    }
+
+    /// Invoke a [`crate::cx::ProtoPolicy::FromRealm`] callback in the
+    /// current realm, publishing any thrown JS error via [`Vm::host_op`].
+    pub(crate) fn host_proto_from_realm(&mut self, f: fn(&crate::cx::RawCx) -> Result<Local>) -> Result<Value> {
+        self.host_op(|vm| {
+            if !vm.running() {
+                vm.host(&[], &[], |vm| crate::host_exotic::proto_from_realm(vm, f))
+            } else {
+                crate::host_exotic::proto_from_realm(vm, f)
+            }
+        })
+    }
+
+    /// Invoke a [`crate::cx::ProtoPolicy::FromRealm`] callback in the
+    /// current realm and install its result as the global object's
+    /// prototype, publishing any thrown JS or cycle error via [`Vm::host_op`].
+    pub(crate) fn host_set_global_proto_from_realm(&mut self, f: fn(&crate::cx::RawCx) -> Result<Local>) -> Result<()> {
+        self.host_op(|vm| {
+            let proto = if !vm.running() {
+                vm.host(&[], &[], |vm| crate::host_exotic::proto_from_realm(vm, f))?
+            } else {
+                crate::host_exotic::proto_from_realm(vm, f)?
+            };
+            let g = vm.global_obj();
+            if !vm.set_prototype_of(g, proto) {
+                return Err(Error::type_error("ProtoPolicy::FromRealm created a cyclic global prototype"));
+            }
+            Ok(())
+        })
+    }
+
+    /// The registered [`crate::cx::HostClassInner`] of `v`, if `v` is a
+    /// `Class::Host` object made with one.
+    pub(crate) fn host_class_of_val(&self, v: Value) -> Option<&std::rc::Rc<crate::cx::HostClassInner>> {
+        self.host_box_of(v)?.class.as_ref()
+    }
+
+    /// Validate that `a` is a live non-symbol, non-private string atom of
+    /// this VM.
+    pub(crate) fn check_host_atom(&self, a: Atom, who: &str) {
+        let idx = a.0 as usize;
+        assert!(
+            idx < self.atoms.len() && self.atom_used.get(idx).copied().unwrap_or(0) != 0,
+            "{who}: invalid or freed Atom({})",
+            a.0
+        );
+        assert!(
+            !crate::symbol::is_symbol_atom(self, a),
+            "{who}: internal symbol Atom({}) passed as a name key (use PropertyKey::Symbol)",
+            a.0
+        );
+    }
+
+    /// `o.[[DefineOwnProperty]](key, desc)` for the host.
+    pub(crate) fn host_define_property(
+        &mut self,
+        obj: Value,
+        key: Key,
+        d: &crate::props::Desc,
+        ordinary: bool,
+    ) -> Result<bool> {
+        let [v, g, s] = d.values();
+        let run = |vm: &mut Vm| {
+            vm.check_own(obj, "Vm::host_define_property");
+            assert!(crate::props::is_object(obj), "define_property: target must be an object");
+            if ordinary {
+                vm.define_own_property_ordinary(Obj::of(obj), key, d)
+            } else {
+                crate::proxy::define_property(vm, Obj::of(obj), key, d)
+            }
+        };
+        if !self.running() { self.host(&[obj, v, g, s], &[], run) } else { run(self) }
+    }
+
+    /// `o.[[GetOwnProperty]](key)` for the host.
+    pub(crate) fn host_get_own_property(
+        &mut self,
+        obj: Value,
+        key: Key,
+        ordinary: bool,
+    ) -> Result<Option<crate::props::Desc>> {
+        let run = |vm: &mut Vm| {
+            vm.check_own(obj, "Vm::host_get_own_property");
+            assert!(crate::props::is_object(obj), "get_own_property_descriptor: target must be an object");
+            if ordinary {
+                Ok(vm.own_property(Obj::of(obj), key))
+            } else {
+                crate::proxy::get_own_property(vm, Obj::of(obj), key)
+            }
+        };
+        if !self.running() { self.host(&[obj], &[], run) } else { run(self) }
+    }
+
+    /// Ordinary `[[Delete]]` on `obj` for the host, bypassing proxy and
+    /// host traps.
+    pub(crate) fn host_delete_ordinary(&mut self, obj: Value, key: Key) -> Result<bool> {
+        let run = |vm: &mut Vm| {
+            vm.check_own(obj, "Vm::host_delete_ordinary");
+            assert!(crate::props::is_object(obj), "delete_own_property_ordinary: target must be an object");
+            Ok(vm.delete_own(Obj::of(obj), key))
+        };
+        if !self.running() { self.host(&[obj], &[], run) } else { run(self) }
+    }
+
+    /// `o.[[OwnPropertyKeys]]()` for the host.
+    pub(crate) fn host_own_keys(&mut self, obj: Value, ordinary: bool) -> Result<Vec<Key>> {
+        let run = |vm: &mut Vm| {
+            vm.check_own(obj, "Vm::host_own_keys");
+            assert!(crate::props::is_object(obj), "own_property_keys: target must be an object");
+            if ordinary {
+                Ok(crate::host_exotic::ordinary_own_keys(vm, Obj::of(obj)))
+            } else {
+                crate::proxy::own_keys(vm, Obj::of(obj))
+            }
+        };
+        if !self.running() { self.host(&[obj], &[], run) } else { run(self) }
+    }
+
+    /// `o.[[GetPrototypeOf]]()` for the host.
+    pub(crate) fn host_get_prototype(&mut self, obj: Value) -> Result<Value> {
+        let run = |vm: &mut Vm| {
+            vm.check_own(obj, "Vm::host_get_prototype");
+            assert!(crate::props::is_object(obj), "get_prototype: target must be an object");
+            crate::proxy::get_prototype_of(vm, Obj::of(obj))
+        };
+        if !self.running() { self.host(&[obj], &[], run) } else { run(self) }
+    }
+
+    /// `o.[[IsExtensible]]()` for the host.
+    pub(crate) fn host_is_extensible(&mut self, obj: Value) -> Result<bool> {
+        let run = |vm: &mut Vm| {
+            vm.check_own(obj, "Vm::host_is_extensible");
+            assert!(crate::props::is_object(obj), "is_extensible: target must be an object");
+            crate::proxy::is_extensible(vm, Obj::of(obj))
+        };
+        if !self.running() { self.host(&[obj], &[], run) } else { run(self) }
+    }
+
+    /// `o.[[PreventExtensions]]()` for the host.
+    pub(crate) fn host_prevent_extensions(&mut self, obj: Value) -> Result<bool> {
+        let run = |vm: &mut Vm| {
+            vm.check_own(obj, "Vm::host_prevent_extensions");
+            assert!(crate::props::is_object(obj), "prevent_extensions: target must be an object");
+            crate::proxy::prevent_extensions(vm, Obj::of(obj))
+        };
+        if !self.running() { self.host(&[obj], &[], run) } else { run(self) }
+    }
+
+    /// `ToPropertyKey(v)` for the host when not already running.
+    pub(crate) fn host_to_property_key(&mut self, v: Value) -> Result<Key> {
+        let run = |vm: &mut Vm| {
+            vm.check_own(v, "Vm::host_to_property_key");
+            crate::intrinsics::to_property_key(vm, v)
+        };
+        if !self.running() { self.host(&[v], &[], run) } else { run(self) }
+    }
+
+    /// `Array.isArray(v)` for the host.
+    pub(crate) fn host_is_array(&mut self, v: Value) -> Result<bool> {
+        let run = |vm: &mut Vm| {
+            vm.check_own(v, "Vm::host_is_array");
+            crate::proxy::is_array(vm, v)
+        };
+        if !self.running() { self.host(&[v], &[], run) } else { run(self) }
+    }
+
+    /// Whether any JavaScript `Proxy` has been made on this VM (for
+    /// capability/cache diagnostics; host exotic objects leave this false).
+    #[doc(hidden)]
+    pub fn proxies_active(&self) -> bool {
+        self.proxies_exist
+    }
+
+    /// Whether any JavaScript `Proxy` has become a prototype on this VM,
+    /// disabling megamorphic caches (host exotic objects leave this false).
+    #[doc(hidden)]
+    pub fn proxy_protos_active(&self) -> bool {
+        self.proxy_protos
     }
 
     /// Whether this VM is currently running its host finalization pass
@@ -9051,7 +9767,7 @@ impl Vm {
                 capacity: Cell::new(s.capacity.get()),
                 slots: Slots::new(&keys, &slot_attrs, &fields),
                 elems: s.elems,
-                elems_code: s.elems_code,
+                elems_code: Cell::new(s.elems_code.get()),
                 family: std::ptr::null(),
                 push: Cell::new(std::ptr::null_mut()),
                 unique: s.unique,
@@ -9070,6 +9786,7 @@ impl Vm {
                 proto_lineage: Cell::new(false),
                 ext_store_relied: Cell::new(false),
                 from_delete: s.from_delete,
+                exotic: Cell::new(s.exotic.get()),
             });
             // Out-of-line room for the slots past the object's capacity.
             let cap = new.live().capacity.get() as usize;
@@ -9385,6 +10102,9 @@ impl Vm {
                 // callback, which is in a run already.)
                 return crate::interp::call_function(self, f, this, args.slice());
             }
+            if o.class() == Class::Host && crate::host_exotic::is_callable_host(o) {
+                return crate::host_exotic::call_host(self, o, this, args);
+            }
         }
         Err(not_callable(f, "a function"))
     }
@@ -9424,6 +10144,13 @@ impl Vm {
         self.with_args(args, |vm, a| vm.construct_own(f, a))
     }
 
+    /// `new f(…args)` with explicit `new.target` `nt` for a constructible
+    /// `Class::Host` object `f`.
+    pub(crate) fn construct_host_with_target(&mut self, f: Value, args: &[Value], nt: Value) -> Result<Value> {
+        let run = |vm: &mut Vm| vm.with_args(args, |vm, a| crate::host_exotic::construct_host(vm, Obj::of(f), a, nt));
+        if !self.running() { self.host(&[f, nt], args, run) } else { run(self) }
+    }
+
     /// [`construct_other`](Self::construct_other) from a frame of this VM,
     /// which is running, its arguments rooted.
     pub(crate) fn construct_own(&mut self, f: Value, args: crate::brand::Args<'_>) -> Result<Value> {
@@ -9455,6 +10182,9 @@ impl Vm {
                 self.constructing = false;
                 return r;
             }
+            if o.class() == Class::Host && crate::host_exotic::is_construct_host(o) {
+                return crate::host_exotic::construct_host(self, o, args, object_value(o.ptr()));
+            }
         }
         Err(not_callable(f, "a constructor"))
     }
@@ -9484,37 +10214,51 @@ impl Vm {
     /// a global the global object can't lose (a script's `var`; an
     /// `eval`'s can be shadowed), nor a `var` an earlier script's
     /// block-scoped one (a SyntaxError, before it runs).
-    pub(crate) fn declare_script(&mut self, module: &Module) -> Result<()> {
+    pub(crate) fn declare_script(&mut self, module: &Module) -> Result<Option<Vec<u32>>> {
         for n in &module.lexical {
             let a = self.intern_name(n);
             if self.lexical_declared.contains(&a) {
                 return Err(Error(format!("SyntaxError: Identifier '{n}' has already been declared"), None, 0));
             }
-            if let Some(d) = self.own_property(self.global_obj(), Key::Name(a))
+            let g = self.global_obj();
+            let own = if crate::host_exotic::is_exotic(self, g) {
+                crate::proxy::get_own_property(self, g, Key::Name(a))?
+            } else {
+                self.own_property(g, Key::Name(a))
+            };
+            if let Some(d) = own
                 && d.configurable == Some(false)
             {
                 return Err(Error(format!("SyntaxError: Identifier '{n}' has already been declared"), None, 0));
             }
         }
-        for n in &module.declared {
+        for n in &module.plain_declared {
             let a = self.intern_name(n);
-            if self.lexical_declared.contains(&a) && !self.annex_b_skipped(module, n) {
+            if self.lexical_declared.contains(&a) {
                 return Err(Error(format!("SyntaxError: Identifier '{n}' has already been declared"), None, 0));
             }
         }
-        self.global_declarations(module, false)?;
+        let exotic = crate::host_exotic::is_exotic(self, self.global_obj());
+        let skipped = self.global_declarations(module, false)?;
         for n in &module.lexical {
             let a = self.intern_name(n);
             self.lexical_declared.insert(a);
             self.declare_lexical(a, module.constants.contains(n));
         }
-        for n in &module.declared {
-            if !self.annex_b_skipped(module, n) {
+        if exotic {
+            for n in &module.plain_declared {
                 let a = self.intern_name(n);
                 self.script_declared.insert(a);
             }
+        } else {
+            for n in &module.declared {
+                if !self.annex_b_skipped(module, n) {
+                    let a = self.intern_name(n);
+                    self.script_declared.insert(a);
+                }
+            }
         }
-        Ok(())
+        Ok(skipped)
     }
 
     /// Whether `module`'s `var` `n` is one only Annex B's functions in
@@ -9548,7 +10292,22 @@ impl Vm {
     /// configurable property already; and the globals the script declares
     /// that don't exist yet made, functions' then `var`s' (see
     /// [`Vm::declare_global`]).
-    pub(crate) fn global_declarations(&mut self, module: &Module, eval: bool) -> Result<()> {
+    pub(crate) fn global_declarations(&mut self, module: &Module, eval: bool) -> Result<Option<Vec<u32>>> {
+        let g = self.global_obj();
+        if crate::host_exotic::is_exotic(self, g) {
+            // (An `eval`'s explicit `var` of a script's block-scoped name: a
+            // SyntaxError, as a script's, see `declare_script`; Annex B block
+            // functions are checked individually below.)
+            if eval && !self.lexical_declared.is_empty() {
+                for n in &module.plain_declared {
+                    let a = self.intern_name(n);
+                    if self.lexical_declared.contains(&a) {
+                        return Err(Error(format!("SyntaxError: Identifier '{n}' has already been declared"), None, 0));
+                    }
+                }
+            }
+            return self.global_declarations_exotic(module, eval).map(Some);
+        }
         // (Not Annex B's `var`s that a block-scoped binding stops.)
         let all = &module.declared;
         let declared: Vec<&String> = all.iter().filter(|n| !self.annex_b_skipped(module, n)).collect();
@@ -9561,7 +10320,6 @@ impl Vm {
                 return Err(Error(format!("SyntaxError: Identifier '{n}' has already been declared"), None, 0));
             }
         }
-        let g = self.global_obj();
         let extensible = Self::is_extensible(g);
         for &n in &declared {
             let a = self.intern_name(n);
@@ -9589,8 +10347,10 @@ impl Vm {
                 && self.lookup(g, a).is_some()
                 && extensible
             {
-                let d = crate::props::Desc::data(Value::UNDEFINED, true, true, eval);
-                self.define_own_property(g, Key::Name(a), &d)?;
+                let sc = crate::brand::Scope::new(self);
+                let rd =
+                    crate::brand::Fresh::new(crate::props::Desc::data(Value::UNDEFINED, true, true, eval)).root(&sc);
+                self.define_own_property_ordinary(g, Key::Name(a), &rd.desc())?;
             }
         }
         for n in &module.function_names {
@@ -9599,8 +10359,9 @@ impl Vm {
                 && d.configurable == Some(true)
             {
                 let v = d.value.unwrap_or(Value::UNDEFINED);
-                let d = crate::props::Desc::data(v, true, true, eval);
-                self.define_own_property(g, Key::Name(a), &d)?;
+                let sc = crate::brand::Scope::new(self);
+                let rd = crate::brand::Fresh::new(crate::props::Desc::data(v, true, true, eval)).root(&sc);
+                self.define_own_property_ordinary(g, Key::Name(a), &rd.desc())?;
             }
         }
         if extensible {
@@ -9614,7 +10375,147 @@ impl Vm {
                 }
             }
         }
+        Ok(None)
+    }
+
+    /// `CreateGlobalVarBinding(name, configurable)` on an exotic global
+    /// (ECMA-262 §9.1.1.4.17).
+    pub(crate) fn create_exotic_global_var_binding(&mut self, name: Atom, configurable: bool) -> Result<()> {
+        let g = self.global_obj();
+        // Both HasOwnProperty and IsExtensible run unconditionally.
+        let has_own = crate::proxy::get_own_property(self, g, Key::Name(name))?.is_some();
+        let extensible = crate::proxy::is_extensible(self, self.global_obj())?;
+        if has_own || !extensible {
+            return Ok(());
+        }
+        // Step 5.a CreateMutableBinding -> DefinePropertyOrThrow(g, N, { value: undefined, ... })
+        let sc = crate::brand::Scope::new(self);
+        let rd =
+            crate::brand::Fresh::new(crate::props::Desc::data(Value::UNDEFINED, true, true, configurable)).root(&sc);
+        let g = self.global_obj();
+        if !self.define_own_property(g, Key::Name(name), &rd.desc())? {
+            return Err(Error::type_error(format!("Cannot declare global variable '{}'", self.atom_name(name))));
+        }
+        // Step 5.b InitializeBinding -> SetMutableBinding(N, undefined, false):
+        // performs HasProperty(g, N) before Set(g, N, undefined, false).
+        let gv = object_value(self.global);
+        let _ = crate::proxy::generic_has(self, gv, Key::Name(name))?;
+        let gv = object_value(self.global);
+        let _ = crate::proxy::generic_set(self, gv, Key::Name(name), Value::UNDEFINED, gv)?;
         Ok(())
+    }
+
+    /// [`Vm::global_declarations`] when the global object is exotic or has a
+    /// lazy-resolve hook: performs pre-execution `CanDeclareGlobalFunction` /
+    /// `CanDeclareGlobalVar` validation and interleaved Annex B instantiation
+    /// (before lexical bindings are installed in [`Vm::declare_script`]).
+    fn global_declarations_exotic(&mut self, module: &Module, configurable: bool) -> Result<Vec<u32>> {
+        let fn_names: Vec<Atom> = module.function_names.iter().map(|n| self.intern_name(n)).collect();
+        let plain_declared: Vec<Atom> = module.plain_declared.iter().map(|n| self.intern_name(n)).collect();
+        let annex_b_decls: Vec<Atom> = module.annex_b_decls.iter().map(|n| self.intern_name(n)).collect();
+        self.validate_exotic_global_declarations(&fn_names, &plain_declared, &annex_b_decls, &[], configurable)
+    }
+
+    /// Validate explicit global function declarations (in reverse surviving
+    /// order, ECMA-262 §16.1.7 step 5 / §19.2.1.3 step 5) and explicit
+    /// non-function variable declarations (in forward source order including
+    /// duplicate occurrences, step 6), then instantiate Annex B block-function
+    /// declarations individually in source order (B.3.2.2 / B.3.2.3,
+    /// interleaving `CanDeclareGlobalVar` with immediate
+    /// `CreateGlobalVarBinding` before global lexical bindings are installed).
+    /// Returns the skipped Annex B declaration slot indices.
+    pub(crate) fn validate_exotic_global_declarations(
+        &mut self,
+        fn_names: &[Atom],
+        plain_declared: &[Atom],
+        annex_b_decls: &[Atom],
+        blocked: &[Atom],
+        configurable: bool,
+    ) -> Result<Vec<u32>> {
+        // Hold every declaration atom across trap calls: the script's Code has
+        // not been loaded yet, so reentrant collections inside a trap could
+        // otherwise reclaim and reuse later declaration atoms.
+        self.holding_atoms(
+            fn_names.iter().chain(plain_declared.iter()).chain(annex_b_decls.iter()).chain(blocked.iter()).copied(),
+            |vm| {
+                for &a in fn_names.iter().rev() {
+                    let g = vm.global_obj();
+                    let own = crate::proxy::get_own_property(vm, g, Key::Name(a))?;
+                    let ok = match own {
+                        None => crate::proxy::is_extensible(vm, vm.global_obj())?,
+                        Some(d) => {
+                            d.configurable == Some(true)
+                                || d.is_data() && d.writable == Some(true) && d.enumerable == Some(true)
+                        }
+                    };
+                    if !ok {
+                        return Err(Error::type_error(format!("Cannot declare global function '{}'", vm.atom_name(a))));
+                    }
+                }
+                // Step 6: CanDeclareGlobalVar for each explicit non-function var
+                // occurrence in source order.
+                for &a in plain_declared {
+                    if fn_names.contains(&a) {
+                        continue;
+                    }
+                    let g = vm.global_obj();
+                    let own = crate::proxy::get_own_property(vm, g, Key::Name(a))?;
+                    let ok = match own {
+                        None => crate::proxy::is_extensible(vm, vm.global_obj())?,
+                        Some(_) => true,
+                    };
+                    if !ok {
+                        return Err(Error::type_error(format!("Cannot declare global variable '{}'", vm.atom_name(a))));
+                    }
+                }
+                // Annex B (ECMA-262 B.3.2.2 / B.3.2.3): seed `declared` with
+                // both top-level functions and explicit vars so redundant
+                // binding creation is suppressed while each block function
+                // still runs its own CanDeclareGlobalVar eligibility check.
+                let mut declared: crate::jit::HashSet<Atom> =
+                    plain_declared.iter().chain(fn_names.iter()).copied().collect();
+                let mut skipped_slots: Vec<u32> = Vec::new();
+                for (idx, &a) in annex_b_decls.iter().enumerate() {
+                    if vm.lexical_declared.contains(&a) || blocked.contains(&a) {
+                        skipped_slots.push(idx as u32);
+                        continue;
+                    }
+                    let g = vm.global_obj();
+                    let has_own = crate::proxy::get_own_property(vm, g, Key::Name(a))?.is_some();
+                    let definable = if has_own { true } else { crate::proxy::is_extensible(vm, vm.global_obj())? };
+                    if !definable {
+                        skipped_slots.push(idx as u32);
+                        continue;
+                    }
+                    if declared.insert(a) {
+                        vm.create_exotic_global_var_binding(a, configurable)?;
+                        if !configurable {
+                            vm.script_declared.insert(a);
+                        }
+                    }
+                }
+                Ok(skipped_slots)
+            },
+        )
+    }
+
+    /// Run `f` with an active per-invocation list of skipped Annex B
+    /// declaration slots computed on an exotic global (`None` for ordinary
+    /// globals), popping it on exit (including unwind).
+    pub(crate) fn with_exotic_annex_b_skipped<T>(
+        &mut self,
+        skipped: Option<Vec<u32>>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        struct Guard<'a>(&'a mut Vm);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.exotic_annex_b_skipped.pop();
+            }
+        }
+        self.exotic_annex_b_skipped.push(skipped);
+        let guard = Guard(self);
+        f(guard.0)
     }
 
     /// Global `name` made `undefined` before the script declaring it runs,
@@ -9679,7 +10580,7 @@ impl Vm {
             capacity: Cell::new(s.capacity.get()),
             slots: Slots::new(s.keys(), s.attrs(), s.fields()),
             elems: s.elems,
-            elems_code: s.elems_code,
+            elems_code: Cell::new(s.elems_code.get()),
             family: std::ptr::null(),
             push: Cell::new(std::ptr::null_mut()),
             unique: true,
@@ -9698,6 +10599,7 @@ impl Vm {
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
             from_delete: false,
+            exotic: Cell::new(s.exotic.get()),
         };
         crate::object::set_shape(g.ptr(), self.add_shape(u));
         if g.flags() & PROTOTYPE != 0 {
@@ -10031,18 +10933,29 @@ impl Vm {
         self.usable()?;
         self.poll_interrupt()?;
         let _running = crate::interp::Running::new(self);
-        self.declare_script(&module)?;
-        let big = module.functions.len() >= RELEASE_FUNCTIONS;
-        let code = self.load(module.into_inner());
-        if big {
-            release_freed();
-        }
         let here = 0u8;
         let entered = RunState::new(self, &raw const here as usize);
         // (Through `entered`'s pointer from here: its drop writes through
         // it.)
         let vm = unsafe { &mut *entered.vm };
-        let r = unsafe { crate::interp::run_script(vm, code) };
+        // `declare_script` may invoke host traps on an exotic global, which
+        // need a non-null `native_top` and active native stack scan.
+        let saved_top = vm.native_top;
+        if saved_top.is_null() {
+            vm.native_top = vm.stack.as_mut_ptr();
+        }
+        let dr = vm.declare_script(&module);
+        vm.native_top = saved_top;
+        let annex_b_skipped = match dr {
+            Ok(s) => s,
+            Err(e) => return vm.no_pending_error(Err(e)),
+        };
+        let big = module.functions.len() >= RELEASE_FUNCTIONS;
+        let code = vm.load(module.into_inner());
+        if big {
+            release_freed();
+        }
+        let r = vm.with_exotic_annex_b_skipped(annex_b_skipped, |vm| unsafe { crate::interp::run_script(vm, code) });
         // The script done, the promise jobs it queued run (and theirs),
         // and the outermost's event loop until no async waiter is left.
         // A run inside a run queues them for the outer one instead: its
@@ -10676,7 +11589,7 @@ impl Vm {
     /// regexp literals' sources and flags, the key cache's objects and
     /// keys), which a collection moving cells pins (`gc::Evacuation`).
     pub(crate) fn address_keyed_cells(&self, f: &mut dyn FnMut(u64)) {
-        for &(_, p, _) in self.roots.keys() {
+        for &(_, _, p, _) in self.roots.keys() {
             f(p);
         }
         for &(a, b) in self.regexp_literals.keys() {
@@ -11879,7 +12792,7 @@ fn array_push_generic_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Val
 /// `Set` once a prototype may have a setter or read-only element there
 /// (see `Vm::protect_indices`).
 fn array_push_method(vm: &mut Vm, this: Value, args: Args<'_>) -> Result<Value> {
-    if vm.indices_protected {
+    if vm.indices_protected || (this.is_cell() && crate::host_exotic::chain_has_exotic(vm, Obj::of(this))) {
         return array_push_generic(vm, this, &args);
     }
     array_push(vm, this, &args)

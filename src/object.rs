@@ -801,6 +801,40 @@ impl<T> Transitions<T> {
     }
 }
 
+/// Shape exotic-host flags (`Shape::exotic`): mutator-only, never read
+/// by the concurrent marker thread. Zero for every ordinary object,
+/// array, function, and plain host object whose prototype chain contains
+/// no exotic or lazy-resolve host object.
+pub(crate) const SHAPE_HOST_RESOLVE: u8 = 1;
+/// `Class::Host` with `TrapOrder::PrototypeFirst` exotic traps (static prototype).
+pub(crate) const SHAPE_HOST_PROTO_FIRST: u8 = 2;
+/// `Class::Host` with `TrapOrder::TrapsFirst` exotic traps.
+pub(crate) const SHAPE_HOST_TRAPS_FIRST: u8 = 4;
+/// `Class::Host` with a dynamic `get_prototype` trap.
+pub(crate) const SHAPE_HOST_DYN_PROTO: u8 = 8;
+/// Some prototype on this shape's prototype chain has any of the bits
+/// above (an exotic or lazy-resolve host object sits on its chain).
+pub(crate) const SHAPE_EXOTIC_PROTO: u8 = 16;
+/// `Class::Host` with `TrapOrder::PrototypeFirst` AND a
+/// `define_own_property` trap: kept distinct from `SHAPE_HOST_PROTO_FIRST`
+/// alone so classes with and without a definition trap never share shapes
+/// or store ICs.
+pub(crate) const SHAPE_HOST_DEFINE: u8 = 32;
+/// `Class::Host` with `[[Call]]` (`HostTraps::call` or `HostTraps::construct`).
+pub(crate) const SHAPE_HOST_CALLABLE: u8 = 64;
+/// `Class::Host` with `[[Construct]]` (`HostTraps::construct`).
+pub(crate) const SHAPE_HOST_CONSTRUCT: u8 = 128;
+/// Bits describing exotic property/prototype traps or lazy-resolve hooks
+/// on the object itself (excluding callability-only bits).
+pub(crate) const SHAPE_HOST_PROP_EXOTIC: u8 =
+    SHAPE_HOST_RESOLVE | SHAPE_HOST_PROTO_FIRST | SHAPE_HOST_TRAPS_FIRST | SHAPE_HOST_DYN_PROTO | SHAPE_HOST_DEFINE;
+/// Bits indicating that this object or its prototype chain participates in
+/// exotic property/prototype MOP dispatch (everything except callability).
+pub(crate) const SHAPE_EXOTIC_MOP: u8 = SHAPE_HOST_PROP_EXOTIC | SHAPE_EXOTIC_PROTO;
+/// All bits describing host-class behaviour on the object itself
+/// (as opposed to `SHAPE_EXOTIC_PROTO`, inherited from its chain).
+pub(crate) const SHAPE_HOST_OWN: u8 = SHAPE_HOST_PROP_EXOTIC | SHAPE_HOST_CALLABLE | SHAPE_HOST_CONSTRUCT;
+
 /// A hidden class. `repr(C)`: compiled code reads its first fields
 /// (`layout::ShapeHead`, checked against them below).
 #[repr(C)]
@@ -808,7 +842,7 @@ pub(crate) struct Shape {
     /// [`Shape::elems`] encoded for store checks ([`FieldType::encode`]);
     /// an array that has no elements' type yet has `NO_ELEMENTS`, which no
     /// value fits, so its first store moves it to a typed shape.
-    pub elems_code: u64,
+    pub elems_code: Cell<u64>,
     /// The shape this one is a variant of by its elements' type alone (see
     /// `Vm::elements_transition`), itself if none: shapes of one family
     /// differ in nothing else, so they find the same property in the same
@@ -907,6 +941,10 @@ pub(crate) struct Shape {
     /// properties: a further delete takes the object to dictionary mode
     /// (see `Vm::delete_named`). Set when the shape is made.
     pub(crate) from_delete: bool,
+    /// Host exotic / lazy-resolve flags for this shape and its prototype
+    /// chain (`SHAPE_HOST_*`, `SHAPE_EXOTIC_PROTO`). Zero for every
+    /// ordinary object, leaving inline and megamorphic caches untouched.
+    pub(crate) exotic: Cell<u8>,
 }
 
 /// Field cells per chunk of a [`CellSlab`].
@@ -1802,7 +1840,7 @@ mod tests {
             capacity: Cell::new(2),
             slots: Slots::new(&[Atom(7), Atom(8), Atom(9)], &[0; 3], &[&cells[0], &cells[1], &cells[2]]),
             elems: FieldType::None,
-            elems_code: 0,
+            elems_code: Cell::new(0),
             family: std::ptr::null(),
             push: Cell::new(std::ptr::null_mut()),
             unique: false,
@@ -1821,6 +1859,7 @@ mod tests {
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
             from_delete: false,
+            exotic: Cell::new(0),
         };
         assert_eq!(s.location(0), 32);
         assert_eq!(s.location(1), 40);
@@ -1844,7 +1883,7 @@ mod tests {
             capacity: Cell::new(0),
             slots: Slots::empty(),
             elems: FieldType::None,
-            elems_code: 0,
+            elems_code: Cell::new(0),
             family: std::ptr::null(),
             push: Cell::new(std::ptr::null_mut()),
             unique: false,
@@ -1863,6 +1902,7 @@ mod tests {
             proto_lineage: Cell::new(false),
             ext_store_relied: Cell::new(false),
             from_delete: false,
+            exotic: Cell::new(0),
         }
     }
 

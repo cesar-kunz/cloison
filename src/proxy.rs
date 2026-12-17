@@ -508,26 +508,239 @@ pub(crate) fn generic_get(vm: &mut Vm, o: Value, key: Key, receiver: Value) -> R
     r
 }
 
-/// [`generic_get`]'s walk, `key` held from the first proxy it meets on
-/// (`held`, its place in `Vm::held_atoms`: see [`holding_key`]).
+/// Walk ordinary (non-exotic, non-proxy) prototypes starting at `p` for
+/// `key`, returning `Some(val)` if found on an ordinary prototype, or
+/// `None` if absent (or if an exotic prototype was reached first, leaving
+/// that prototype in `*stopped`).
+fn proto_chain_get_ordinary(
+    vm: &mut Vm,
+    mut p: Value,
+    key: Key,
+    receiver: Value,
+    stopped: &mut Option<Value>,
+) -> Result<Option<Value>> {
+    while p.is_cell() {
+        let cur = Obj::of(p);
+        if crate::host_exotic::is_exotic(vm, cur) {
+            *stopped = Some(p);
+            return Ok(None);
+        }
+        if cur.class() == Class::TypedArray
+            && let Some(v) = crate::typed::element_get(vm, cur, key)
+        {
+            return Ok(Some(v));
+        }
+        if let Some(d) = vm.own_property(cur, key) {
+            if d.is_accessor() {
+                return match d.get.filter(|g| !g.is_undefined()) {
+                    Some(g) => vm.call_getter_at(g, cur, key, receiver).map(Some),
+                    None => Ok(Some(Value::UNDEFINED)),
+                };
+            }
+            return Ok(Some(d.value.unwrap_or(Value::UNDEFINED)));
+        }
+        p = cur.shape().live().proto;
+    }
+    Ok(None)
+}
+
+/// Walk ordinary (non-exotic, non-proxy) prototypes starting at `p` for
+/// `key`, returning `Some((holder, desc))` if found on an ordinary
+/// prototype.
+fn proto_chain_find_ordinary(vm: &mut Vm, mut p: Value, key: Key) -> Option<(Obj, Desc)> {
+    while p.is_cell() {
+        let cur = Obj::of(p);
+        if crate::host_exotic::is_exotic(vm, cur) {
+            return None;
+        }
+        if cur.class() == Class::TypedArray && crate::typed::element_has(vm, cur, key).is_some() {
+            return None;
+        }
+        if let Some(d) = vm.own_property(cur, key) {
+            return Some((cur, d));
+        }
+        p = cur.shape().live().proto;
+    }
+    None
+}
+
+/// Walk ordinary (non-exotic, non-proxy) prototypes starting at `p` for
+/// `key`, returning whether an ordinary prototype has it.
+fn proto_chain_has_ordinary(vm: &mut Vm, mut p: Value, key: Key) -> bool {
+    while p.is_cell() {
+        let cur = Obj::of(p);
+        if crate::host_exotic::is_exotic(vm, cur) {
+            return false;
+        }
+        if cur.class() == Class::TypedArray
+            && let Some(has) = crate::typed::element_has(vm, cur, key)
+        {
+            return has;
+        }
+        if vm.own_property(cur, key).is_some() {
+            return true;
+        }
+        p = cur.shape().live().proto;
+    }
+    false
+}
+
+/// [`generic_get`]'s walk, `key` held from the first proxy or exotic host
+/// object it meets on (`held`, its place in `Vm::held_atoms`: see
+/// [`holding_key`]).
 #[inline(always)]
 fn generic_get_walk(vm: &mut Vm, o: Value, key: Key, receiver: Value, held: &mut Option<usize>) -> Result<Value> {
-    // (`receiver`, maybe a Rust caller's only, held across a trap's
-    // getter: rooted.)
+    // (`cur` and `receiver`, maybe Rust callers' only, held across traps
+    // and getters: rooted and re-read after any collecting call.)
     let sc = Scope::new(vm);
-    let _rooted = sc.roots([receiver]);
-    let mut cur = Obj::of(o);
+    let [cur_h, recv_h] = sc.roots([o, receiver]);
     let mut hops = 0;
     loop {
+        let cur = cur_h.obj();
         if is_proxy(vm, cur) {
             hold_from_here(vm, key, held);
             match forward(vm, cur, "get", &mut hops)? {
-                (t, h, Some(f)) => return get(vm, t, h, f, key, receiver).map(Fresh::take),
+                (t, h, Some(f)) => return get(vm, t, h, f, key, recv_h.peek()).map(Fresh::take),
                 (t, _, None) => {
-                    cur = Obj::of(t);
+                    cur_h.set(t);
                     continue;
                 }
             }
+        }
+        if crate::host_exotic::is_host_exotic(cur) {
+            hold_from_here(vm, key, held);
+            let cls = crate::host_exotic::class_of(cur);
+            if crate::host_exotic::is_traps_first(cur) {
+                if let Some(f) = cls.as_ref().and_then(|c| c.traps.get) {
+                    return crate::host_exotic::call_get(vm, cur, f, key, recv_h.peek());
+                }
+                if let Some(d) = crate::host_exotic::get_own_property(vm, cur, key)? {
+                    if d.is_accessor() {
+                        return match d.get.filter(|g| !g.is_undefined()) {
+                            Some(g) => vm.call_getter_at(g, cur_h.obj(), key, recv_h.peek()),
+                            None => Ok(Value::UNDEFINED),
+                        };
+                    }
+                    return Ok(d.value.unwrap_or(Value::UNDEFINED));
+                }
+                let p = walk_prototype(vm, cur_h.obj(), &mut hops)?;
+                if !p.peek().is_cell() {
+                    return Ok(Value::UNDEFINED);
+                }
+                cur_h.set(p.peek());
+                continue;
+            }
+            if crate::host_exotic::is_proto_first(cur) {
+                if let Some(d) = vm.own_property(cur, key) {
+                    if d.is_accessor() {
+                        return match d.get.filter(|g| !g.is_undefined()) {
+                            Some(g) => vm.call_getter_at(g, cur, key, recv_h.peek()),
+                            None => Ok(Value::UNDEFINED),
+                        };
+                    }
+                    return Ok(d.value.unwrap_or(Value::UNDEFINED));
+                }
+                let mut stopped = None;
+                if matches!(key, Key::Name(_)) {
+                    let p = cur.shape().live().proto;
+                    if p.is_cell()
+                        && let Some(v) = proto_chain_get_ordinary(vm, p, key, recv_h.peek(), &mut stopped)?
+                    {
+                        return Ok(v);
+                    }
+                    let cur = cur_h.obj();
+                    if let Some(f) = cls.as_ref().and_then(|c| c.traps.get) {
+                        return crate::host_exotic::call_get(vm, cur, f, key, recv_h.peek());
+                    }
+                    if cls.as_ref().is_some_and(|c| c.traps.get_own_property.is_some()) {
+                        let sh = sc.root(stopped.unwrap_or(Value::UNDEFINED));
+                        if let Some(d) = crate::host_exotic::get_own_property(vm, cur, key)? {
+                            if d.is_accessor() {
+                                return match d.get.filter(|g| !g.is_undefined()) {
+                                    Some(g) => vm.call_getter_at(g, cur_h.obj(), key, recv_h.peek()),
+                                    None => Ok(Value::UNDEFINED),
+                                };
+                            }
+                            return Ok(d.value.unwrap_or(Value::UNDEFINED));
+                        }
+                        if sh.peek().is_cell() {
+                            cur_h.set(sh.peek());
+                            continue;
+                        }
+                        return Ok(Value::UNDEFINED);
+                    }
+                    if cls.as_ref().is_some_and(|c| c.traps.resolve.is_some()) {
+                        let sh = sc.root(stopped.unwrap_or(Value::UNDEFINED));
+                        if crate::host_exotic::resolve(vm, cur, key)?
+                            && let Some(d) = vm.own_property(cur_h.obj(), key)
+                        {
+                            if d.is_accessor() {
+                                return match d.get.filter(|g| !g.is_undefined()) {
+                                    Some(g) => vm.call_getter_at(g, cur_h.obj(), key, recv_h.peek()),
+                                    None => Ok(Value::UNDEFINED),
+                                };
+                            }
+                            return Ok(d.value.unwrap_or(Value::UNDEFINED));
+                        }
+                        if sh.peek().is_cell() {
+                            cur_h.set(sh.peek());
+                            continue;
+                        }
+                        return Ok(Value::UNDEFINED);
+                    }
+                    if let Some(ep) = stopped {
+                        cur_h.set(ep);
+                        continue;
+                    }
+                    return Ok(Value::UNDEFINED);
+                }
+                // Key::Index on PrototypeFirst: traps run before prototype chain.
+                if let Some(f) = cls.as_ref().and_then(|c| c.traps.get) {
+                    return crate::host_exotic::call_get(vm, cur, f, key, recv_h.peek());
+                }
+                if let Some(d) = crate::host_exotic::get_own_property(vm, cur, key)? {
+                    if d.is_accessor() {
+                        return match d.get.filter(|g| !g.is_undefined()) {
+                            Some(g) => vm.call_getter_at(g, cur_h.obj(), key, recv_h.peek()),
+                            None => Ok(Value::UNDEFINED),
+                        };
+                    }
+                    return Ok(d.value.unwrap_or(Value::UNDEFINED));
+                }
+                let p = cur_h.obj().shape().live().proto;
+                if !p.is_cell() {
+                    return Ok(Value::UNDEFINED);
+                }
+                cur_h.set(p);
+                continue;
+            }
+            // SHAPE_HOST_RESOLVE: own property -> resolve -> own property -> prototype chain.
+            if let Some(d) = vm.own_property(cur, key) {
+                if d.is_accessor() {
+                    return match d.get.filter(|g| !g.is_undefined()) {
+                        Some(g) => vm.call_getter_at(g, cur, key, recv_h.peek()),
+                        None => Ok(Value::UNDEFINED),
+                    };
+                }
+                return Ok(d.value.unwrap_or(Value::UNDEFINED));
+            }
+            if crate::host_exotic::resolve(vm, cur, key)?
+                && let Some(d) = vm.own_property(cur_h.obj(), key)
+            {
+                if d.is_accessor() {
+                    return match d.get.filter(|g| !g.is_undefined()) {
+                        Some(g) => vm.call_getter_at(g, cur_h.obj(), key, recv_h.peek()),
+                        None => Ok(Value::UNDEFINED),
+                    };
+                }
+                return Ok(d.value.unwrap_or(Value::UNDEFINED));
+            }
+            let p = cur_h.obj().shape().live().proto;
+            if !p.is_cell() {
+                return Ok(Value::UNDEFINED);
+            }
+            cur_h.set(p);
+            continue;
         }
         if cur.class() == Class::TypedArray
             && let Some(v) = crate::typed::element_get(vm, cur, key)
@@ -537,17 +750,17 @@ fn generic_get_walk(vm: &mut Vm, o: Value, key: Key, receiver: Value, held: &mut
         if let Some(d) = vm.own_property(cur, key) {
             if d.is_accessor() {
                 return match d.get.filter(|g| !g.is_undefined()) {
-                    Some(g) => vm.call_getter_at(g, cur, key, receiver),
+                    Some(g) => vm.call_getter_at(g, cur, key, recv_h.peek()),
                     None => Ok(Value::UNDEFINED),
                 };
             }
             return Ok(d.value.unwrap_or(Value::UNDEFINED));
         }
-        let p = unsafe { Obj::from_ptr(cur.ptr()) }.shape().live().proto;
+        let p = cur.shape().live().proto;
         if !p.is_cell() {
             return Ok(Value::UNDEFINED);
         }
-        cur = Obj::of(p);
+        cur_h.set(p);
     }
 }
 
@@ -561,8 +774,9 @@ pub(crate) fn generic_set(vm: &mut Vm, o: Value, key: Key, v: Value, receiver: V
     r
 }
 
-/// [`generic_set`]'s walk, `key` held from the first proxy it meets on
-/// (`held`, its place in `Vm::held_atoms`: see [`holding_key`]).
+/// [`generic_set`]'s walk, `key` held from the first proxy or exotic host
+/// object it meets on (`held`, its place in `Vm::held_atoms`: see
+/// [`holding_key`]).
 #[inline(always)]
 fn generic_set_walk(
     vm: &mut Vm,
@@ -572,55 +786,138 @@ fn generic_set_walk(
     receiver: Value,
     held: &mut Option<usize>,
 ) -> Result<bool> {
-    // (`v` and `receiver`, maybe a Rust caller's only, held across a
-    // trap's getter and the receiver's own traps: rooted.)
+    // (`cur`, `v` and `receiver`, maybe Rust callers' only, held across
+    // traps and getters: rooted.)
     let sc = Scope::new(vm);
-    let _rooted = sc.roots([v, receiver]);
-    let mut cur = Obj::of(o);
+    let [cur_h, vh, recv_h] = sc.roots([o, v, receiver]);
     let mut hops = 0;
     let found = loop {
+        let cur = cur_h.obj();
         if is_proxy(vm, cur) {
             hold_from_here(vm, key, held);
             match forward(vm, cur, "set", &mut hops)? {
-                (t, h, Some(f)) => return set(vm, t, h, f, key, v, receiver),
+                (t, h, Some(f)) => return set(vm, t, h, f, key, vh.peek(), recv_h.peek()),
                 (t, _, None) => {
-                    cur = Obj::of(t);
+                    cur_h.set(t);
                     continue;
                 }
             }
         }
+        if crate::host_exotic::is_host_exotic(cur) {
+            hold_from_here(vm, key, held);
+            let cls = crate::host_exotic::class_of(cur);
+            if crate::host_exotic::is_traps_first(cur) {
+                if let Some(f) = cls.as_ref().and_then(|c| c.traps.set) {
+                    return crate::host_exotic::call_set(vm, cur, f, key, vh.peek(), recv_h.peek());
+                }
+                if let Some(d) = crate::host_exotic::get_own_property(vm, cur, key)? {
+                    break Some(d);
+                }
+                let p = walk_prototype(vm, cur_h.obj(), &mut hops)?;
+                if !p.peek().is_cell() {
+                    break None;
+                }
+                cur_h.set(p.peek());
+                continue;
+            }
+            if crate::host_exotic::is_proto_first(cur) {
+                if let Some(d) = vm.own_property(cur, key) {
+                    break Some(d);
+                }
+                if matches!(key, Key::Name(_)) {
+                    let p = cur.shape().live().proto;
+                    if let Some((holder, d)) = proto_chain_find_ordinary(vm, p, key) {
+                        if d.is_accessor() {
+                            return match d.set.filter(|s| !s.is_undefined()) {
+                                Some(s) => {
+                                    vm.call_setter_at(s, holder, key, recv_h.peek(), vh.peek())?;
+                                    Ok(true)
+                                }
+                                None => Ok(false),
+                            };
+                        }
+                        if d.writable == Some(false) {
+                            return Ok(false);
+                        }
+                        break Some(d);
+                    }
+                }
+                if let Some(f) = cls.as_ref().and_then(|c| c.traps.set) {
+                    return crate::host_exotic::call_set(vm, cur_h.obj(), f, key, vh.peek(), recv_h.peek());
+                }
+                if let Some(d) = crate::host_exotic::get_own_property(vm, cur_h.obj(), key)? {
+                    break Some(d);
+                }
+                let p = cur_h.obj().shape().live().proto;
+                if !p.is_cell() {
+                    break None;
+                }
+                cur_h.set(p);
+                continue;
+            }
+            // SHAPE_HOST_RESOLVE: own property -> resolve -> own property -> prototype chain.
+            if let Some(d) = vm.own_property(cur, key) {
+                break Some(d);
+            }
+            if crate::host_exotic::resolve(vm, cur, key)?
+                && let Some(d) = vm.own_property(cur_h.obj(), key)
+            {
+                break Some(d);
+            }
+            let p = cur_h.obj().shape().live().proto;
+            if !p.is_cell() {
+                break None;
+            }
+            cur_h.set(p);
+            continue;
+        }
         // (Asked first, which doesn't collect: past the store, `cur` isn't
         // read again.)
-        if cur.class() == Class::TypedArray && crate::typed::ends_set(vm, cur, key, receiver) {
-            return Ok(crate::typed::element_set(vm, cur, key, v, receiver)?.unwrap_or(true));
+        if cur.class() == Class::TypedArray && crate::typed::ends_set(vm, cur, key, recv_h.peek()) {
+            return Ok(crate::typed::element_set(vm, cur, key, vh.peek(), recv_h.peek())?.unwrap_or(true));
         }
         if let Some(d) = vm.own_property(cur, key) {
             break Some(d);
         }
-        let p = unsafe { Obj::from_ptr(cur.ptr()) }.shape().live().proto;
+        let p = cur.shape().live().proto;
         if !p.is_cell() {
             break None;
         }
-        cur = Obj::of(p);
+        cur_h.set(p);
     };
     match found {
         Some(d) if d.is_accessor() => match d.set.filter(|s| !s.is_undefined()) {
             Some(s) => {
-                vm.call_setter_at(s, cur, key, receiver, v)?;
+                vm.call_setter_at(s, cur_h.obj(), key, recv_h.peek(), vh.peek())?;
                 Ok(true)
             }
             None => Ok(false),
         },
         Some(d) if d.writable == Some(false) => Ok(false),
         _ => {
-            if !is_object(receiver) {
+            if !is_object(recv_h.peek()) {
                 return Ok(false);
             }
-            let r = Obj::of(receiver);
-            match get_own_property(vm, r, key)? {
+            let recv_o = recv_h.obj();
+            if recv_o.shape().live().exotic.get()
+                & (crate::object::SHAPE_HOST_PROTO_FIRST | crate::object::SHAPE_HOST_DEFINE)
+                == crate::object::SHAPE_HOST_PROTO_FIRST
+                && matches!(key, Key::Name(_))
+            {
+                return match vm.own_property(recv_o, key) {
+                    Some(e) if e.is_accessor() || e.writable == Some(false) => Ok(false),
+                    Some(_) => vm.define_own_property_ordinary(
+                        recv_o,
+                        key,
+                        &Desc { value: Some(vh.peek()), ..Desc::default() },
+                    ),
+                    None => define_property(vm, recv_o, key, &Desc::data(vh.peek(), true, true, true)),
+                };
+            }
+            match get_own_property(vm, recv_o, key)? {
                 Some(e) if e.is_accessor() || e.writable == Some(false) => Ok(false),
-                Some(_) => define_property(vm, r, key, &Desc { value: Some(v), ..Desc::default() }),
-                None => define_property(vm, r, key, &Desc::data(v, true, true, true)),
+                Some(_) => define_property(vm, recv_h.obj(), key, &Desc { value: Some(vh.peek()), ..Desc::default() }),
+                None => define_property(vm, recv_h.obj(), key, &Desc::data(vh.peek(), true, true, true)),
             }
         }
     }
@@ -636,22 +933,79 @@ pub(crate) fn generic_has(vm: &mut Vm, o: Value, key: Key) -> Result<bool> {
     r
 }
 
-/// [`generic_has`]'s walk, `key` held from the first proxy it meets on
-/// (`held`, its place in `Vm::held_atoms`: see [`holding_key`]).
+/// [`generic_has`]'s walk, `key` held from the first proxy or exotic host
+/// object it meets on (`held`, its place in `Vm::held_atoms`: see
+/// [`holding_key`]).
 #[inline(always)]
 fn generic_has_walk(vm: &mut Vm, o: Value, key: Key, held: &mut Option<usize>) -> Result<bool> {
-    let mut cur = Obj::of(o);
+    let sc = Scope::new(vm);
+    let [cur_h] = sc.roots([o]);
     let mut hops = 0;
     loop {
+        let cur = cur_h.obj();
         if is_proxy(vm, cur) {
             hold_from_here(vm, key, held);
             match forward(vm, cur, "has", &mut hops)? {
                 (t, h, Some(f)) => return has(vm, t, h, f, key),
                 (t, _, None) => {
-                    cur = Obj::of(t);
+                    cur_h.set(t);
                     continue;
                 }
             }
+        }
+        if crate::host_exotic::is_host_exotic(cur) {
+            hold_from_here(vm, key, held);
+            let cls = crate::host_exotic::class_of(cur);
+            if crate::host_exotic::is_traps_first(cur) {
+                if let Some(f) = cls.as_ref().and_then(|c| c.traps.has) {
+                    return crate::host_exotic::call_has(vm, cur, f, key);
+                }
+                if crate::host_exotic::get_own_property(vm, cur, key)?.is_some() {
+                    return Ok(true);
+                }
+                let p = walk_prototype(vm, cur_h.obj(), &mut hops)?;
+                if !p.peek().is_cell() {
+                    return Ok(false);
+                }
+                cur_h.set(p.peek());
+                continue;
+            }
+            if crate::host_exotic::is_proto_first(cur) {
+                if vm.own_property(cur, key).is_some() {
+                    return Ok(true);
+                }
+                if matches!(key, Key::Name(_)) {
+                    let p = cur.shape().live().proto;
+                    if proto_chain_has_ordinary(vm, p, key) {
+                        return Ok(true);
+                    }
+                }
+                if let Some(f) = cls.as_ref().and_then(|c| c.traps.has) {
+                    return crate::host_exotic::call_has(vm, cur, f, key);
+                }
+                if crate::host_exotic::get_own_property(vm, cur, key)?.is_some() {
+                    return Ok(true);
+                }
+                let p = cur_h.obj().shape().live().proto;
+                if !p.is_cell() {
+                    return Ok(false);
+                }
+                cur_h.set(p);
+                continue;
+            }
+            // SHAPE_HOST_RESOLVE:
+            if vm.own_property(cur, key).is_some() {
+                return Ok(true);
+            }
+            if crate::host_exotic::resolve(vm, cur, key)? && vm.own_property(cur_h.obj(), key).is_some() {
+                return Ok(true);
+            }
+            let p = cur_h.obj().shape().live().proto;
+            if !p.is_cell() {
+                return Ok(false);
+            }
+            cur_h.set(p);
+            continue;
         }
         if cur.class() == Class::TypedArray
             && let Some(has) = crate::typed::element_has(vm, cur, key)
@@ -661,16 +1015,19 @@ fn generic_has_walk(vm: &mut Vm, o: Value, key: Key, held: &mut Option<usize>) -
         if vm.own_property(cur, key).is_some() {
             return Ok(true);
         }
-        let p = unsafe { Obj::from_ptr(cur.ptr()) }.shape().live().proto;
+        let p = cur.shape().live().proto;
         if !p.is_cell() {
             return Ok(false);
         }
-        cur = Obj::of(p);
+        cur_h.set(p);
     }
 }
 
 /// `o.[[Delete]](key)`: whether it's gone.
 pub(crate) fn delete(vm: &mut Vm, o: Obj, key: Key) -> Result<bool> {
+    if crate::host_exotic::is_host_exotic(o) {
+        return crate::host_exotic::delete(vm, o, key);
+    }
     if !is_proxy(vm, o) {
         return Ok(vm.delete_own(o, key));
     }
@@ -705,6 +1062,9 @@ fn proxy_delete(vm: &mut Vm, o: Obj, key: Key) -> Result<bool> {
 
 /// `o.[[GetOwnProperty]](key)`.
 pub(crate) fn get_own_property(vm: &mut Vm, o: Obj, key: Key) -> Result<Option<Desc>> {
+    if crate::host_exotic::is_host_exotic(o) {
+        return crate::host_exotic::get_own_property(vm, o, key);
+    }
     if !is_proxy(vm, o) {
         return Ok(vm.own_property(o, key));
     }
@@ -799,6 +1159,9 @@ fn own_property_checked_raw(vm: &mut Vm, t: Value, r: Value, target: Option<Desc
 
 /// `o.[[DefineOwnProperty]](key, d)`: whether it was defined.
 pub(crate) fn define_property(vm: &mut Vm, o: Obj, key: Key, d: &Desc) -> Result<bool> {
+    if crate::host_exotic::is_host_exotic(o) {
+        return crate::host_exotic::define_own_property(vm, o, key, d);
+    }
     if !is_proxy(vm, o) {
         return vm.define_own_property(o, key, d);
     }
@@ -938,12 +1301,11 @@ fn fill_descriptor(vm: &mut Vm, o: Value, d: &Desc) {
 
 /// `o.[[OwnPropertyKeys]]()`: indices, names, then symbols.
 pub(crate) fn own_keys(vm: &mut Vm, o: Obj) -> Result<Vec<Key>> {
+    if crate::host_exotic::is_host_exotic(o) {
+        return crate::host_exotic::own_keys(vm, o);
+    }
     if !is_proxy(vm, o) {
-        let mut keys: Vec<Key> = vm.own_keys(o).into_iter().map(|(k, _)| k).collect();
-        for s in crate::symbol::own_symbol_keys(vm, o) {
-            keys.push(Key::Name(crate::symbol::symbol_atom(vm, s)));
-        }
-        return Ok(keys);
+        return Ok(crate::host_exotic::ordinary_own_keys(vm, o));
     }
     let (t, h, f) = trap_of(vm, o, "ownKeys")?;
     let Some(f) = f else {
@@ -1017,14 +1379,16 @@ pub(crate) fn own_keys(vm: &mut Vm, o: Obj) -> Result<Vec<Key>> {
 /// `o`'s own enumerable string keys (not symbols), in order: what
 /// `Object.keys`, `for … in` and `JSON.stringify` list.
 pub(crate) fn enumerable_own_keys(vm: &mut Vm, o: Obj) -> Result<Vec<Key>> {
+    let sc = Scope::new(vm);
+    let oh = sc.root(object_value(o.ptr()));
     let mut out = Vec::new();
-    for key in own_keys(vm, o)? {
+    for key in own_keys(vm, oh.obj())? {
         if let Key::Name(a) = key
             && crate::symbol::is_symbol_atom(vm, a)
         {
             continue;
         }
-        if get_own_property(vm, o, key)?.is_some_and(|d| d.enumerable == Some(true)) {
+        if get_own_property(vm, oh.obj(), key)?.is_some_and(|d| d.enumerable == Some(true)) {
             out.push(key);
         }
     }
@@ -1033,6 +1397,9 @@ pub(crate) fn enumerable_own_keys(vm: &mut Vm, o: Obj) -> Result<Vec<Key>> {
 
 /// `o.[[GetPrototypeOf]]()`.
 pub(crate) fn get_prototype_of(vm: &mut Vm, o: Obj) -> Result<Value> {
+    if crate::host_exotic::is_host_exotic(o) {
+        return crate::host_exotic::get_prototype_of(vm, o);
+    }
     if !is_proxy(vm, o) {
         return Ok(o.shape().live().proto);
     }
@@ -1067,6 +1434,13 @@ pub(crate) fn walk_prototype<'v>(vm: &'v mut Vm, o: Obj, hops: &mut u32) -> Resu
 }
 
 fn walk_prototype_raw(vm: &mut Vm, o: Obj, hops: &mut u32) -> Result<Value> {
+    if crate::host_exotic::has_dyn_proto(o) {
+        *hops += 1;
+        if *hops > MAX_FORWARDS {
+            return Err(Error::range_error("Maximum call stack size exceeded"));
+        }
+        return crate::host_exotic::get_prototype_of(vm, o);
+    }
     if !is_proxy(vm, o) {
         return Ok(o.shape().live().proto);
     }
@@ -1079,6 +1453,9 @@ fn walk_prototype_raw(vm: &mut Vm, o: Obj, hops: &mut u32) -> Result<Value> {
 
 /// `o.[[SetPrototypeOf]](proto)`: whether it was set.
 pub(crate) fn set_prototype_of(vm: &mut Vm, o: Obj, proto: Value) -> Result<bool> {
+    if crate::host_exotic::is_host_exotic(o) {
+        return crate::host_exotic::set_prototype_of(vm, o, proto);
+    }
     if !is_proxy(vm, o) {
         // §10.4.7.1: `%Object.prototype%`'s [[SetPrototypeOf]] is
         // SetImmutablePrototype, true only for the value it has (null).
@@ -1104,6 +1481,9 @@ pub(crate) fn set_prototype_of(vm: &mut Vm, o: Obj, proto: Value) -> Result<bool
 
 /// `o.[[IsExtensible]]()`.
 pub(crate) fn is_extensible(vm: &mut Vm, o: Obj) -> Result<bool> {
+    if crate::host_exotic::is_host_exotic(o) {
+        return crate::host_exotic::is_extensible(vm, o);
+    }
     if !is_proxy(vm, o) {
         return Ok(Vm::is_extensible(o));
     }
@@ -1122,6 +1502,9 @@ pub(crate) fn is_extensible(vm: &mut Vm, o: Obj) -> Result<bool> {
 
 /// `o.[[PreventExtensions]]()`: whether it now isn't extensible.
 pub(crate) fn prevent_extensions(vm: &mut Vm, o: Obj) -> Result<bool> {
+    if crate::host_exotic::is_host_exotic(o) {
+        return crate::host_exotic::prevent_extensions(vm, o);
+    }
     if !is_proxy(vm, o) {
         // (TypedArray [[PreventExtensions]]: a typed array whose length
         // may change can't be fixed.)
@@ -1154,26 +1537,24 @@ pub(crate) fn final_target(vm: &Vm, mut o: Obj) -> Result<Obj> {
 }
 
 /// `for … in`'s keys of `o`: its own enumerable string keys, then its
-/// prototypes' not seen before, through proxies' traps.
+/// prototypes' not seen before, through proxies' and host exotic traps.
 pub(crate) fn for_in_names(vm: &mut Vm, o: Obj) -> Result<Vec<Vec<u16>>> {
     // This follows the same shadowing rule as the ordinary path in
     // `Vm::for_in_key_array`; proxy traps must not turn it quadratic.
     // (The object the walk is at, a trap's result maybe, rooted.)
     let held = Scope::new(vm);
-    let _rooted = held.roots([object_value(o.ptr())]);
-    let slot = vm.handles.len() - 1;
+    let [cur_h] = held.roots([object_value(o.ptr())]);
     let mut seen: HashSet<Key> = HashSet::default();
     let mut out = Vec::new();
-    let mut cur = o;
     let mut hops = 0;
     loop {
-        for key in own_keys(vm, cur)? {
+        for key in own_keys(vm, cur_h.obj())? {
             if matches!(key, Key::Name(a) if crate::symbol::is_symbol_atom(vm, a)) || seen.contains(&key) {
                 continue;
             }
             // (A key a trap lists without a property hides nothing: only
             // one with a descriptor joins VisitedKeys, 14.7.5.10.2.1.)
-            let Some(d) = get_own_property(vm, cur, key)? else {
+            let Some(d) = get_own_property(vm, cur_h.obj(), key)? else {
                 continue;
             };
             seen.insert(key);
@@ -1186,22 +1567,70 @@ pub(crate) fn for_in_names(vm: &mut Vm, o: Obj) -> Result<Vec<Vec<u16>>> {
                 out.push(u);
             }
         }
-        let p = walk_prototype(vm, cur, &mut hops)?;
+        let p = walk_prototype(vm, cur_h.obj(), &mut hops)?;
         if !p.peek().is_cell() {
             return Ok(out);
         }
-        cur = Obj::of(p.peek());
-        vm.handles[slot] = p.peek();
+        cur_h.set(p.peek());
     }
 }
 
-/// IsArray(`v`): an array, or a proxy for one (a TypeError once revoked).
-pub(crate) fn is_array(vm: &Vm, v: Value) -> Result<bool> {
+/// Whether key `key` still exists as an enumerable property on `o` or its
+/// prototype chain for `for … in` (ECMA-262 §14.7.5.10.2.1): checks
+/// `[[GetOwnProperty]]` up the prototype chain without invoking `has` traps.
+/// Leaves JS `Proxy` objects to the up-front `for_in_names` snapshot so
+/// `getOwnPropertyDescriptor` traps are not invoked twice.
+pub(crate) fn for_in_has_key(vm: &mut Vm, o: Obj, key: Key) -> Result<bool> {
+    let mut held = None;
+    let sc = Scope::new(vm);
+    let [cur_h] = sc.roots([object_value(o.ptr())]);
+    let mut hops = 0;
+    let r = loop {
+        let cur = cur_h.obj();
+        if is_proxy(vm, cur) {
+            break Ok(true);
+        }
+        if crate::host_exotic::is_host_exotic(cur) {
+            hold_from_here(vm, key, &mut held);
+            if let Some(d) = crate::host_exotic::get_own_property(vm, cur, key)? {
+                break Ok(d.enumerable == Some(true));
+            }
+            let p = walk_prototype(vm, cur_h.obj(), &mut hops)?;
+            if !p.peek().is_cell() {
+                break Ok(false);
+            }
+            cur_h.set(p.peek());
+            continue;
+        }
+        if let Some(d) = vm.own_property(cur, key) {
+            break Ok(d.enumerable == Some(true));
+        }
+        let p = cur.shape().live().proto;
+        if !p.is_cell() {
+            break Ok(false);
+        }
+        cur_h.set(p);
+    };
+    if let Some(n) = held {
+        vm.unhold_atom(n);
+    }
+    r
+}
+
+/// IsArray(`v`): an array, a proxy for one, or a host exotic object whose
+/// `is_array` trap answers true (a TypeError once a JS proxy is revoked).
+pub(crate) fn is_array(vm: &mut Vm, v: Value) -> Result<bool> {
     if !is_object(v) {
         return Ok(false);
     }
     let o = final_target(vm, Obj::of(v))?;
-    Ok(o.class() == Class::Array)
+    if o.class() == Class::Array {
+        return Ok(true);
+    }
+    if o.class() == Class::Host {
+        return crate::host_exotic::is_array(vm, o);
+    }
+    Ok(false)
 }
 
 /// Proxy `o`'s target (a TypeError once revoked).

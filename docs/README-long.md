@@ -286,6 +286,26 @@ reference into the payload would be one across whatever JavaScript the
 host runs next. What the host wants to change in it, it puts in a `Cell`
 or a `RefCell`, as in anything else an `Rc` holds.
 
+Embedders with many host object kinds can register immutable per-VM
+classes with `s.register_class(cx::HostClassSpec { ... })` (`cx::HostClass`)
+and instantiate them with `s.new_host_object(&cls, data)` or
+`s.new_host_object_with_proto(&cls, data, proto)` (or install a class as
+a new realm's global object with `s.create_realm_with_host_global(&cls, data)`).
+A `HostClass` bundles a class identity checked in O(1) via
+`s.host_class_is(o, &cls)` / `s.host_data_of_class::<T>(o, &cls)` (and
+`FinalizeHandle::host_class_is` in finalizers), traced slot count,
+finalizer, prototype policy (`cx::ProtoPolicy`), optional Rust-side
+ECMAScript exotic internal-method traps (`cx::HostTraps`:
+`get_own_property`, `define_own_property`, `delete`, `own_keys`, `has`,
+`get`, `set`, `get_prototype`, `set_prototype`, `is_extensible`,
+`prevent_extensions`, `is_array`, `call`, `construct`), lazy-property `resolve` / `enumerate`
+hooks, and trap ordering (`cx::TrapOrder::TrapsFirst` or
+`cx::TrapOrder::PrototypeFirst`). Exotic behaviour is tracked per shape
+(`Shape::exotic`) rather than through the global JavaScript `Proxy`
+flags, so creating exotic host objects or lazy-resolve globals leaves
+inline caches, megamorphic caches, and compiled code on plain objects,
+arrays, and ordinary host objects untouched.
+
 A host object may also register an owner-thread finalizer with
 `s.host_object_with_finalizer(data, slots, finalize)` (`cx::HostFinalizer`),
 which runs once when a full collection finds the wrapper dead (after

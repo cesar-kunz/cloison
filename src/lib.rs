@@ -73,6 +73,7 @@ mod decorators;
 mod dispose;
 mod generator;
 pub mod handles;
+mod host_exotic;
 #[cfg(feature = "intl")]
 mod intl;
 mod json;

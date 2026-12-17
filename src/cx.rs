@@ -186,9 +186,13 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicU32;
 
 use crate::handles::HandleScope;
+use crate::object::{
+    Atom, SHAPE_HOST_CALLABLE, SHAPE_HOST_CONSTRUCT, SHAPE_HOST_DEFINE, SHAPE_HOST_DYN_PROTO, SHAPE_HOST_PROTO_FIRST,
+    SHAPE_HOST_RESOLVE, SHAPE_HOST_TRAPS_FIRST,
+};
 use crate::raw::{Live, ObjectPtr};
 use crate::value::Value;
-use crate::vm::{Global, Local, Vm};
+use crate::vm::{Global, Local, Result, Vm};
 
 /// A VM reached by pointer, for a host that the VM calls back into (see
 /// the [module](self)): held as `&RawCx`, never as `&mut`.
@@ -370,6 +374,13 @@ pub struct HostCall<'a> {
 // "Threads").
 impl !Send for HostCall<'_> {}
 impl !Sync for HostCall<'_> {}
+
+impl<'a> HostCall<'a> {
+    #[inline]
+    pub(crate) fn new(this: Value, args: &'a [Value], callee: Value, stamp: u64, new_target: Value) -> Self {
+        Self { this, args, callee, stamp, new_target }
+    }
+}
 
 impl HostCall<'_> {
     /// The receiver (`this`), as the call passed it: a host function
@@ -637,6 +648,16 @@ impl FinalizeCx<'_> {
         vm.host_slots(g.raw_value())
     }
 
+    /// Whether the live object held in `g` is a host object of `class`
+    /// (pointer-identity check). Panics if `g` or `class` belongs to
+    /// another VM.
+    pub fn host_class_is(&self, g: &Global, class: &HostClass) -> bool {
+        let vm = self.vm();
+        assert!(g.is_of(vm), "FinalizeCx::host_class_is: a Global of another VM");
+        assert!(class.is_of(vm), "FinalizeCx::host_class_is: a HostClass of another VM");
+        vm.host_class_of_val(g.raw_value()).is_some_and(|c| Rc::ptr_eq(c, &class.inner))
+    }
+
     /// Clear slot `i` of a live host object held in `g` to `undefined`
     /// without allocating. Panics if `g` belongs to another VM or is
     /// not a host object with more than `i` slots.
@@ -695,6 +716,374 @@ impl FinalizeHandle<'_> {
     pub fn external_bytes(&self) -> usize {
         self.host.external_bytes.get()
     }
+
+    /// The [`HostClass`] this dead object was created with, if any.
+    pub fn host_class(&self) -> Option<HostClass> {
+        self.host.class.as_ref().map(|c| HostClass { inner: Rc::clone(c) })
+    }
+
+    /// Whether this dead object was created with `class` (pointer
+    /// identity).
+    pub fn host_class_is(&self, class: &HostClass) -> bool {
+        self.host.class.as_ref().is_some_and(|c| Rc::ptr_eq(c, &class.inner))
+    }
+}
+
+/// A JavaScript property key passed to or returned from host exotic traps
+/// and descriptor operations: an array index (`0 .. u32::MAX`), an
+/// interned non-index string name, or a JavaScript symbol.
+///
+/// A [`PropertyKey::Symbol`] carries a [`Local`] tagged with the VM's
+/// current stamp, and a [`PropertyKey::Name`] passed to a host trap is
+/// kept alive only for the duration of that trap call unless it was pinned
+/// via [`Vm::intern`](crate::vm::Vm::intern) or
+/// [`HandleScope::intern`](crate::handles::HandleScope::intern). Root keys
+/// with [`HandleScope::root_key`](crate::handles::HandleScope::root_key)
+/// before any VM operation that may collect if you need them to survive
+/// across collections within a scope, or re-intern via `intern` to pin an
+/// atom for the lifetime of the VM.
+#[derive(Clone, Copy, Debug)]
+pub enum PropertyKey {
+    /// An array index (`0 .. u32::MAX`, e.g. `"0"`, `"42"`).
+    Index(u32),
+    /// A non-index string property name (compare directly against
+    /// [`HandleScope::intern`]; valid for the current trap call unless
+    /// rooted with [`HandleScope::root_key`] or pinned via `intern`).
+    Name(Atom),
+    /// A JavaScript symbol value.
+    Symbol(Local),
+}
+
+/// A JavaScript property descriptor, preserving absent fields (ECMA-262
+/// §6.2.6) for host exotic traps (`get_own_property`,
+/// `define_own_property`).
+///
+/// Any [`Local`] fields (`value`, `get`, `set`) carry the VM's current
+/// stamp: root them in a [`HandleScope`] before any VM operation that
+/// may collect.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PropertyDescriptor {
+    pub value: Option<Local>,
+    pub writable: Option<bool>,
+    pub get: Option<Local>,
+    pub set: Option<Local>,
+    pub enumerable: Option<bool>,
+    pub configurable: Option<bool>,
+}
+
+impl PropertyDescriptor {
+    /// A complete data descriptor.
+    pub fn data(value: Local, writable: bool, enumerable: bool, configurable: bool) -> Self {
+        PropertyDescriptor {
+            value: Some(value),
+            writable: Some(writable),
+            get: None,
+            set: None,
+            enumerable: Some(enumerable),
+            configurable: Some(configurable),
+        }
+    }
+
+    /// A complete accessor descriptor.
+    pub fn accessor(get: Option<Local>, set: Option<Local>, enumerable: bool, configurable: bool) -> Self {
+        PropertyDescriptor {
+            value: None,
+            writable: None,
+            get: Some(get.unwrap_or(Local::UNDEFINED)),
+            set: Some(set.unwrap_or(Local::UNDEFINED)),
+            enumerable: Some(enumerable),
+            configurable: Some(configurable),
+        }
+    }
+
+    /// Whether any accessor field (`get` or `set`) is present.
+    pub fn is_accessor(&self) -> bool {
+        self.get.is_some() || self.set.is_some()
+    }
+
+    /// Whether any data field (`value` or `writable`) is present.
+    pub fn is_data(&self) -> bool {
+        self.value.is_some() || self.writable.is_some()
+    }
+
+    /// Whether neither data nor accessor fields are present.
+    pub fn is_generic(&self) -> bool {
+        !self.is_accessor() && !self.is_data()
+    }
+}
+
+/// How instances of a [`HostClass`] obtain their initial prototype when
+/// created without an explicit prototype override.
+pub enum ProtoPolicy {
+    /// Use the current realm's `%Object.prototype%` (the default).
+    ObjectPrototype,
+    /// Use a `null` prototype (also forced automatically when a
+    /// `get_prototype` trap is installed).
+    Null,
+    /// Use a fixed prototype object (or `null`), kept rooted by this
+    /// [`Global`] for as long as the class lives.
+    Fixed(Global),
+    /// Compute the prototype from the current realm when an instance is
+    /// created. Must return an object or `null`.
+    FromRealm(fn(&RawCx) -> Result<Local>),
+}
+
+/// How a [`HostClass`]'s exotic traps interact with ordinary own
+/// properties and the static prototype chain on named operations
+/// (`[[Get]]`, `[[Set]]`, `[[HasProperty]]`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TrapOrder {
+    /// Traps run first, before ordinary own properties and the prototype
+    /// chain (ECMAScript exotic objects, `WindowProxy`, dead wrappers,
+    /// `[OverrideBuiltins]` DOM proxies).
+    #[default]
+    TrapsFirst,
+    /// Ordinary own properties and (for non-index keys, when no
+    /// `get_prototype` trap is installed) ordinary prototypes on the
+    /// prototype chain answer before traps run (WebIDL named-property
+    /// DOM proxies without `[OverrideBuiltins]`). Own and prototype hits
+    /// remain cacheable in inline and megamorphic caches; traps run only
+    /// on a miss or for integer indices.
+    PrototypeFirst,
+}
+
+/// Trap for `[[Call]]` on a callable [`HostClass`] instance.
+///
+/// Receives `call.callee()` (the host exotic object), `call.this()`, and
+/// the call arguments (`call.len()`, `call.arg(i)`).
+pub type HostCallTrap = fn(&RawCx, &HostCall<'_>) -> Result<Local>;
+
+/// Trap for `[[Construct]]` on a constructible [`HostClass`] instance.
+///
+/// Receives `call.callee()` (the host exotic object), `call.new_target()`
+/// (the constructor `new` named), and the call arguments. `call.this()` is
+/// `undefined`; the trap constructs and returns the resulting object
+/// itself, and returning a non-object throws a `TypeError`.
+pub type HostConstructTrap = fn(&RawCx, &HostCall<'_>) -> Result<Local>;
+
+/// Internal-method traps and lazy-resolution hooks for a [`HostClass`].
+///
+/// Every field defaults to `None` (ordinary object behaviour). Setting
+/// `resolve` or `enumerate` without exotic traps creates a lazy-resolve
+/// class whose resolved properties become ordinary shape slots and hit
+/// inline caches on subsequent accesses.
+///
+/// Unlike JavaScript `Proxy` handlers, host traps are trusted native code
+/// with no separate target object: the engine validates structural/type
+/// soundness (descriptor consistency, callable getters/setters,
+/// object-or-null prototypes, duplicate-free `own_keys`) rather than
+/// cross-checking ECMAScript §10.5 target invariants.
+#[derive(Clone, Copy, Default)]
+pub struct HostTraps {
+    /// `[[GetOwnProperty]](P)`.
+    pub get_own_property: Option<fn(&RawCx, Local, PropertyKey) -> Result<Option<PropertyDescriptor>>>,
+    /// `[[DefineOwnProperty]](P, Desc)`: `Ok(true)` if defined, `Ok(false)`
+    /// if rejected without throwing.
+    pub define_own_property: Option<fn(&RawCx, Local, PropertyKey, &PropertyDescriptor) -> Result<bool>>,
+    /// `[[Delete]](P)`: `Ok(true)` if deleted, `Ok(false)` if rejected.
+    pub delete: Option<fn(&RawCx, Local, PropertyKey) -> Result<bool>>,
+    /// `[[OwnPropertyKeys]]()`: own keys in ECMAScript order with no
+    /// duplicates.
+    pub own_keys: Option<fn(&RawCx, Local) -> Result<Vec<PropertyKey>>>,
+    /// `[[HasProperty]](P)`. When `None` on an exotic class, falls back
+    /// to ECMAScript `OrdinaryHasProperty` via `get_own_property` and
+    /// `get_prototype`.
+    pub has: Option<fn(&RawCx, Local, PropertyKey) -> Result<bool>>,
+    /// `[[Get]](P, Receiver)`. When `None` on an exotic class, falls back
+    /// to ECMAScript `OrdinaryGet` via `get_own_property` and
+    /// `get_prototype`.
+    pub get: Option<fn(&RawCx, Local, PropertyKey, Local) -> Result<Local>>,
+    /// `[[Set]](P, V, Receiver)`. When `None` on an exotic class, falls
+    /// back to ECMAScript `OrdinarySet` via `get_own_property`,
+    /// `get_prototype` and `define_own_property`.
+    pub set: Option<fn(&RawCx, Local, PropertyKey, Local, Local) -> Result<bool>>,
+    /// `[[GetPrototypeOf]]()`: must return an object or `null`.
+    /// Installing this trap forces a dynamic prototype (shape prototype
+    /// is `null` and `TrapOrder::TrapsFirst` applies).
+    pub get_prototype: Option<fn(&RawCx, Local) -> Result<Local>>,
+    /// `[[SetPrototypeOf]](V)`: `Ok(true)` if set, `Ok(false)` if rejected.
+    pub set_prototype: Option<fn(&RawCx, Local, Local) -> Result<bool>>,
+    /// `[[IsExtensible]]()`. When installed without `set_prototype` or
+    /// `define_own_property`, the ordinary fallback paths consult this trap
+    /// before changing the prototype or adding a new own property. A class
+    /// that overrides `is_extensible` should also provide
+    /// `prevent_extensions` if `Object.preventExtensions` should affect it.
+    pub is_extensible: Option<fn(&RawCx, Local) -> Result<bool>>,
+    /// `[[PreventExtensions]]()`: `Ok(true)` if now non-extensible.
+    pub prevent_extensions: Option<fn(&RawCx, Local) -> Result<bool>>,
+    /// `Array.isArray(o)` and `Object.prototype.toString` array tag
+    /// (for forwarding wrappers such as `WindowProxy` or `ObservableArray`).
+    pub is_array: Option<fn(&RawCx, Local) -> Result<bool>>,
+    /// `[[Call]](thisArgument, argumentsList)`: makes instances callable
+    /// (`typeof o === "function"`, `o(...)`, `Function.prototype.{call,apply,bind}`,
+    /// `Reflect.apply`, `instanceof`, etc.).
+    pub call: Option<HostCallTrap>,
+    /// `[[Construct]](argumentsList, newTarget)`: makes instances
+    /// constructible (`new o(...)`, `Reflect.construct`, `class C extends o`).
+    /// Must return an object (a non-object throws a `TypeError`). When set
+    /// without `call`, instances are still callable in the ECMAScript sense
+    /// (`typeof o === "function"`) and plain calls without `new` throw a
+    /// `TypeError`.
+    pub construct: Option<HostConstructTrap>,
+    /// Lazy-property resolve hook: called on an own-property miss (and
+    /// before deleting or redefining a missing property) to define `key`
+    /// as an ordinary own property on `target`. Returns `Ok(true)` if a
+    /// property was defined, `Ok(false)` otherwise. Reentrant lookups of
+    /// `(target, key)` while resolving skip the hook.
+    pub resolve: Option<fn(&RawCx, Local, PropertyKey) -> Result<bool>>,
+    /// Lazy-property enumerate hook: called before listing own keys
+    /// (`Object.keys`, `for..in`, `Object.getOwnPropertyNames`, etc.) so
+    /// the host can define remaining lazy properties onto `target`.
+    pub enumerate: Option<fn(&RawCx, Local) -> Result<()>>,
+}
+
+impl HostTraps {
+    /// Whether any exotic internal-method trap (beyond `resolve` and
+    /// `enumerate`) is installed.
+    pub(crate) fn has_exotic_traps(&self) -> bool {
+        self.get_own_property.is_some()
+            || self.define_own_property.is_some()
+            || self.delete.is_some()
+            || self.own_keys.is_some()
+            || self.has.is_some()
+            || self.get.is_some()
+            || self.set.is_some()
+            || self.get_prototype.is_some()
+            || self.set_prototype.is_some()
+            || self.is_extensible.is_some()
+            || self.prevent_extensions.is_some()
+            || self.is_array.is_some()
+    }
+
+    /// Whether either lazy-resolution hook is installed.
+    pub(crate) fn has_resolve_hooks(&self) -> bool {
+        self.resolve.is_some() || self.enumerate.is_some()
+    }
+}
+
+/// Specification passed to [`HandleScope::register_class`] to register an
+/// immutable [`HostClass`].
+pub struct HostClassSpec {
+    /// Diagnostic class name.
+    pub name: &'static str,
+    /// Number of GC-traced host value slots per instance.
+    pub slots: usize,
+    /// Initial prototype policy for instances of this class.
+    pub proto: ProtoPolicy,
+    /// Optional owner-thread finalizer run when an instance is reclaimed.
+    pub finalize: Option<HostFinalizer>,
+    /// Internal-method traps and lazy-resolution hooks.
+    pub traps: HostTraps,
+    /// Lookup order between ordinary own/prototype properties and traps.
+    pub trap_order: TrapOrder,
+}
+
+impl HostClassSpec {
+    /// A plain host class specification with `name`, no slots,
+    /// `%Object.prototype%`, no finalizer, and no traps.
+    pub fn plain(name: &'static str) -> Self {
+        HostClassSpec {
+            name,
+            slots: 0,
+            proto: ProtoPolicy::ObjectPrototype,
+            finalize: None,
+            traps: HostTraps::default(),
+            trap_order: TrapOrder::TrapsFirst,
+        }
+    }
+}
+
+pub(crate) struct HostClassInner {
+    pub(crate) vm_serial: u64,
+    pub(crate) name: &'static str,
+    pub(crate) slots: usize,
+    pub(crate) proto: ProtoPolicy,
+    pub(crate) finalize: Option<HostFinalizer>,
+    pub(crate) traps: HostTraps,
+    pub(crate) trap_order: TrapOrder,
+    pub(crate) shape_exotic: u8,
+}
+
+impl HostClassInner {
+    pub(crate) fn compute_shape_exotic(traps: &HostTraps, trap_order: TrapOrder) -> u8 {
+        let mut bits = if !traps.has_exotic_traps() {
+            if traps.has_resolve_hooks() { SHAPE_HOST_RESOLVE } else { 0 }
+        } else if traps.get_prototype.is_some() {
+            SHAPE_HOST_TRAPS_FIRST | SHAPE_HOST_DYN_PROTO
+        } else {
+            match trap_order {
+                TrapOrder::TrapsFirst => SHAPE_HOST_TRAPS_FIRST,
+                TrapOrder::PrototypeFirst => {
+                    SHAPE_HOST_PROTO_FIRST | if traps.define_own_property.is_some() { SHAPE_HOST_DEFINE } else { 0 }
+                }
+            }
+        };
+        if traps.call.is_some() || traps.construct.is_some() {
+            bits |= SHAPE_HOST_CALLABLE;
+        }
+        if traps.construct.is_some() {
+            bits |= SHAPE_HOST_CONSTRUCT;
+        }
+        bits
+    }
+}
+
+/// An immutable host class registered on one [`Vm`].
+///
+/// Cheap to clone (`Rc`-backed) and compared by pointer identity
+/// (`PartialEq` / `Eq`). Bound to the VM it was registered on and cannot
+/// cross threads:
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+/// assert_send::<cloison::cx::HostClass>();
+/// ```
+#[derive(Clone)]
+pub struct HostClass {
+    pub(crate) inner: Rc<HostClassInner>,
+}
+
+impl !Send for HostClass {}
+impl !Sync for HostClass {}
+
+impl PartialEq for HostClass {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for HostClass {}
+
+impl std::fmt::Debug for HostClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostClass")
+            .field("name", &self.inner.name)
+            .field("slots", &self.inner.slots)
+            .field("trap_order", &self.inner.trap_order)
+            .finish()
+    }
+}
+
+impl HostClass {
+    /// Diagnostic name the class was registered with.
+    pub fn name(&self) -> &'static str {
+        self.inner.name
+    }
+
+    /// Number of GC-traced host slots instances of this class carry.
+    pub fn slots(&self) -> usize {
+        self.inner.slots
+    }
+
+    /// Lookup order between ordinary properties/prototypes and traps.
+    pub fn trap_order(&self) -> TrapOrder {
+        self.inner.trap_order
+    }
+
+    /// Whether this class belongs to `vm`.
+    pub(crate) fn is_of(&self, vm: &Vm) -> bool {
+        self.inner.vm_serial == vm.serial
+    }
 }
 
 /// A host's data, as the VM holds it for the object naming it
@@ -717,6 +1106,10 @@ pub(crate) struct HostData {
     /// read by the background marker thread; credited back in
     /// `Vm::prune_host_data`).
     pub(crate) external_bytes: Cell<usize>,
+    /// The registered [`HostClass`] of this object, or `None` for a
+    /// classless plain host object. Written once at creation and never
+    /// replaced; never read by the background marker thread.
+    pub(crate) class: Option<Rc<HostClassInner>>,
 }
 
 impl Vm {

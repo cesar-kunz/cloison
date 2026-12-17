@@ -10,9 +10,9 @@
 
 script                          ; r1 callee
         CreateClosure Box
-        StaGlobal Box
+        CreateGlobalFunctionBinding Box, 0
         CreateClosure main
-        StaGlobal main
+        CreateGlobalFunctionBinding main, 0
         LdaGlobal main
         Star r1
         CallUndefined r1, r2, 0

@@ -412,7 +412,7 @@ fn value_rooted(
         // (With its slot in the shape, of a plain object's name.)
         let keys: Vec<(PKey, u32)> = match &st.keys {
             Some(k) => k.iter().map(|&k| (PKey::Str(k), u32::MAX)).collect(),
-            None if vm.proxies_exist && crate::proxy::is_proxy(vm, o) => {
+            None if crate::host_exotic::is_exotic(vm, o) => {
                 let mut ks = Vec::new();
                 for key in crate::proxy::enumerable_own_keys(vm, o)? {
                     let s = vm.mu().key_string(key).root(&sc);
@@ -745,7 +745,7 @@ fn internalize_value_raw(
         let keys: Vec<Key> = if array {
             let len = vm.length_of(v)?;
             (0..len as u32).map(Key::Index).collect()
-        } else if crate::proxy::is_proxy(vm, o) {
+        } else if crate::host_exotic::is_exotic(vm, o) {
             crate::proxy::enumerable_own_keys(vm, o)?
         } else {
             vm.own_keys(o).into_iter().filter(|&(_, e)| e).map(|(k, _)| k).collect()

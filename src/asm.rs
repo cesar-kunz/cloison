@@ -219,6 +219,10 @@ pub struct Module {
     /// The script's `var` and function names: globals made (`undefined`)
     /// before it runs (see `Vm::global_declarations`).
     pub declared: Vec<String>,
+    /// Non-Annex-B `var` and top-level function occurrences in source order
+    /// (preserving duplicates for exotic global `CanDeclareGlobalVar`
+    /// validation; excludes Annex B block-scoped function declarations).
+    pub plain_declared: Vec<String>,
     /// Which of `declared` are functions' (declarations at its top level).
     pub function_names: Vec<String>,
     /// Its own block-scoped names (`let`, `const`, `class`): a script's
@@ -230,6 +234,10 @@ pub struct Module {
     /// (B.3.2.2, B.3.2.3): no `var` where the global scope has a
     /// block-scoped binding of the name (see `Vm::annex_b_skipped`).
     pub annex_b: Vec<String>,
+    /// Top-level Annex B block-function declarations in exact source order
+    /// (preserving duplicates, matching `Gen::annex_b_slots` 1-to-1) for
+    /// interleaved exotic global instantiation before lexical bindings.
+    pub annex_b_decls: Vec<String>,
     /// How many upvalues the code of a direct `eval` borrows from the
     /// function it runs in (`js::compile_direct_eval_source`, through
     /// `ast::Program::eval_upvalues`), which is where its own
@@ -488,9 +496,11 @@ pub fn parse(src: &str) -> Result<Checked, String> {
         lexical: Vec::new(),
         constants: Vec::new(),
         annex_b: Vec::new(),
+        annex_b_decls: Vec::new(),
         functions,
         script,
         declared: Vec::new(),
+        plain_declared: Vec::new(),
         function_names: Vec::new(),
         eval_upvalues: 0,
     };

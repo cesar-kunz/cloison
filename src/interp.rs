@@ -1167,6 +1167,10 @@ handlers! {
             && (!(*vm).proxies_exist
                 || !(*vm).proxy_protos
                     && !(crate::props::is_object(v) && crate::proxy::is_proxy(&*vm, Obj::from_ptr(as_object(v)))))
+            && !(crate::props::is_object(v)
+                && Obj::from_ptr(as_object(v)).shape().live().exotic.get()
+                    & (crate::object::SHAPE_HOST_DYN_PROTO | crate::object::SHAPE_EXOTIC_PROTO)
+                    != 0)
         {
             let p = *Object::slot(as_object(acc), (*vm).function_prototype_loc);
             if crate::props::is_object(p) {
@@ -1225,16 +1229,60 @@ handlers! {
         next!(any, Op::InitGlobal.size(), acc)
     }
 
-    fn op_init_global_annex_b(pc, acc, regs, tag) {
+    fn op_create_global_function_binding(pc, acc, regs, tag) {
         let (_, name) = (*frame_code(regs)).ic(index_at(pc, 1));
+        let configurable = *pc.add(5) != 0;
+        let r = with_top_acc(regs, acc, |vm, a| {
+            let g = vm.global_obj();
+            if crate::host_exotic::is_exotic(vm, g) {
+                // ECMA-262 §9.1.1.4.18 CreateGlobalFunctionBinding(N, V, D):
+                // DefinePropertyOrThrow with the actual closure V, then Set(g, N, V, false).
+                let sc = crate::brand::Scope::new(vm);
+                let vh = sc.root(a.get());
+                let existing = crate::proxy::get_own_property(vm, g, crate::vm::Key::Name(name))?;
+                let desc = if existing.is_none() || existing.as_ref().is_some_and(|d| d.configurable == Some(true)) {
+                    crate::props::Desc::data(vh.v(), true, true, configurable)
+                } else {
+                    crate::props::Desc { value: Some(vh.v()), ..Default::default() }
+                };
+                let rd = crate::brand::Fresh::new(desc).root(&sc);
+                let g = vm.global_obj();
+                if !vm.define_own_property(g, crate::vm::Key::Name(name), &rd.desc())? {
+                    return Err(Error::type_error(format!(
+                        "Cannot declare global function '{}'",
+                        vm.atom_name(name)
+                    )));
+                }
+                let gv = object_value(vm.global);
+                let _ = crate::proxy::generic_set(vm, gv, crate::vm::Key::Name(name), vh.v(), gv)?;
+                return Ok(vh.v());
+            }
+            let (code, ic) = (&*frame_code(regs), index_at(pc, 1));
+            let res = vm.set_global_miss(code, ic, a.get()).map(|()| a.get());
+            vm.store_failed = false;
+            res
+        });
+        next_or_throw!(Op::CreateGlobalFunctionBinding.size(), r)
+    }
+
+    fn op_create_global_var_binding(pc, acc, regs, tag) {
+        let (_, name) = (*frame_code(regs)).ic(index_at(pc, 1));
+        let configurable = *pc.add(5) != 0;
         let vm = &mut *frame_vm(regs);
-        // (CreateGlobalVarBinding, ES2026 9.1.1.4.17: nothing if the
-        // global object has its own property by the name, an accessor's
-        // or a read-only one's (`var NaN;`) too, no Get nor Set.)
-        if vm.global_lexical_slot(name).is_some() || vm.global_has_own(name) || vm.annex_b_undefinable(name) {
-            next!(any, Op::InitGlobalAnnexB.size(), acc)
+        // (CreateGlobalVarBinding, ES2026 §9.1.1.4.17: nothing if blocked by a
+        // lexical binding, already an own property, or non-extensible.)
+        if vm.global_lexical_slot(name).is_some()
+            || (!crate::host_exotic::is_exotic(vm, vm.global_obj())
+                && (vm.global_has_own(name) || vm.annex_b_undefinable(name)))
+        {
+            next!(any, Op::CreateGlobalVarBinding.size(), acc)
         }
         let r = with_top_acc(regs, acc, |vm, a| {
+            let g = vm.global_obj();
+            if crate::host_exotic::is_exotic(vm, g) {
+                vm.create_exotic_global_var_binding(name, configurable)?;
+                return Ok(a.get());
+            }
             let (code, ic) = (&*frame_code(regs), index_at(pc, 1));
             let v = vm.get_global_typeof_miss(code, ic)?;
             // (`v`, maybe a getter's or a trap's only, held across the
@@ -1245,13 +1293,17 @@ handlers! {
             vm.store_failed = false;
             r
         });
-        next_or_throw!(Op::InitGlobalAnnexB.size(), r)
+        next_or_throw!(Op::CreateGlobalVarBinding.size(), r)
     }
 
     fn op_delete_global(pc, acc, regs, tag) {
         let vm = &mut *frame_vm(regs);
         let name = crate::js::lex::units_to_string(string_units(acc).unwrap_or(&[]));
         let a = vm.intern_name(&name);
+        if crate::host_exotic::chain_has_exotic(vm, vm.global_obj()) {
+            let r = with_top_acc(regs, acc, |vm, _| vm.delete_global_exotic(a));
+            next_or_throw!(Op::DeleteGlobal.size(), r.map(Value::from_bool))
+        }
         let r = vm.delete_global(a);
         next!(any, Op::DeleteGlobal.size(), Value::from_bool(r))
     }
@@ -1805,6 +1857,55 @@ handlers! {
         tail!(slow_sta_global, acc)
     }
 
+    fn op_resolve_global(pc, acc, regs, tag) {
+        let vm = &mut *frame_vm(regs);
+        let g = vm.global_obj();
+        let ex = g.shape().live().exotic.get();
+        if !crate::proxy::chain_has_proxy(vm, g) {
+            if ex & crate::object::SHAPE_EXOTIC_MOP == 0 {
+                next!(any, Op::ResolveGlobal.size(), Value::UNDEFINED)
+            }
+            if ex
+                & (crate::object::SHAPE_HOST_TRAPS_FIRST
+                    | crate::object::SHAPE_HOST_DYN_PROTO
+                    | crate::object::SHAPE_EXOTIC_PROTO
+                    | crate::object::SHAPE_HOST_DEFINE)
+                == 0
+            {
+                let (_, name) = (*frame_code(regs)).ic(index_at(pc, 1));
+                if g.shape().live().lookup(name).is_some() && vm.global_lexical_slot(name).is_none() {
+                    next!(any, Op::ResolveGlobal.size(), Value::UNDEFINED)
+                }
+            }
+        }
+        let r = with_top_acc(regs, acc, |vm, _| vm.resolve_global_exotic(&*frame_code(regs), index_at(pc, 1)));
+        next_or_throw!(Op::ResolveGlobal.size(), r)
+    }
+
+    fn op_sta_global_resolved(pc, acc, regs, tag) {
+        let g = (*frame_vm(regs)).global;
+        let ic = ic_at(regs, pc, 2);
+        if (*g).shape.get() == (*ic).shape && fits_field(tag, (*ic).holder as u64, acc) {
+            let at = Object::slot(g, (*ic).loc);
+            let v = as_named(tag, (*ic).holder as u64, acc);
+            crate::heap::store(g.cast(), at, v);
+            next!(any, Op::StaGlobalResolved.size(), acc)
+        }
+        tail!(slow_sta_global_resolved, acc)
+    }
+
+    fn op_sta_global_assign(pc, acc, regs, tag) {
+        let g = (*frame_vm(regs)).global;
+        let ic = ic_at(regs, pc, 1);
+        if (*g).shape.get() == (*ic).shape && fits_field(tag, (*ic).holder as u64, acc) {
+            let at = Object::slot(g, (*ic).loc);
+            let v = as_named(tag, (*ic).holder as u64, acc);
+            crate::heap::store(g.cast(), at, v);
+            next!(any, Op::StaGlobalAssign.size(), acc)
+        }
+        tail!(slow_sta_global_assign, acc)
+    }
+
     fn op_get_named(pc, acc, regs, tag) {
         let obj = *reg(pc, 1, regs);
         if is_cell(tag, obj) {
@@ -2071,7 +2172,7 @@ handlers! {
             let o = crate::object::Obj::from_ptr(as_object(obj));
             let i = key.as_i32_unchecked() as u32;
             if i < o.elems_len()
-                && fits_field(tag, o.shape().live().elems_code, acc)
+                && fits_field(tag, o.shape().live().elems_code.get(), acc)
                 && (*o.elems().add(i as usize) != Value::EMPTY || !(*frame_vm(regs)).indices_protected)
             {
                 let at = o.elems().add(i as usize);
@@ -2382,6 +2483,47 @@ handlers! {
             strict_store_check(vm, code, r, |vm| vm.atom_name(code.ic(index_at(pc, 1)).1).to_string()).map(|()| a.get())
         });
         next_or_throw!(Op::StaGlobal.size(), r)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slow_sta_global_resolved(pc, acc, regs, tag) {
+        let l = (*frame_vm(regs)).global_lexicals;
+        let ic = ic_at(regs, pc, 2);
+        if (*l).shape.get() == (*ic).shape && fits_field(tag, (*ic).holder as u64, acc) {
+            let at = Object::slot(l, (*ic).loc);
+            let v = as_named(tag, (*ic).holder as u64, acc);
+            crate::heap::store(l.cast(), at, v);
+            next!(any, Op::StaGlobalResolved.size(), acc)
+        }
+        let resolved = *reg(pc, 1, regs);
+        let r = with_top_acc(regs, acc, |vm, a| {
+            vm.store_failed = false;
+            let code = &*frame_code(regs);
+            let r = vm.set_global_resolved_miss(code, index_at(pc, 2), a.get(), resolved);
+            strict_store_check(vm, code, r, |vm| vm.atom_name(code.ic(index_at(pc, 2)).1).to_string()).map(|()| a.get())
+        });
+        next_or_throw!(Op::StaGlobalResolved.size(), r)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slow_sta_global_assign(pc, acc, regs, tag) {
+        let l = (*frame_vm(regs)).global_lexicals;
+        let ic = ic_at(regs, pc, 1);
+        if (*l).shape.get() == (*ic).shape && fits_field(tag, (*ic).holder as u64, acc) {
+            let at = Object::slot(l, (*ic).loc);
+            let v = as_named(tag, (*ic).holder as u64, acc);
+            crate::heap::store(l.cast(), at, v);
+            next!(any, Op::StaGlobalAssign.size(), acc)
+        }
+        let r = with_top_acc(regs, acc, |vm, a| {
+            vm.store_failed = false;
+            let code = &*frame_code(regs);
+            let r = vm.set_global_assign_miss(code, index_at(pc, 1), a.get());
+            strict_store_check(vm, code, r, |vm| vm.atom_name(code.ic(index_at(pc, 1)).1).to_string()).map(|()| a.get())
+        });
+        next_or_throw!(Op::StaGlobalAssign.size(), r)
     }
 
     #[cold]
@@ -4449,6 +4591,7 @@ unsafe fn to_primitive_object(vm: &mut Vm, v: Value, hint: u8) -> Value {
         // its symbol, which ToString and ToNumber then refuse.)
         if vm.to_primitive_defined
             || crate::vm::wrapped(v).is_some_and(crate::symbol::is_symbol)
+            || crate::host_exotic::chain_has_host_exotic(Obj::from_ptr(as_object(v)))
             || vm.proxies_exist && crate::proxy::is_proxy(vm, Obj::from_ptr(as_object(v)))
         {
             let fail = |vm: &mut Vm, e: Error| {
@@ -4535,6 +4678,13 @@ unsafe fn to_primitive_object(vm: &mut Vm, v: Value, hint: u8) -> Value {
                     vm.run_native(|vm| native(vm, v, crate::brand::Args::NONE))
                 }),
                 Class::Function => call_function(vm, m, v, &[]),
+                Class::Host if crate::host_exotic::is_callable_host(Obj::of(m)) => {
+                    if vm.native_top.is_null() {
+                        vm.conv_redo = true;
+                        return Value::UNDEFINED;
+                    }
+                    call_function(vm, m, v, &[])
+                }
                 _ => continue,
             };
             match r {
@@ -4784,7 +4934,11 @@ static TABLE: Table = {
     t[Op::DeleteProperty as usize] = op_delete_property;
     t[Op::DeleteGlobal as usize] = op_delete_global;
     t[Op::InitGlobal as usize] = op_init_global;
-    t[Op::InitGlobalAnnexB as usize] = op_init_global_annex_b;
+    t[Op::CreateGlobalFunctionBinding as usize] = op_create_global_function_binding;
+    t[Op::CreateGlobalVarBinding as usize] = op_create_global_var_binding;
+    t[Op::ResolveGlobal as usize] = op_resolve_global;
+    t[Op::StaGlobalResolved as usize] = op_sta_global_resolved;
+    t[Op::StaGlobalAssign as usize] = op_sta_global_assign;
     t[Op::LdaCallee as usize] = op_lda_callee;
     t[Op::DefineAccessor as usize] = op_define_accessor;
     t[Op::CreateRegExp as usize] = op_create_regexp;
@@ -5089,7 +5243,7 @@ unsafe fn ic_at(regs: *mut Value, pc: *const u8, off: usize) -> *mut Ic {
 /// frame top recorded (compiled code's runtime calls, see [`with_top_acc`]).
 /// Or a native that writes, in a conversion that may be redone
 /// (`Vm::conv_replays`).
-const NO_TOP: &str = "calling a function from here (compiled code)";
+pub(crate) const NO_TOP: &str = "calling a function from here (compiled code)";
 
 /// Whether `f` is a native a conversion may run and then run again, when
 /// it is redone (see [`to_primitive_hint`]): one that only reads.
@@ -5156,7 +5310,7 @@ pub(crate) fn call_function(vm: &mut Vm, f: Value, this: Value, args: &[Value]) 
     if vm.conv_failed() && !vm.conv_redo {
         return Err(vm.take_conv_error());
     }
-    if !f.is_cell() || !matches!(Obj::of(f).class(), Class::Function | Class::Native) {
+    if !crate::props::is_callable(f) {
         return Err(Error::type_error(format!("{} is not a function", crate::vm::shown(f))));
     }
     with_args_on_stack(vm, args, |vm, args| call_function_on(vm, f, this, args))
@@ -5235,6 +5389,19 @@ fn call_function_on(vm: &mut Vm, f: Value, this: Value, args: &[Value]) -> crate
             // (Its conversion's exception thrown to its caller, a native
             // maybe: not left for it to go on. The interpreter's calls
             // check after `call_other` themselves.)
+            if vm.conv_failed() {
+                return Err(vm.take_conv_error());
+            }
+            return r;
+        }
+        if Obj::of(f).class() == Class::Host {
+            if vm.native_top.is_null() {
+                return Err(Error::unsupported(NO_TOP));
+            }
+            let a = crate::brand::Args::rooted(args);
+            let r = vm.rooted(&[f, this], |vm| {
+                if vm.running() { vm.call_own(f, this, a) } else { vm.call_other(f, this, args) }
+            });
             if vm.conv_failed() {
                 return Err(vm.take_conv_error());
             }

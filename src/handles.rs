@@ -311,6 +311,79 @@ impl std::fmt::Display for ScopedError<'_> {
     }
 }
 
+/// A property key rooted in a [`HandleScope`]: an array index, a
+/// non-index string [`Atom`], or a rooted symbol handle.
+///
+/// Keys returned by [`HandleScope`] methods ([`HandleScope::root_key`],
+/// [`HandleScope::own_property_keys`], [`HandleScope::own_property_keys_ordinary`],
+/// [`HandleScope::to_property_key`]) root both symbol handles and name
+/// atoms for the lifetime of the scope so neither can be reclaimed or
+/// reused while the scope is open.
+#[derive(Clone, Copy, Debug)]
+pub enum ScopedPropertyKey<'s> {
+    Index(u32),
+    Name(Atom),
+    Symbol(ScopedLocal<'s>),
+}
+
+/// A property descriptor whose value/getter/setter handles are rooted in
+/// a [`HandleScope`], preserving absent fields (ECMA-262 §6.2.6).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ScopedPropertyDescriptor<'s> {
+    pub value: Option<ScopedLocal<'s>>,
+    pub writable: Option<bool>,
+    pub get: Option<ScopedLocal<'s>>,
+    pub set: Option<ScopedLocal<'s>>,
+    pub enumerable: Option<bool>,
+    pub configurable: Option<bool>,
+}
+
+impl<'s> ScopedPropertyDescriptor<'s> {
+    /// A complete data descriptor.
+    pub fn data(value: ScopedLocal<'s>, writable: bool, enumerable: bool, configurable: bool) -> Self {
+        ScopedPropertyDescriptor {
+            value: Some(value),
+            writable: Some(writable),
+            get: None,
+            set: None,
+            enumerable: Some(enumerable),
+            configurable: Some(configurable),
+        }
+    }
+
+    /// A complete accessor descriptor.
+    pub fn accessor(
+        get: Option<ScopedLocal<'s>>,
+        set: Option<ScopedLocal<'s>>,
+        enumerable: bool,
+        configurable: bool,
+    ) -> Self {
+        ScopedPropertyDescriptor {
+            value: None,
+            writable: None,
+            get,
+            set,
+            enumerable: Some(enumerable),
+            configurable: Some(configurable),
+        }
+    }
+
+    /// Whether any accessor field (`get` or `set`) is present.
+    pub fn is_accessor(&self) -> bool {
+        self.get.is_some() || self.set.is_some()
+    }
+
+    /// Whether any data field (`value` or `writable`) is present.
+    pub fn is_data(&self) -> bool {
+        self.value.is_some() || self.writable.is_some()
+    }
+
+    /// Whether neither data nor accessor fields are present.
+    pub fn is_generic(&self) -> bool {
+        !self.is_accessor() && !self.is_data()
+    }
+}
+
 /// What a scope's operations give: a value of the scope's, or what was
 /// thrown.
 pub type ScopedResult<'s, T = ScopedLocal<'s>> = std::result::Result<T, ScopedError<'s>>;
@@ -353,6 +426,8 @@ pub struct HandleScope<'vm, 's> {
     cx: &'vm RawCx,
     /// The depth of `vm.handles` it found, and leaves.
     base: usize,
+    /// The depth of `vm.handle_atoms` it found, and leaves.
+    atom_base: usize,
     /// Which scope of the open ones it is (`Vm::host_scopes`): it roots
     /// only while it is the innermost.
     depth: usize,
@@ -361,10 +436,11 @@ pub struct HandleScope<'vm, 's> {
 
 impl Drop for HandleScope<'_, '_> {
     fn drop(&mut self) {
-        let (base, depth) = (self.base, self.depth);
+        let (base, atom_base, depth) = (self.base, self.atom_base, self.depth);
         let vm = self.vm_mut();
         vm.host_scopes = depth - 1;
         vm.handles.truncate(base);
+        vm.handle_atoms.truncate(atom_base);
     }
 }
 
@@ -405,9 +481,9 @@ impl HandleScope<'_, '_> {
         // SAFETY: nothing of the VM's runs between here and the call.
         let vm = unsafe { cx.vm_mut() };
         assert_eq!(vm.heap.gc.in_finalize, 0, "HandleScope opened inside a host finalizer");
-        let (base, depth) = (vm.handles.len(), vm.host_scopes + 1);
+        let (base, atom_base, depth) = (vm.handles.len(), vm.handle_atoms.len(), vm.host_scopes + 1);
         vm.host_scopes = depth;
-        f(&mut HandleScope { cx, base, depth, brand: PhantomData })
+        f(&mut HandleScope { cx, base, atom_base, depth, brand: PhantomData })
     }
 }
 
@@ -442,6 +518,16 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         let slot = vm.handles.len();
         vm.handles.push(v);
         ScopedLocal { slot, brand: PhantomData }
+    }
+
+    /// Root atom `a` in this scope so `prune_atoms` cannot reclaim or
+    /// reuse it while this scope is open.
+    fn root_atom(&mut self, a: Atom) -> Atom {
+        let depth = self.depth;
+        let vm = self.vm_mut();
+        assert!(vm.host_scopes == depth, "HandleScope: rooting while a scope opened in it is open");
+        vm.root_handle_atom(a);
+        a
     }
 
     /// The value in `l`'s slot now.
@@ -705,6 +791,27 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     pub fn create_realm(&mut self) -> Realm {
         let vm = self.vm_mut();
         Realm { vm: vm.serial, index: crate::realm::create(vm) }
+    }
+
+    /// Create a new realm whose global object is a host object of `class`
+    /// carrying `data` (with standard intrinsics installed onto it before
+    /// its resolve/exotic hooks activate). When `class` uses
+    /// [`crate::cx::ProtoPolicy::FromRealm`] (and has no `get_prototype`
+    /// trap), the callback runs inside the newly initialized realm to
+    /// choose the global's prototype and any error is returned. Panics if
+    /// `class` belongs to another VM.
+    pub fn create_realm_with_host_global<T: 'static>(
+        &mut self,
+        class: &crate::cx::HostClass,
+        data: std::rc::Rc<T>,
+    ) -> ScopedResult<'s, Realm> {
+        let vm = self.vm_mut();
+        assert!(class.is_of(vm), "create_realm_with_host_global: a HostClass of another VM");
+        let index = match crate::realm::create_with_host_global(vm, std::rc::Rc::clone(&class.inner), data) {
+            Ok(i) => i,
+            Err(e) => return Err(self.error(e)),
+        };
+        Ok(Realm { vm: vm.serial, index })
     }
 
     /// `r`'s index in this VM, or a panic if `r` is another VM's: a
@@ -995,6 +1102,72 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.vm_mut().set_host_slot(o, i, v);
     }
 
+    /// Register an immutable [`crate::cx::HostClass`] bound to this VM.
+    pub fn register_class(&mut self, spec: crate::cx::HostClassSpec) -> crate::cx::HostClass {
+        self.vm_mut().register_host_class(spec)
+    }
+
+    /// Create a host object of registered `class` carrying `data`, using
+    /// the class's [`crate::cx::ProtoPolicy`] (or `null` if `class` has a
+    /// dynamic `get_prototype` trap).
+    pub fn new_host_object<T: 'static>(
+        &mut self,
+        class: &crate::cx::HostClass,
+        data: std::rc::Rc<T>,
+    ) -> ScopedResult<'s> {
+        let r = self.vm_mut().host_object_of_class(class, data, None);
+        match r {
+            Ok(o) => Ok(self.root_value(crate::object::object_value(o.ptr()))),
+            Err(e) => Err(self.error(e)),
+        }
+    }
+
+    /// Create a host object of registered `class` carrying `data` with
+    /// explicit initial prototype `proto` (must be an object or `null`;
+    /// ignored when `class` installs a dynamic `get_prototype` trap).
+    pub fn new_host_object_with_proto<T: 'static>(
+        &mut self,
+        class: &crate::cx::HostClass,
+        data: std::rc::Rc<T>,
+        proto: ScopedLocal<'s>,
+    ) -> ScopedLocal<'s> {
+        let p = self.value(proto);
+        let o = self
+            .vm_mut()
+            .host_object_of_class(class, data, Some(p))
+            .expect("explicit prototype does not invoke FromRealm");
+        self.root_value(crate::object::object_value(o.ptr()))
+    }
+
+    /// The [`crate::cx::HostClass`] of `o`, if `o` is a host object made
+    /// with one.
+    pub fn host_class_of(&self, o: ScopedLocal<'s>) -> Option<crate::cx::HostClass> {
+        let v = self.value(o);
+        self.vm().host_class_of_val(v).map(|inner| crate::cx::HostClass { inner: std::rc::Rc::clone(inner) })
+    }
+
+    /// Whether `o` is a host object of `class` (O(1) pointer identity).
+    /// Panics if `class` belongs to another VM.
+    pub fn host_class_is(&self, o: ScopedLocal<'s>, class: &crate::cx::HostClass) -> bool {
+        let vm = self.vm();
+        assert!(class.is_of(vm), "HandleScope::host_class_is: a HostClass of another VM");
+        vm.host_class_of_val(self.value(o)).is_some_and(|c| std::rc::Rc::ptr_eq(c, &class.inner))
+    }
+
+    /// Unwrap `o`'s payload as `Rc<T>` only if `o` is a host object of
+    /// `class` (checked by pointer identity before downcasting). Panics
+    /// if `class` belongs to another VM.
+    pub fn host_data_of_class<T: 'static>(
+        &self,
+        o: ScopedLocal<'s>,
+        class: &crate::cx::HostClass,
+    ) -> Option<std::rc::Rc<T>> {
+        if !self.host_class_is(o, class) {
+            return None;
+        }
+        self.host_data::<T>(o)
+    }
+
     /// The payload of a host object ([`HandleScope::host_object`]) or a
     /// host function ([`HandleScope::host_function_with`]), cloned out:
     /// `None` for any other value, and for a `T` that is not the type it
@@ -1118,6 +1291,296 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// host operations again (see [`Vm::clear_termination`]).
     pub fn clear_termination(&mut self) -> crate::vm::Result<()> {
         self.vm_mut().clear_termination()
+    }
+
+    /// Root a [`crate::cx::PropertyKey`] in this scope.
+    pub fn root_key(&mut self, k: crate::cx::PropertyKey) -> ScopedPropertyKey<'s> {
+        match k {
+            crate::cx::PropertyKey::Index(i) => ScopedPropertyKey::Index(i),
+            crate::cx::PropertyKey::Name(a) => {
+                self.vm().check_host_atom(a, "HandleScope::root_key");
+                ScopedPropertyKey::Name(self.root_atom(a))
+            }
+            crate::cx::PropertyKey::Symbol(l) => ScopedPropertyKey::Symbol(self.root(l)),
+        }
+    }
+
+    /// Extract a [`crate::cx::PropertyKey`] tagged with the VM's current
+    /// stamp from a rooted [`ScopedPropertyKey`].
+    pub fn unrooted_key(&self, k: ScopedPropertyKey<'s>) -> crate::cx::PropertyKey {
+        match k {
+            ScopedPropertyKey::Index(i) => crate::cx::PropertyKey::Index(i),
+            ScopedPropertyKey::Name(a) => crate::cx::PropertyKey::Name(a),
+            ScopedPropertyKey::Symbol(s) => crate::cx::PropertyKey::Symbol(self.unrooted(s)),
+        }
+    }
+
+    /// Root a [`crate::cx::PropertyDescriptor`] in this scope.
+    pub fn root_descriptor(&mut self, d: crate::cx::PropertyDescriptor) -> ScopedPropertyDescriptor<'s> {
+        ScopedPropertyDescriptor {
+            value: d.value.map(|l| self.root(l)),
+            writable: d.writable,
+            get: d.get.map(|l| self.root(l)),
+            set: d.set.map(|l| self.root(l)),
+            enumerable: d.enumerable,
+            configurable: d.configurable,
+        }
+    }
+
+    /// Extract a [`crate::cx::PropertyDescriptor`] tagged with the VM's
+    /// current stamp from a rooted [`ScopedPropertyDescriptor`].
+    pub fn unrooted_descriptor(&self, d: ScopedPropertyDescriptor<'s>) -> crate::cx::PropertyDescriptor {
+        crate::cx::PropertyDescriptor {
+            value: d.value.map(|s| self.unrooted(s)),
+            writable: d.writable,
+            get: d.get.map(|s| self.unrooted(s)),
+            set: d.set.map(|s| self.unrooted(s)),
+            enumerable: d.enumerable,
+            configurable: d.configurable,
+        }
+    }
+
+    /// Convert a JavaScript value `v` to a [`ScopedPropertyKey`] (ECMA-262
+    /// `ToPropertyKey`).
+    pub fn to_property_key(&mut self, v: ScopedLocal<'s>) -> ScopedResult<'s, ScopedPropertyKey<'s>> {
+        let raw = self.value(v);
+        let vm = self.vm_mut();
+        let k = if !vm.running() { vm.host_to_property_key(raw) } else { crate::intrinsics::to_property_key(vm, raw) };
+        match k {
+            Ok(key) => Ok(self.internal_key_to_scoped(key)),
+            Err(e) => Err(self.error(e)),
+        }
+    }
+
+    /// Convert a [`ScopedPropertyKey`] to its JavaScript string or symbol
+    /// value.
+    pub fn key_to_value(&mut self, k: ScopedPropertyKey<'s>) -> ScopedLocal<'s> {
+        match k {
+            ScopedPropertyKey::Index(i) => {
+                let v = self.vm_mut().key_string(crate::vm::Key::Index(i));
+                self.root_value(v)
+            }
+            ScopedPropertyKey::Name(a) => {
+                self.vm().check_host_atom(a, "HandleScope::key_to_value");
+                let v = self.vm_mut().atom_string(a);
+                self.root_value(v)
+            }
+            ScopedPropertyKey::Symbol(s) => s,
+        }
+    }
+
+    /// The string representation of a non-symbol [`ScopedPropertyKey`], or
+    /// `None` for a symbol key.
+    pub fn key_string(&self, k: ScopedPropertyKey<'s>) -> Option<String> {
+        match k {
+            ScopedPropertyKey::Index(i) => Some(i.to_string()),
+            ScopedPropertyKey::Name(a) => {
+                let vm = self.vm();
+                vm.check_host_atom(a, "HandleScope::key_string");
+                Some(vm.atom_name(a).to_string())
+            }
+            ScopedPropertyKey::Symbol(_) => None,
+        }
+    }
+
+    /// The UTF-16 code units of a non-symbol [`ScopedPropertyKey`]
+    /// (preserving lone surrogates), or `None` for a symbol key.
+    pub fn key_utf16(&self, k: ScopedPropertyKey<'s>) -> Option<Vec<u16>> {
+        match k {
+            ScopedPropertyKey::Index(i) => Some(i.to_string().encode_utf16().collect()),
+            ScopedPropertyKey::Name(a) => {
+                let vm = self.vm();
+                vm.check_host_atom(a, "HandleScope::key_utf16");
+                let mut u = Vec::new();
+                crate::js::lex::string_units(vm.atom_name(a), &mut u);
+                Some(u)
+            }
+            ScopedPropertyKey::Symbol(_) => None,
+        }
+    }
+
+    fn scoped_key_to_internal(&mut self, k: ScopedPropertyKey<'s>, who: &str) -> ScopedResult<'s, crate::vm::Key> {
+        let hk = self.unrooted_key(k);
+        let r = crate::host_exotic::host_key_to_internal(self.vm_mut(), hk, who);
+        self.done(r)
+    }
+
+    fn internal_key_to_scoped(&mut self, k: crate::vm::Key) -> ScopedPropertyKey<'s> {
+        match k {
+            crate::vm::Key::Index(i) => ScopedPropertyKey::Index(i),
+            crate::vm::Key::Name(a) => match crate::symbol::atom_symbol(self.vm(), a) {
+                Some(sym) => ScopedPropertyKey::Symbol(self.root_value(sym)),
+                None => ScopedPropertyKey::Name(self.root_atom(a)),
+            },
+        }
+    }
+
+    fn internal_desc_to_scoped(&mut self, d: crate::props::Desc) -> ScopedPropertyDescriptor<'s> {
+        ScopedPropertyDescriptor {
+            value: d.value.map(|v| self.root_value(v)),
+            writable: d.writable,
+            get: d.get.map(|v| self.root_value(v)),
+            set: d.set.map(|v| self.root_value(v)),
+            enumerable: d.enumerable,
+            configurable: d.configurable,
+        }
+    }
+
+    /// `Reflect.getOwnPropertyDescriptor(o, key)`: preserves absent fields
+    /// and invokes proxy/host traps.
+    pub fn get_own_property_descriptor(
+        &mut self,
+        o: ScopedLocal<'s>,
+        key: ScopedPropertyKey<'s>,
+    ) -> ScopedResult<'s, Option<ScopedPropertyDescriptor<'s>>> {
+        let k = self.scoped_key_to_internal(key, "HandleScope::get_own_property_descriptor")?;
+        let raw = self.value(o);
+        let r = self.vm_mut().host_get_own_property(raw, k, false);
+        match r {
+            Ok(Some(d)) => Ok(Some(self.internal_desc_to_scoped(d))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(self.error(e)),
+        }
+    }
+
+    /// Read an ordinary own property descriptor directly from `o`,
+    /// bypassing proxy and host traps (for inspecting own expandos stored
+    /// on a host object).
+    pub fn get_own_property_ordinary(
+        &mut self,
+        o: ScopedLocal<'s>,
+        key: ScopedPropertyKey<'s>,
+    ) -> ScopedResult<'s, Option<ScopedPropertyDescriptor<'s>>> {
+        let k = self.scoped_key_to_internal(key, "HandleScope::get_own_property_ordinary")?;
+        let raw = self.value(o);
+        let r = self.vm_mut().host_get_own_property(raw, k, true);
+        match r {
+            Ok(Some(d)) => Ok(Some(self.internal_desc_to_scoped(d))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(self.error(e)),
+        }
+    }
+
+    /// `Reflect.defineProperty(o, key, desc)`: returns `Ok(true)` if
+    /// defined, `Ok(false)` if rejected without throwing, and `Err` if a
+    /// trap or validation threw.
+    pub fn define_property(
+        &mut self,
+        o: ScopedLocal<'s>,
+        key: ScopedPropertyKey<'s>,
+        desc: &ScopedPropertyDescriptor<'s>,
+    ) -> ScopedResult<'s, bool> {
+        let k = self.scoped_key_to_internal(key, "HandleScope::define_property")?;
+        let hd = self.unrooted_descriptor(*desc);
+        let d = match crate::host_exotic::host_desc_to_internal(self.vm(), &hd, false, "HandleScope::define_property") {
+            Ok(d) => d,
+            Err(e) => return Err(self.error(e)),
+        };
+        let raw = self.value(o);
+        let r = self.vm_mut().host_define_property(raw, k, &d, false);
+        self.done(r)
+    }
+
+    /// Define an ordinary own property directly on `o`, bypassing proxy
+    /// and host traps (for storing own expandos or resolving lazy
+    /// properties directly on a host object).
+    pub fn define_own_property_ordinary(
+        &mut self,
+        o: ScopedLocal<'s>,
+        key: ScopedPropertyKey<'s>,
+        desc: &ScopedPropertyDescriptor<'s>,
+    ) -> ScopedResult<'s, bool> {
+        let k = self.scoped_key_to_internal(key, "HandleScope::define_own_property_ordinary")?;
+        let hd = self.unrooted_descriptor(*desc);
+        let d = match crate::host_exotic::host_desc_to_internal(
+            self.vm(),
+            &hd,
+            false,
+            "HandleScope::define_own_property_ordinary",
+        ) {
+            Ok(d) => d,
+            Err(e) => return Err(self.error(e)),
+        };
+        let raw = self.value(o);
+        let r = self.vm_mut().host_define_property(raw, k, &d, true);
+        self.done(r)
+    }
+
+    /// Delete an ordinary own property directly from `o`, bypassing proxy
+    /// and host traps.
+    pub fn delete_own_property_ordinary(
+        &mut self,
+        o: ScopedLocal<'s>,
+        key: ScopedPropertyKey<'s>,
+    ) -> ScopedResult<'s, bool> {
+        let k = self.scoped_key_to_internal(key, "HandleScope::delete_own_property_ordinary")?;
+        let raw = self.value(o);
+        let r = self.vm_mut().host_delete_ordinary(raw, k);
+        self.done(r)
+    }
+
+    /// `Reflect.ownKeys(o)`: indices, strings, then symbols, through traps.
+    pub fn own_property_keys(&mut self, o: ScopedLocal<'s>) -> ScopedResult<'s, Vec<ScopedPropertyKey<'s>>> {
+        let raw = self.value(o);
+        let keys = match self.vm_mut().host_own_keys(raw, false) {
+            Ok(ks) => ks,
+            Err(e) => return Err(self.error(e)),
+        };
+        Ok(keys.into_iter().map(|k| self.internal_key_to_scoped(k)).collect())
+    }
+
+    /// Ordinary own keys of `o` (indices, strings, then symbols),
+    /// bypassing proxy and host traps.
+    pub fn own_property_keys_ordinary(&mut self, o: ScopedLocal<'s>) -> ScopedResult<'s, Vec<ScopedPropertyKey<'s>>> {
+        let raw = self.value(o);
+        let keys = match self.vm_mut().host_own_keys(raw, true) {
+            Ok(ks) => ks,
+            Err(e) => return Err(self.error(e)),
+        };
+        Ok(keys.into_iter().map(|k| self.internal_key_to_scoped(k)).collect())
+    }
+
+    /// `Reflect.getPrototypeOf(o)`.
+    pub fn get_prototype(&mut self, o: ScopedLocal<'s>) -> ScopedResult<'s> {
+        let raw = self.value(o);
+        let r = self.vm_mut().host_get_prototype(raw);
+        match r {
+            Ok(v) => Ok(self.root_value(v)),
+            Err(e) => Err(self.error(e)),
+        }
+    }
+
+    /// `Reflect.isExtensible(o)`.
+    pub fn is_extensible(&mut self, o: ScopedLocal<'s>) -> ScopedResult<'s, bool> {
+        let raw = self.value(o);
+        let r = self.vm_mut().host_is_extensible(raw);
+        self.done(r)
+    }
+
+    /// `Reflect.preventExtensions(o)`.
+    pub fn prevent_extensions(&mut self, o: ScopedLocal<'s>) -> ScopedResult<'s, bool> {
+        let raw = self.value(o);
+        let r = self.vm_mut().host_prevent_extensions(raw);
+        self.done(r)
+    }
+
+    /// `Array.isArray(v)`.
+    pub fn is_array(&mut self, v: ScopedLocal<'s>) -> ScopedResult<'s, bool> {
+        let raw = self.value(v);
+        let r = self.vm_mut().host_is_array(raw);
+        self.done(r)
+    }
+
+    /// Whether any JavaScript `Proxy` has been made on this VM.
+    #[doc(hidden)]
+    pub fn proxies_active(&self) -> bool {
+        self.vm().proxies_active()
+    }
+
+    /// Whether any JavaScript `Proxy` has become a prototype on this VM.
+    #[doc(hidden)]
+    pub fn proxy_protos_active(&self) -> bool {
+        self.vm().proxy_protos_active()
     }
 
     /// `Reflect.setPrototypeOf(o, proto)`, `proto` an object or null:
@@ -1324,8 +1787,9 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// round go with it), and `lift` for this one's values there.
     pub fn scope<R>(&mut self, f: impl for<'i> FnOnce(&mut HandleScope<'_, 'i>, Lift<'s, 'i>) -> R) -> R {
         let base = self.vm().handles.len();
+        let atom_base = self.vm().handle_atoms.len();
         let depth = self.open();
-        f(&mut HandleScope { cx: self.cx, base, depth, brand: PhantomData }, Lift { brand: PhantomData })
+        f(&mut HandleScope { cx: self.cx, base, atom_base, depth, brand: PhantomData }, Lift { brand: PhantomData })
     }
 
     /// [`HandleScope::scope`] whose result, a value or what was thrown,
@@ -1338,8 +1802,9 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     ) -> ScopedResult<'s> {
         let to = self.root_value(Value::UNDEFINED);
         let base = self.vm().handles.len();
+        let atom_base = self.vm().handle_atoms.len();
         let depth = self.open();
-        let mut inner = HandleScope { cx: self.cx, base, depth, brand: PhantomData };
+        let mut inner = HandleScope { cx: self.cx, base, atom_base, depth, brand: PhantomData };
         let r = f(&mut inner, Lift { brand: PhantomData });
         let (from, r) = match r {
             Ok(l) => (Some(l.slot), Ok(())),

@@ -1,9 +1,10 @@
 // A proxy on the global object's prototype chain answers whether a
-// global exists (its `has`), and takes stores to globals the global
-// object hasn't (its `set`). A strict store to one it says doesn't exist
-// is a ReferenceError, a sloppy one goes to `set` (the spec's PutValue;
-// V8 skips `has` for stores, QuickJS throws on the sloppy one).
-// expect: 42 number undefined ReferenceError ReferenceError false false has zz,get zz,has zq,set zs=1,set zn=2,has zs,set zs=3,has zm
+// global exists (its `has`, during ResolveBinding and GetBindingValue /
+// SetMutableBinding), and takes stores to globals the global object
+// hasn't (its `set`). A strict store to one it says doesn't exist is a
+// ReferenceError, a sloppy one goes to `set` (the spec's PutValue; V8
+// skips `has` for stores, QuickJS throws on the sloppy one).
+// expect: 42 number undefined ReferenceError ReferenceError false false has zz,get zz,has zq,has zs,set zs=1,has zn,set zn=2,set zs=3,has zm
 
 var log = [];
 var P = new Proxy(Object.getPrototypeOf(globalThis), {

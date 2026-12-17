@@ -1244,11 +1244,14 @@ pub(crate) fn global_eval<'v>(vm: &'v mut Vm, source: &[u16], strict: bool) -> R
 fn global_eval_raw(vm: &mut Vm, source: &[u16], strict: bool) -> Result<Value> {
     let place = crate::vm::EvalPlace::Global { strict };
     let hash = Vm::eval_hash(source, place);
-    let (code, kept) = match vm.cached_eval(source, place, hash) {
+    match vm.cached_eval(source, place, hash) {
         Some(e) => {
             let (code, globals) = (e.code, e.globals.clone().expect("a global eval's"));
-            vm.global_declarations(&globals, true)?;
-            (code, true)
+            let annex_b_skipped = vm.global_declarations(&globals, true)?;
+            vm.with_exotic_annex_b_skipped(annex_b_skipped, |vm| {
+                let g = object_value(vm.global);
+                crate::interp::run_script_with(vm, code, g, true, std::ptr::null_mut())
+            })
         }
         None => {
             let units: Box<[u16]> = source.into();
@@ -1256,15 +1259,17 @@ fn global_eval_raw(vm: &mut Vm, source: &[u16], strict: bool) -> Result<Value> {
             let compile =
                 if strict { crate::js::compile_strict_eval_source } else { crate::js::compile_indirect_eval_source };
             let module = compile(&src).map_err(crate::intrinsics::eval_error)?;
-            vm.global_declarations(&module, true)?;
+            let annex_b_skipped = vm.global_declarations(&module, true)?;
             let globals = crate::asm::Module {
                 functions: Vec::new(),
                 script: 0,
                 declared: module.declared.clone(),
+                plain_declared: module.plain_declared.clone(),
                 function_names: module.function_names.clone(),
                 lexical: Vec::new(),
                 constants: Vec::new(),
                 annex_b: module.annex_b.clone(),
+                annex_b_decls: module.annex_b_decls.clone(),
                 // Only the declarations are read from this one.
                 eval_upvalues: 0,
             };
@@ -1275,16 +1280,21 @@ fn global_eval_raw(vm: &mut Vm, source: &[u16], strict: bool) -> Result<Value> {
                 code,
                 own_strict: strict,
                 declared: std::rc::Rc::new([]),
+                plain_declared: std::rc::Rc::new([]),
+                function_names: std::rc::Rc::new([]),
                 annex_b: std::rc::Rc::new([]),
+                annex_b_decls: std::rc::Rc::new([]),
                 globals: Some(std::rc::Rc::new(globals)),
                 used: 0,
                 recent: true,
             };
-            (code, vm.keep_eval(hash, e))
+            let kept = vm.keep_eval(hash, e);
+            vm.with_exotic_annex_b_skipped(annex_b_skipped, |vm| {
+                let g = object_value(vm.global);
+                crate::interp::run_script_with(vm, code, g, kept, std::ptr::null_mut())
+            })
         }
-    };
-    let g = object_value(vm.global);
-    crate::interp::run_script_with(vm, code, g, kept, std::ptr::null_mut())
+    }
 }
 
 /// `$262.evalScript(src)`: `src` run as a script of its own.
@@ -1293,9 +1303,9 @@ fn eval_script(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let src = crate::js::lex::Source::from_units(string_units(x).unwrap_or(&[]));
     let module =
         crate::js::compile_script_lazy_source(&src).map_err(|e| Error(format!("SyntaxError: {e}"), None, 0))?;
-    vm.declare_script(&module)?;
+    let annex_b_skipped = vm.declare_script(&module)?;
     let code = vm.load(module);
-    crate::interp::run_script_at(vm, code)
+    vm.with_exotic_annex_b_skipped(annex_b_skipped, |vm| crate::interp::run_script_at(vm, code))
 }
 
 /// `$262.gc()`: a full collection now (`Vm::collect_full_now`).
@@ -1396,7 +1406,7 @@ const BOUND_INLINE: usize = 1024;
 /// `args` in hidden slots after those of its `length` and `name`, which
 /// are properties from the start.
 fn function_bind(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
-    if !this.is_cell() || !matches!(Obj::of(this).class(), Class::Function | Class::Native) {
+    if !crate::props::is_callable(this) {
         return Err(Error::type_error("Bind must be called on a function"));
     }
     let target = Obj::of(this);
@@ -1404,7 +1414,7 @@ fn function_bind(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
     // (Held across the `length` and `name` reads, which may run JS: a
     // proxy's `getPrototypeOf` may give one nothing else holds.)
     let sc = Scope::new(vm);
-    let proto = sc.root(if vm.proxies_exist {
+    let proto = sc.root(if crate::host_exotic::is_exotic(vm, target) {
         crate::proxy::get_prototype_of(vm, target)?
     } else {
         target.shape().live().proto
@@ -1418,7 +1428,8 @@ fn function_bind(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
         target.flags() & (crate::object::FN_LENGTH_DELETED | crate::object::FN_NAME_DELETED) == 0
             && s.lookup(a_length).is_none()
             && s.lookup(a_name).is_none()
-            && !(vm.proxies_exist && crate::proxy::is_proxy(vm, target))
+            && target.class() != Class::Host
+            && !crate::host_exotic::is_exotic(vm, target)
     };
     let mut units: Vec<u16> = Vec::with_capacity(32);
     units.extend(b"bound ".iter().map(|&c| c as u16));
@@ -1571,6 +1582,9 @@ pub(crate) fn function_to_string(vm: &mut Vm, this: Value, _: Args<'_>) -> Resul
         return Err(Error::type_error("Function.prototype.toString requires that 'this' be a Function"));
     }
     let o = Obj::of(this);
+    if o.class() == Class::Host {
+        return Ok(str_value(vm, "function () { [native code] }"));
+    }
     let code = o.code().live();
     let bound = is_bound(o);
     if o.class() == Class::Function
@@ -1850,39 +1864,44 @@ pub(crate) fn object_to_string(vm: &mut Vm, this: Value, _: Args<'_>) -> Result<
             "Object"
         }
     };
-    let tag = if this.is_undefined() {
-        "Undefined"
-    } else if this.is_null() {
-        "Null"
-    } else if this.is_cell() {
-        let o = Obj::of(this);
-        match o.class() {
-            Class::Array => "Array",
-            Class::Function | Class::Native => "Function",
-            Class::String => "String",
-            Class::Date => "Date",
-            Class::RegExp => "RegExp",
-            Class::Wrapper => primitive_tag(wrapped(this).unwrap()),
-            Class::Plain if o.flags() & crate::object::ERROR != 0 => "Error",
-            Class::Plain
-                if {
-                    let mark = vm.intern_name(ARGUMENTS_MARK);
-                    vm.own_property(o, crate::vm::Key::Name(mark)).is_some()
-                } =>
-            {
-                "Arguments"
+    let tag =
+        if this.is_undefined() {
+            "Undefined"
+        } else if this.is_null() {
+            "Null"
+        } else if this.is_cell() {
+            let o = Obj::of(this);
+            match o.class() {
+                Class::Array => "Array",
+                Class::Native if vm.proxies_exist && crate::proxy::is_proxy(vm, o) => {
+                    if crate::proxy::is_array(vm, this)? { "Array" } else { "Function" }
+                }
+                Class::Function | Class::Native => "Function",
+                Class::String => "String",
+                Class::Date => "Date",
+                Class::RegExp => "RegExp",
+                Class::Wrapper => primitive_tag(wrapped(this).unwrap()),
+                Class::Plain if o.flags() & crate::object::ERROR != 0 => "Error",
+                Class::Plain
+                    if {
+                        let mark = vm.intern_name(ARGUMENTS_MARK);
+                        vm.own_property(o, crate::vm::Key::Name(mark)).is_some()
+                    } =>
+                {
+                    "Arguments"
+                }
+                // (Map, Set, Promise, a symbol… have no builtinTag of their
+                // own, §20.1.3.6 steps 5-14: their prototype's
+                // @@toStringTag names them, and with it deleted they are
+                // `[object Object]`.)
+                // (A proxy of an array, or a host exotic object answering is_array.)
+                Class::Proxy | Class::Host if crate::proxy::is_array(vm, this)? => "Array",
+                Class::Host if crate::host_exotic::is_callable_host(o) => "Function",
+                _ => "Object",
             }
-            // (Map, Set, Promise, a symbol… have no builtinTag of their
-            // own, §20.1.3.6 steps 5-14: their prototype's
-            // @@toStringTag names them, and with it deleted they are
-            // `[object Object]`.)
-            // (A proxy of an array is one.)
-            Class::Proxy if crate::proxy::is_array(vm, this)? => "Array",
-            _ => "Object",
-        }
-    } else {
-        primitive_tag(this)
-    };
+        } else {
+            primitive_tag(this)
+        };
     // `@@toStringTag`, if a string: read off ToObject(this), so a
     // primitive's comes from its prototype with the wrapper as receiver.
     if !this.is_undefined()
@@ -3861,7 +3880,7 @@ fn replace(vm: &mut Vm, this: Value, a: &[Value], all: bool) -> Result<Value> {
     if vm.conv_failed() {
         return Err(vm.take_conv_error());
     }
-    let func = replacement.is_cell() && matches!(Obj::of(replacement).class(), Class::Function | Class::Native);
+    let func = crate::props::is_callable(replacement);
     let template = if func { std::borrow::Cow::Borrowed(&[][..]) } else { units(replacement) };
     if !func && vm.conv_failed() {
         return Err(vm.take_conv_error());
@@ -4446,7 +4465,7 @@ fn pristine_slow(vm: &mut Vm, rx: Value, k: Option<usize>) -> Result<bool> {
     // (Without calling a getter: the generic algorithms will. Not through
     // a proxy, whose traps they call.)
     let o = Obj::of(rx);
-    if crate::proxy::chain_has_proxy(vm, o) {
+    if crate::host_exotic::chain_has_exotic(vm, o) {
         return Ok(false);
     }
     // Whether slot `slot` of `h` holds `regexp_fns[i]` (a getter's from 6
@@ -4467,7 +4486,7 @@ fn pristine_slow(vm: &mut Vm, rx: Value, k: Option<usize>) -> Result<bool> {
     }
     // (The prototype's all the builtins: relied on, for the next time.)
     let rp = unsafe { Obj::from_ptr(vm.regexp_prototype) };
-    if crate::proxy::is_proxy(vm, rp) {
+    if crate::host_exotic::is_exotic(vm, rp) {
         return Ok(true);
     }
     vm.make_prototype(rp);
@@ -4984,7 +5003,7 @@ fn builtin_species(g: Value) -> bool {
 #[inline(never)]
 fn species_pristine_slow(vm: &mut Vm, r: Value) -> bool {
     let o = Obj::of(r);
-    if crate::proxy::chain_has_proxy(vm, o) {
+    if crate::host_exotic::chain_has_exotic(vm, o) {
         return false;
     }
     let a_c = vm.a_constructor;

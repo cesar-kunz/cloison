@@ -159,7 +159,7 @@ fn reflect_set(vm: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
     let key = to_property_key(vm, arg(&a, 1))?;
     let receiver = if a.len() > 3 { a[3] } else { object_value(o.ptr()) };
     let v = arg(&a, 2);
-    if crate::proxy::chain_has_proxy(vm, o) {
+    if crate::host_exotic::chain_has_exotic(vm, o) {
         return crate::proxy::generic_set(vm, object_value(o.ptr()), key, v, receiver).map(Value::from_bool);
     }
     ordinary_set(vm, object_value(o.ptr()), key, v, receiver).map(Value::from_bool)

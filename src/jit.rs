@@ -1074,7 +1074,7 @@ extern "C" fn cloison_rt_for_in_keys(a: Value, b: Value, regs: *mut Value) -> u6
 fn rt_for_in_keys(vm: Value, v: Value, regs: *mut Value) -> u64 {
     unsafe {
         let vm = &mut *(vm.to_bits() as *mut crate::vm::Vm);
-        if v.is_cell() && crate::proxy::chain_has_proxy(vm, Obj::from_ptr(crate::object::as_object(v))) {
+        if v.is_cell() && crate::host_exotic::chain_has_exotic(vm, Obj::from_ptr(crate::object::as_object(v))) {
             return 0;
         }
         vm.safepoint(regs);
@@ -1495,6 +1495,9 @@ extern "C" fn cloison_rt_delete_global(a: Value, b: Value) -> u64 {
 
 fn rt_delete_global(_: Value, b: Value) -> u64 {
     let vm = unsafe { &mut *crate::interp::current_vm() };
+    if crate::host_exotic::chain_has_exotic(vm, vm.global_obj()) {
+        return 0;
+    }
     let name = crate::js::lex::units_to_string(crate::vm::string_units(b).unwrap_or(&[]));
     let a = vm.intern_name(&name);
     Value::from_bool(vm.delete_global(a)).to_bits()
@@ -1756,7 +1759,12 @@ fn rt_instance_of(args: Value, _: Value) -> u64 {
         cache[k].set(InstanceOfEntry { shape, proto: off as u64, result: 0 });
         off
     };
-    if v.is_cell() && !(vm.proxies_exist && proxy_on_chain(vm, v)) {
+    if v.is_cell()
+        && Obj::of(v).shape().live().exotic.get()
+            & (crate::object::SHAPE_HOST_DYN_PROTO | crate::object::SHAPE_EXOTIC_PROTO)
+            == 0
+        && !(vm.proxies_exist && proxy_on_chain(vm, v))
+    {
         unsafe {
             rely_on_protos_in(vm, Obj::of(v).shape().live().proto);
             let p = *fo.ptr().cast::<u8>().add(off as usize).cast::<Value>();
@@ -3149,6 +3157,12 @@ struct Insn {
     /// two registers after it, its window the arguments (see
     /// [`Lowering::super_call`]).
     superc: bool,
+    /// An `LdaUndefined` decoded from `ResolveGlobal`: valid only while the
+    /// global object and its prototype chain are non-exotic.
+    resolve_global: bool,
+    /// A `StaGlobal` decoded from `StaGlobalResolved`: `reg` holds the
+    /// resolution result for bailout to the interpreter.
+    resolved_global: bool,
 }
 
 impl Insn {
@@ -3180,6 +3194,7 @@ impl Insn {
             // (An `assume` refines its register's copies: they must still
             // be its copies there.)
             || self.assume != 0
+            || self.resolved_global
             || !self.bail
                 && matches!(
                     self.op,
@@ -3337,6 +3352,8 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
             let mut forward = false;
             let mut delete = 0;
             let mut for_in = false;
+            let mut resolve_global = false;
+            let mut resolved_global = false;
             // `PushLiteral`: a `push` onto the literal's array (see
             // `Insn::native`, `Insn::own_push`).
             let mut native = 0;
@@ -3387,6 +3404,15 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 // compiled code leaves where that misses, where the
                 // interpreter gives `undefined` for a missing global.)
                 Op::LdaGlobalInsideTypeof if vm => Op::LdaGlobal,
+                Op::ResolveGlobal if vm => {
+                    resolve_global = true;
+                    Op::LdaUndefined
+                }
+                Op::StaGlobalResolved if vm => {
+                    resolved_global = true;
+                    Op::StaGlobal
+                }
+                Op::StaGlobalAssign if vm => Op::StaGlobal,
                 op => op,
             };
             match op {
@@ -3448,6 +3474,7 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 Op::LdaCallee if vm => {}
                 // (The VM's pending target's address: the lowering's.)
                 Op::LdaNewTarget if vm => {}
+                Op::LdaUndefined if vm && resolve_global => imm = index_at(code, pc + 1) as i32,
                 Op::Nop | Op::Return | Op::LdaTrue | Op::LdaFalse | Op::LdaUndefined | Op::LdaNull | Op::LdaHole => {}
                 // (The binding's name, for the interpreter's error: an
                 // exit leaves the throw to it.)
@@ -3457,6 +3484,7 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 op if op.plain() != op => unreachable!("decoded as plain jumps"),
                 // The inline-cache slot goes in `imm`.
                 Op::GetNamed | Op::SetNamed if vm => (reg, imm) = (code[pc + 1], index_at(code, pc + 2) as i32),
+                Op::StaGlobal if vm && resolved_global => (reg, imm) = (code[pc + 1], index_at(code, pc + 2) as i32),
                 Op::LdaGlobal | Op::StaGlobal if vm => imm = index_at(code, pc + 1) as i32,
                 Op::Mov if vm => (reg, reg2) = (code[pc + 1], code[pc + 2]),
                 // The capacity in `imm`.
@@ -3543,6 +3571,8 @@ fn decode(code: &[u8], vm: bool) -> Vec<Insn> {
                 close: false,
                 soft: false,
                 superc: false,
+                resolve_global,
+                resolved_global,
             }
         })
         .collect();
@@ -4026,7 +4056,12 @@ fn exact_transition(s: u64, name: Atom) -> Option<Prop> {
     use crate::object::{ACCESSOR, Class, READ_ONLY};
     let vm = unsafe { &*crate::interp::current_vm() };
     let shape = unsafe { &*(s as *const Shape) };
-    if shape.class != Class::Plain || shape.unique || vm.proxy_protos || shape.lookup(name).is_some() {
+    if shape.class != Class::Plain
+        || shape.unique
+        || shape.exotic.get() & crate::object::SHAPE_EXOTIC_MOP != 0
+        || vm.proxy_protos
+        || shape.lookup(name).is_some()
+    {
         return None;
     }
     let new = vm.find_transition(shape, name, 0)?;
@@ -4073,7 +4108,18 @@ fn proto_load_holds(s: u64, name: Atom, holder: *mut Object, loc: i32) -> bool {
     use crate::object::ACCESSOR;
     let vm = unsafe { &*crate::interp::current_vm() };
     let shape = (s as *const Shape).live();
-    if shape.dictionary || vm.proxy_protos || shape.lookup(name).is_some() || vm.may_answer_slotless(shape.class, name)
+    let ex = shape.exotic.get();
+    if shape.dictionary
+        || vm.proxy_protos
+        || ex
+            & (crate::object::SHAPE_HOST_RESOLVE
+                | crate::object::SHAPE_HOST_TRAPS_FIRST
+                | crate::object::SHAPE_HOST_DYN_PROTO
+                | crate::object::SHAPE_EXOTIC_PROTO)
+            != 0
+        || (ex & crate::object::SHAPE_HOST_PROTO_FIRST != 0 && holder == vm.missing_holder)
+        || shape.lookup(name).is_some()
+        || vm.may_answer_slotless(shape.class, name)
     {
         return false;
     }
@@ -4968,6 +5014,10 @@ struct Spec<'a> {
     /// A prototype's indices are protected (see `Vm::protect_indices`):
     /// element stores through the interpreter.
     indices_protected: bool,
+    /// Whether `ResolveGlobal` cannot be elided on this realm's global
+    /// object (exotic traps or unresolved slot on a lazy-resolve global):
+    /// bail only that instruction instead of refusing to compile the function.
+    bail_resolve_global: bool,
     /// A fixed-length buffer has been detached, or one made immutable (see
     /// `Vm::views_detached`): typed array elements through the stencils
     /// checking the view's buffer (`tget_*_d*`, `tset_*_d*`),
@@ -5131,7 +5181,10 @@ fn typed_lengths_standard() -> bool {
     let name = vm.a_length;
     let sp = vm.typed_array_prototype;
     unsafe {
-        if sp.is_null() || Obj::from_ptr(sp).flags() & PROTOTYPE == 0 || crate::proxy::is_proxy(vm, Obj::from_ptr(sp)) {
+        if sp.is_null()
+            || Obj::from_ptr(sp).flags() & PROTOTYPE == 0
+            || crate::host_exotic::is_exotic(vm, Obj::from_ptr(sp))
+        {
             return false;
         }
         let ss = Obj::from_ptr(sp).shape().live();
@@ -5151,7 +5204,7 @@ fn typed_lengths_standard() -> bool {
             if s.dictionary
                 || s.lookup(name).is_some()
                 || s.proto != crate::object::object_value(sp)
-                || crate::proxy::is_proxy(vm, p)
+                || crate::host_exotic::is_exotic(vm, p)
             {
                 return false;
             }
@@ -5195,7 +5248,7 @@ fn typed_length_known(t: Ty) -> bool {
         let o = as_object(p);
         unsafe {
             if Obj::from_ptr(o).flags() & PROTOTYPE == 0
-                || crate::proxy::is_proxy(vm, Obj::from_ptr(o))
+                || crate::host_exotic::is_exotic(vm, Obj::from_ptr(o))
                 || vm.virtual_own(Obj::from_ptr(o), name).is_some()
             {
                 return false;
@@ -5297,7 +5350,7 @@ fn select(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
 /// has exactly it (relied on, as by `select_cached`).
 fn push_keeps_shape(s: u64, v: Ty, spec: &Spec) -> bool {
     let s = (s as *const Shape).live();
-    if s.class != crate::object::Class::Array || s.elems_code == crate::layout::NO_ELEMENTS {
+    if s.class != crate::object::Class::Array || s.elems_code.get() == crate::layout::NO_ELEMENTS {
         return false;
     }
     match (s.elems, v) {
@@ -5873,18 +5926,24 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             let Some(vm) = spec.feedback.map(|f| f[insn.frame as usize].vm) else {
                 return Sel::new("bail", "", out);
             };
-            let class = |s: u64| unsafe { (*(s as *const Shape)).class };
+            let shape_info = |s: u64| unsafe {
+                let s = &*(s as *const Shape);
+                (s.class, s.exotic.get())
+            };
             let name = match st.acc {
                 I32 | F64 => Some("number"),
                 // (A native function's shape doesn't tell one with the
                 // [[IsHTMLDDA]] internal slot, "undefined": none exists
                 // unless `js::set_html_dda`.)
-                Ty::Obj(s) | Ty::Ext(s) if class(s) == crate::object::Class::Native && crate::js::html_dda() => None,
-                Ty::Obj(s) | Ty::Ext(s) => Some(match class(s) {
-                    crate::object::Class::String => "string",
-                    crate::object::Class::Symbol => "symbol",
-                    crate::object::Class::BigInt => "bigint",
-                    crate::object::Class::Function | crate::object::Class::Native => "function",
+                Ty::Obj(s) | Ty::Ext(s) if shape_info(s).0 == crate::object::Class::Native && crate::js::html_dda() => {
+                    None
+                }
+                Ty::Obj(s) | Ty::Ext(s) => Some(match shape_info(s) {
+                    (crate::object::Class::String, _) => "string",
+                    (crate::object::Class::Symbol, _) => "symbol",
+                    (crate::object::Class::BigInt, _) => "bigint",
+                    (crate::object::Class::Function | crate::object::Class::Native, _) => "function",
+                    (crate::object::Class::Host, ex) if ex & crate::object::SHAPE_HOST_CALLABLE != 0 => "function",
                     _ => "object",
                 }),
                 _ => None,
@@ -6166,6 +6225,7 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             };
             ("jlt_smi", case)
         }
+        Op::LdaUndefined if insn.resolve_global && spec.bail_resolve_global => ("bail", ""),
         Op::LdaTrue | Op::LdaFalse | Op::LdaUndefined | Op::LdaNull | Op::LdaHole => {
             out.acc = Any;
             let base = match insn.op {
@@ -6357,7 +6417,7 @@ fn select_types(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
             let array =
                 reg.shape().is_some_and(|s| unsafe { (*(s as *const Shape)).class == crate::object::Class::Array });
             let elems = match reg {
-                Ty::Obj(s) if unsafe { (*(s as *const Shape)).elems_code } != crate::layout::NO_ELEMENTS => {
+                Ty::Obj(s) if unsafe { (*(s as *const Shape)).elems_code.get() } != crate::layout::NO_ELEMENTS => {
                     Some(unsafe { (*(s as *const Shape)).elems })
                 }
                 _ => None,
@@ -10333,8 +10393,39 @@ impl JitCode {
         // The collector scans the VM stack that far past a frame.
         let cur = crate::interp::current_vm();
         let kept_from = if cur.is_null() { 0 } else { unsafe { (*cur).heap.kept_mark() } };
+        let mut bail_resolve_global = false;
         if !cur.is_null() {
-            unsafe { (*cur).max_frame = (*cur).max_frame.max(nregs + interp::HEADER) };
+            unsafe {
+                let vm = &mut *cur;
+                vm.max_frame = vm.max_frame.max(nregs + interp::HEADER);
+                if insns.iter().any(|i| i.resolve_global) {
+                    let g = vm.global_obj();
+                    let ex = g.shape().live().exotic.get();
+                    let can_elide = !crate::proxy::chain_has_proxy(vm, g)
+                        && (ex & crate::object::SHAPE_EXOTIC_MOP == 0
+                            || (ex
+                                & (crate::object::SHAPE_HOST_TRAPS_FIRST
+                                    | crate::object::SHAPE_HOST_DYN_PROTO
+                                    | crate::object::SHAPE_EXOTIC_PROTO
+                                    | crate::object::SHAPE_HOST_DEFINE)
+                                == 0
+                                && feedback.is_some_and(|fb| {
+                                    insns.iter().filter(|i| i.resolve_global).all(|i| {
+                                        let name = fb[i.frame as usize].name(i);
+                                        g.shape().live().lookup(name).is_some()
+                                            && vm.global_lexical_slot(name).is_none()
+                                    })
+                                })));
+                    if can_elide {
+                        let s = g.shape();
+                        rely_on_protos_of(s as u64);
+                        s.live().relied.set(true);
+                        s.live().lineage_relied.set(true);
+                    } else {
+                        bail_resolve_global = true;
+                    }
+                }
+            }
         }
         let actual = if opts.specialize { actual } else { TypeState::any(nregs) };
         let widened = opts.specialize.then_some(widened);
@@ -10612,6 +10703,7 @@ impl JitCode {
                 rets: &rets,
                 stable_ok,
                 indices_protected: !cur.is_null() && unsafe { (*cur).indices_protected },
+                bail_resolve_global,
                 views_detached: !cur.is_null() && unsafe { (*cur).views_detached },
                 checked_length_views: !cur.is_null() && unsafe { (*cur).checked_length_views },
                 fixed_from: direct_base,
@@ -13840,6 +13932,8 @@ fn synth(op: Op, reg: u8, frame: usize, pc: usize) -> Insn {
         close: false,
         soft: false,
         superc: false,
+        resolve_global: false,
+        resolved_global: false,
     }
 }
 
@@ -14287,7 +14381,7 @@ fn split_temps(
                 break;
             }
             if j.reg as usize == r && j.op != Op::Star {
-                if !j.reads_reg() || matches!(j.op, Op::Mov | Op::CreateArguments) {
+                if !j.reads_reg() || matches!(j.op, Op::Mov | Op::CreateArguments | Op::StaGlobal) {
                     break;
                 }
                 reads.push(k);
@@ -16481,13 +16575,14 @@ impl Lowering<'_> {
                 let ic = self.out.fbs[frame].ic(i.ic as usize);
                 let (fo, other) = unsafe { ((*ic).holder, (*ic.add(1)).holder) };
                 let vm = unsafe { &*self.state.vm };
+                let array_proto_exotic = crate::host_exotic::chain_has_exotic(vm, vm.array_prototype_obj());
                 let realm = f.code.live().realm;
                 let native = match (fo, i.imm) {
                     // (Without a receiver: a leaf native of one argument,
                     // which takes none, `isNaN(x)`.)
                     (f, 1) if i.op == Op::CallUndefined && leaf_native(f, realm) => 13,
                     _ if i.op == Op::CallUndefined => 0,
-                    (f, 1) if f == vm.array_push_fn && !vm.indices_protected => 1,
+                    (f, 1) if f == vm.array_push_fn && !vm.indices_protected && !array_proto_exotic => 1,
                     (f, 0) if f == vm.array_pop_fn => 2,
                     (f, 1) if f == vm.char_code_at_fn => 4,
                     (f, 1) if f == vm.from_char_code_fn => 5,
@@ -21730,6 +21825,9 @@ extern "C" fn cloison_rt_array_push(a: Value, b: Value, regs: *mut Value) -> Val
 
 fn rt_array_push(a: Value, v: Value, regs: *mut Value) -> Value {
     let vm = unsafe { &mut *crate::interp::current_vm() };
+    if a.is_cell() && crate::host_exotic::chain_has_exotic(vm, Obj::of(a)) {
+        return Value::EMPTY;
+    }
     vm.safepoint(regs);
     crate::vm::array_push(vm, a, &[v]).expect("a push onto an array")
 }

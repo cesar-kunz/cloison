@@ -541,8 +541,21 @@ fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<b
     let held = Scope::new(vm);
     let _held = held.roots([resolve, reject]);
     let next = head + REQUEST as i32;
-    if vm.length_of(q)? <= next as f64 {
+    let len = vm.length_of(q)? as i32;
+    if len <= next {
         vm.set_array_length(Obj::of(q), Value::from_i32(0))?;
+        set(vm, st, AG_HEAD, Value::from_i32(0));
+    } else if next >= len - next {
+        // The requests settled take as much of the array as the rest:
+        // the rest moves down to its start, so the queue stays within
+        // twice what is pending however long it is fed (each request
+        // moves once per doubling of the part settled: amortized
+        // constant, and no array made).
+        for k in next..len {
+            let v = qget(vm, q, k);
+            vm.store_element(Obj::of(q), (k - next) as usize, v);
+        }
+        vm.set_array_length(Obj::of(q), Value::from_i32(len - next))?;
         set(vm, st, AG_HEAD, Value::from_i32(0));
     } else {
         for k in head..next {

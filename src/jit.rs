@@ -23075,8 +23075,9 @@ mod tests {
                 || i & 0xFFE0_FFE0 == 0x2A00_03E0
                 || i & 0xFF20_0000 == 0x8B00_0000
                 || i & 0xFF20_001F == 0xEB00_001F => {}
-            // cmn w (adds immediate), movz / movk x, movn w, ubfx x.
-            _ if i & 0xFF80_001F == 0x3100_001F
+            // cmn x (adds immediate, discarding the sum), movz / movk x,
+            // movn w, ubfx x.
+            _ if i & 0xFF80_001F == 0xB100_001F
                 || i & 0xFF80_0000 == 0xD280_0000
                 || i & 0xFF80_0000 == 0xF280_0000
                 || i & 0xFF80_0000 == 0x1280_0000

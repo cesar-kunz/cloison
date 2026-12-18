@@ -1024,6 +1024,45 @@ fn resources_disposed_asynchronously_survive_full_collections() {
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// An async generator settles a long queue of requests in order, in time
+/// linear in its length: each request settled copied the rest of
+/// the queue, so 20,000 took 210G instructions (0.24G now). One queued
+/// while a request settles goes last, and prints once it has settled, so
+/// what it returns is asserted too; the values are SpiderMonkey's and
+/// JavaScriptCore's.
+#[test]
+fn an_async_generator_settles_a_long_queue_in_linear_time() {
+    let src = "async function* g() { var x = yield 1; yield x; yield 3; }\n\
+               var it = g(), log = [], extra = false;\n\
+               function report() {\n\
+               \x20 print(log.slice(0, 4).join() + ' ' + log.slice(-3).join() + ' ' + log.length + ' '\n\
+               \x20   + log.filter(function (v) { return v === 'd'; }).length);\n\
+               }\n\
+               for (var i = 0; i < 20000; i++)\n\
+               \x20 it.next(i).then(function (r) {\n\
+               \x20   log.push(r.done ? 'd' : r.value);\n\
+               \x20   if (!extra) { extra = true; it.next().then(function (r) { log.push('x' + r.done); report(); }); }\n\
+               \x20 });\n\
+               it.return(7).then(function (r) { log.push('r' + r.value); });\n\
+               it.throw(8).then(null, function (e) { log.push('t' + e); });\n\
+               it.next().then(function () {});\n\
+               0";
+    let start = std::time::Instant::now();
+    let out = cloison("async-queue", src).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1,1,3,d r7,t8,xtrue 20003 19997\n0\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // (0.04 s in a release build on a 96-core host; 11 s before: a bound
+    // of 2 s leaves fifty times the measured time and still fails the
+    // copying this replaced.)
+    if !cfg!(debug_assertions) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+}
+
 /// Reaching the heap's limit ends the shell with a message and exit code
 /// 5 (SpiderMonkey's shell's), what it printed before written out: not a
 /// panic's SIGABRT and core. And a heap whose live cells take most

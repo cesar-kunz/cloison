@@ -33,12 +33,17 @@ const COMPLETED: i32 = 3;
 /// An async generator's cells past a generator's: its requests (`[mode,
 /// value, resolve, reject]` each, oldest first), whether it last
 /// suspended at a `yield` (else at an `await`), whether a request is
-/// being run, and the mark of one (an async function's coroutine uses
-/// cells 5 to 7 for its promise).
+/// being run, the mark of one (an async function's coroutine uses cells
+/// 5 to 7 for its promise), and where in the requests the oldest not
+/// settled starts (those before it settled, their cells cleared: the
+/// queue is emptied once all are, as copying the rest at each one took
+/// a queue of n n² copies).
 const AG_QUEUE: i32 = 5;
 const AG_YIELD: i32 = 6;
 const AG_BUSY: i32 = 7;
 const AG_MARK: i32 = 8;
+const AG_HEAD: i32 = 9;
+const _: () = assert!(AG_HEAD == AG_MARK + 1, "the cells in order, as `create_raw` writes them");
 /// `AG_YIELD` while a `return(v)` of a generator not started or done
 /// awaits `v`.
 const AWAITING_RETURN: Value = Value::from_i32(RETURN);
@@ -63,7 +68,7 @@ fn state_of(g: Value) -> Option<*mut Value> {
 /// generator's, else 6 (a generator's, and an async function's promise:
 /// also an async module's, whose code's kind is a module's).
 fn cells_for(kind: u8) -> usize {
-    if kind == 6 { AG_MARK as usize + 1 } else { 6 }
+    if kind == 6 { AG_HEAD as usize + 1 } else { 6 }
 }
 
 /// The state's capacity.
@@ -154,6 +159,7 @@ fn create_raw(vm: &mut Vm, f: Obj) -> Result<Value> {
         Value::FALSE,
         Value::FALSE,
         Value::TRUE,
+        Value::from_i32(0),
     ];
     // (An async generator's cells past a generator's.)
     let cells = if is_async { &cells[..] } else { &cells[..5] };
@@ -459,13 +465,14 @@ fn async_gen_run(vm: &mut Vm, g: Value) -> Result<()> {
     loop {
         let st = state_of(g).unwrap();
         let q = get(vm, st, AG_QUEUE);
-        if vm.length_of(q)? == 0.0 {
+        let head = get(vm, st, AG_HEAD).as_i32_unchecked();
+        if vm.length_of(q)? <= head as f64 {
             set(vm, st, AG_BUSY, Value::FALSE);
             return Ok(());
         }
         set(vm, st, AG_BUSY, Value::TRUE);
-        let mode = qget(vm, q, 0).as_i32_unchecked();
-        let v = qget(vm, q, 1);
+        let mode = qget(vm, q, head).as_i32_unchecked();
+        let v = qget(vm, q, head + 1);
         if !async_gen_step_rooted(vm, g, mode, v)? {
             return Ok(());
         }
@@ -525,13 +532,24 @@ fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<b
             }
         }
     };
+    // The request out of the queue before it settles (which may run
+    // code that queues another): its cells cleared, or all of them once
+    // it was the last.
     let q = get(vm, st, AG_QUEUE);
-    let (resolve, reject) = (qget(vm, q, 2), qget(vm, q, 3));
-    let len = vm.length_of(q)? as i32;
-    let rest: Vec<Value> = (REQUEST as i32..len).map(|i| qget(vm, q, i)).collect();
-    let sc_rest = Scope::new(vm);
-    let rest = crate::array::new_array_of(vm, &rest)?.root(&sc_rest);
-    set(vm, st, AG_QUEUE, rest.peek());
+    let head = get(vm, st, AG_HEAD).as_i32_unchecked();
+    let (resolve, reject) = (qget(vm, q, head + 2), qget(vm, q, head + 3));
+    let held = Scope::new(vm);
+    let _held = held.roots([resolve, reject]);
+    let next = head + REQUEST as i32;
+    if vm.length_of(q)? <= next as f64 {
+        vm.set_array_length(Obj::of(q), Value::from_i32(0))?;
+        set(vm, st, AG_HEAD, Value::from_i32(0));
+    } else {
+        for k in head..next {
+            vm.store_element(Obj::of(q), k as usize, Value::UNDEFINED);
+        }
+        set(vm, st, AG_HEAD, Value::from_i32(next));
+    }
     match settled {
         Ok((v, done)) => {
             let sc_r = Scope::new(vm);

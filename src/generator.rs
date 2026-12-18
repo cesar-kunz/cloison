@@ -49,6 +49,9 @@ const _: () = assert!(AG_HEAD == AG_MARK + 1, "the cells in order, as `create_ra
 const AWAITING_RETURN: Value = Value::from_i32(RETURN);
 /// A request's width.
 const REQUEST: usize = 4;
+/// The room in the request queue's elements left as it is, however
+/// little the queue holds: 2 KB (see [`shrink_queue`]).
+const QUEUE_ROOM_KEPT: usize = 256;
 
 /// How a generator resumes: `next(v)`, `throw(e)`, `return(v)`.
 pub(crate) const NEXT: i32 = 0;
@@ -107,6 +110,26 @@ fn set(_: &mut Vm, st: *mut Value, k: i32, v: Value) {
 /// Element `k` of an async generator's request queue (an array).
 fn qget(vm: &mut Vm, q: Value, k: i32) -> Value {
     vm.get_keyed_b(q, Value::from_i32(k)).map(Fresh::take).unwrap_or(Value::UNDEFINED)
+}
+
+/// Give back the room in the request queue `q`'s elements once it is far
+/// wider than what the queue holds. Moving the rest of the queue down
+/// doesn't narrow the cell the elements are in, nor does emptying it:
+/// `Vm::set_array_length` leaves the cell as wide as the queue ever
+/// grew, so a generator fed a burst of a million requests holds its
+/// 32 MB (four values a request) for as long as it lives, where the
+/// fresh array a settled request used to leave behind became garbage.
+/// The room decides it, not the count, which says nothing about what is
+/// allocated: the moves cut the length long before the queue reaches
+/// empty. Over 2 KB, and over four times what is left, so the copy frees
+/// at least three times what it moves and a queue a few requests long is
+/// never copied.
+fn shrink_queue(vm: &mut Vm, q: Value) {
+    let o = Obj::of(q);
+    let live = o.elems_len() as usize;
+    if crate::raw::values_cap(o.elems()).unwrap_or(0) > QUEUE_ROOM_KEPT.max(live * 4) {
+        vm.shrink_elems(o);
+    }
 }
 
 /// Drop the registers kept in state `st` (of `code`'s frame): done.
@@ -543,6 +566,11 @@ fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<b
     let next = head + REQUEST as i32;
     let len = vm.length_of(q)? as i32;
     if len <= next {
+        // (Nothing to give back here: the move below runs once half the
+        // array is settled, so every way down from a wide queue passes
+        // through it, and leaves the elements within the 2 KB it keeps.
+        // Measured: no queue reaching empty is wider than that, over the
+        // bursts of a million requests and the script tests.)
         vm.set_array_length(Obj::of(q), Value::from_i32(0))?;
         set(vm, st, AG_HEAD, Value::from_i32(0));
     } else if next >= len - next {
@@ -556,6 +584,7 @@ fn async_gen_step_rooted(vm: &mut Vm, g: Value, mode: i32, v: Value) -> Result<b
             vm.store_element(Obj::of(q), (k - next) as usize, v);
         }
         vm.set_array_length(Obj::of(q), Value::from_i32(len - next))?;
+        shrink_queue(vm, q);
         set(vm, st, AG_HEAD, Value::from_i32(0));
     } else {
         for k in head..next {

@@ -11,6 +11,24 @@ fn js(src: &str) -> cloison::asm::Checked {
 /// JavaScript that allocates, and collects in full twice.
 const CHURN: &str = "for (var i = 0; i < 2e5; i++) var x = {i: [i]}; $262.gc(); $262.gc();";
 
+/// A cell's address as a number no conservative scan can mistake for a
+/// reference to that cell: every bit flipped, which lands far outside
+/// the heap, where `Heap::contains` turns the word away before any
+/// metadata is read. A word anywhere *inside* a cell's extent is a
+/// conservative root and pins it -- `Heap::cell_containing` resolves
+/// interior pointers, and the default `CLOISON_GC_NO_NATIVE_ROOTS=pin`
+/// pins what they point into -- so a test that kept a bare address
+/// across a collection would hold the very object it watches in place.
+/// Setting the low bit is no help: alignment is exactly what keeps such
+/// a word inside the same cell. `black_box` keeps the comparison from
+/// being rewritten back into one over the raw addresses. Whether the
+/// compiler leaves a scanned frame holding such a word is its own
+/// business: on arm64 it did and on x86-64 it did not, which is how
+/// nightly caught this.
+fn watched(bits: u64) -> u64 {
+    std::hint::black_box(!bits)
+}
+
 /// Whether cells move at all: `CLOISON_GC_NO_NATIVE_ROOTS=drop`, which
 /// CI runs this suite under as well, turns evacuation off (nothing is
 /// pinned there, so nothing may move), and the tests that watch an
@@ -37,7 +55,7 @@ fn a_scoped_local_follows_its_object_as_it_moves() {
         }
         vm.with_handles(|s| {
             let o = s.run(&js("({tag: 'held', n: [1, 2, 3]})")).unwrap();
-            let at = s.unrooted(o).to_bits();
+            let at = watched(s.unrooted(o).to_bits());
             // (Slots enough to reallocate the vector, from its few: each
             // `root` a slot.)
             let start = s.handle_depth();
@@ -49,7 +67,7 @@ fn a_scoped_local_follows_its_object_as_it_moves() {
                 s.run(&js(CHURN)).unwrap();
             }
             if moves() {
-                assert_ne!(s.unrooted(o).to_bits(), at, "cycles {cycles}: not moved");
+                assert_ne!(watched(s.unrooted(o).to_bits()), at, "cycles {cycles}: not moved");
             }
             let (tag, n, mark) = (s.intern("tag"), s.intern("n"), s.intern("mark"));
             let t = s.get(o, tag).unwrap();
@@ -222,10 +240,10 @@ fn thrown_values_are_scoped_locals() {
         let e = s.run(&js("var e = new RangeError('no'); e.code = 7; e.toString = function () { return 'own ' + this.code; }; throw e")).unwrap_err();
         assert_eq!(e.message(), "RangeError: no");
         let thrown = e.thrown().unwrap();
-        let at = s.unrooted(thrown).to_bits();
+        let at = watched(s.unrooted(thrown).to_bits());
         s.run(&js(CHURN)).unwrap();
         if moves() {
-            assert_ne!(s.unrooted(thrown).to_bits(), at, "not moved");
+            assert_ne!(watched(s.unrooted(thrown).to_bits()), at, "not moved");
         }
         let code = s.intern("code");
         let c = s.get(thrown, code).unwrap();
@@ -1619,12 +1637,12 @@ mod host_data {
         let dropped = Rc::new(Cell::new(0));
         let (at, after) = vm.with_handles(|s| {
             let o = s.host_object(Probe::new("live", &dropped));
-            let at = s.unrooted(o).to_bits();
+            let at = watched(s.unrooted(o).to_bits());
             let kept = s.persist(o);
             s.run(&js(CHURN)).expect("churn");
             let o = s.local(&kept);
             assert_eq!(s.host_data::<Probe>(o).expect("its data").name, "live");
-            (at, s.unrooted(o).to_bits())
+            (at, watched(s.unrooted(o).to_bits()))
         });
         assert_eq!(dropped.get(), 0, "its object is alive");
         if moves() {
@@ -2415,11 +2433,12 @@ mod host_slots {
     }
 
     /// Where the object in slot 0 of `o`'s is, read in a scope of its
-    /// own so that nothing of the caller's roots it afterwards.
+    /// own so that nothing of the caller's roots it afterwards, and in
+    /// `watched` form so that holding it pins nothing.
     fn address_in_slot<'s>(s: &mut cloison::handles::HandleScope<'_, 's>, o: cloison::handles::ScopedLocal<'s>) -> u64 {
         s.scope(|t, lift| {
             let at = t.host_slot(lift.lift(o), 0);
-            t.unrooted(at).to_bits()
+            watched(t.unrooted(at).to_bits())
         })
     }
 
@@ -3201,7 +3220,7 @@ mod host_external_bytes {
             });
             s.persist(live)
         });
-        let before_addr = live_g.local().value().to_bits();
+        let before_addr = watched(live_g.local().value().to_bits());
         // First full collection reclaims the dead wrapper and promotes `live`;
         // `Evacuate::All` alternates even and odd block parities, so two more
         // full collections guarantee `live`'s block is chosen and evacuated.
@@ -3210,7 +3229,7 @@ mod host_external_bytes {
         assert_eq!(vm.external_bytes(), 512, "only live wrapper's bytes remain");
         vm.collect_garbage();
         vm.collect_garbage();
-        let after_addr = live_g.local().value().to_bits();
+        let after_addr = watched(live_g.local().value().to_bits());
         if moves() {
             assert_ne!(before_addr, after_addr, "live wrapper moved during between-runs evacuation");
         }

@@ -1236,3 +1236,51 @@ fn storing_an_object_into_its_own_new_field_stays_compiled() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "44999850000\n");
     assert_eq!(out.status.code(), Some(0), "{err}");
 }
+
+/// A huge straight-line function compiles in time linear in its length:
+/// two passes of tier 1's walked, per instruction, back over all
+/// the instructions before it (for a `Star` a compare could fuse with),
+/// and scanned every instruction's types once for each register given a
+/// machine register, so that 40,000 statements took 198G instructions and
+/// 60,000 took 62 s. Here 60,000, compiled at once at either tier, give
+/// what the interpreter does.
+#[test]
+fn a_huge_straight_line_function_compiles_in_linear_time() {
+    let mut src = String::from("function f(a) {\n  var x = 0, y = 1;\n");
+    for i in 0..60_000 {
+        src += &format!("  x = (x + a * {}) | 0; y = y ^ x;\n", i % 13);
+    }
+    src += "  return x + y;\n}\nvar s = 0;\nfor (var i = 0; i < 3; i++) s += f(i);\ns";
+    // The interpreter needs only `CLOISON_NO_JIT`, which wins over a tier
+    // (see `Vm::new`). A tier needs that variable gone: this test inherits
+    // the environment it is run in, and the stress recipes set it, which
+    // would leave these runs interpreting too. `CLOISON_JIT_LOG` is then
+    // what says the function was compiled at all (see `JitCode::log`).
+    let run = |tier: Option<&str>| {
+        let mut c = cloison("straight-line", &src);
+        match tier {
+            None => _ = c.env("CLOISON_NO_JIT", "1"),
+            Some(t) => _ = c.env("CLOISON_TIER", t).env("CLOISON_JIT_LOG", "1").env_remove("CLOISON_NO_JIT"),
+        }
+        let start = std::time::Instant::now();
+        let out = c.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), err, start.elapsed())
+    };
+    let (want, _, _) = run(None);
+    for tier in ["1", "2"] {
+        let (got, err, took) = run(Some(tier));
+        assert_eq!(got, want, "tier {tier}");
+        // Compiled, not interpreted: the result doesn't tell, and neither
+        // does the time, since refusing a function this long and
+        // interpreting it is the quickest way of all to pass (0.2 s).
+        assert!(err.lines().any(|l| l.starts_with("jit f:")), "tier {tier}: f not compiled");
+        // Compiling it takes 1.2 s in a release build where the quadratic
+        // passes took 62 s: ten seconds leaves it eight times what it costs
+        // and still fails anything near what it cost.
+        if !cfg!(debug_assertions) {
+            assert!(took < std::time::Duration::from_secs(10), "tier {tier}: {took:?}");
+        }
+    }
+}

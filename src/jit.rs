@@ -4532,6 +4532,34 @@ impl Regs {
         self.len
     }
 
+    /// Per register below `n`, whether a state of `states` types it other
+    /// than a double (`.0`), and other than an int32 (`.1`), `Bot` aside:
+    /// each chunk the states share looked at once. (A scan of every state
+    /// per register took a huge function's length times its registers.)
+    fn strays(states: &[Option<TypeState>], n: usize) -> (Vec<bool>, Vec<bool>) {
+        let (mut f64s, mut i32s) = (vec![false; n], vec![false; n]);
+        let (mut all, mut seen) = (HashSet::default(), HashSet::default());
+        for st in states.iter().flatten() {
+            if !all.insert(Rc::as_ptr(&st.regs.chunks) as usize) {
+                continue;
+            }
+            for (k, s) in st.regs.chunks.iter().enumerate() {
+                let Some(c) = &s.tys else { continue };
+                if !seen.insert(Rc::as_ptr(c) as usize) {
+                    continue;
+                }
+                for (j, &t) in c.iter().enumerate() {
+                    let r = k * CHUNK_REGS + j;
+                    if t != Ty::Bot && r < n {
+                        f64s[r] |= t != Ty::F64;
+                        i32s[r] |= t != Ty::I32;
+                    }
+                }
+            }
+        }
+        (f64s, i32s)
+    }
+
     /// Whether `other` is a copy of it (no register written since).
     fn shares(&self, other: &Regs) -> bool {
         Rc::ptr_eq(&self.chunks, &other.chunks)
@@ -10158,37 +10186,63 @@ impl Islands {
     }
 }
 
-/// The `Star` before instruction `i`, if emitted on its own with no code
-/// since (instructions with no code don't change the `acc` register): of
-/// `JitCode::compile_region`, where each instruction's pieces end
-/// (`plain_end`, for instructions emitted plainly), which instructions
-/// are jump targets, and the hot pieces so far. A scan back over
-/// straight-line code, quadratic in it: out of line, over the slices
-/// zipped (no bounds checks), the next instruction's register read once.
-/// (Inline in `compile_region`, its loop took 7% more instructions as the
-/// function grew around it; this one takes a third fewer: tier-1
-/// compiling a constructor of 50,000 statements, 77 billion
-/// instructions, now 57.)
-#[inline(never)]
-fn star_before(
-    insns: &[Insn],
-    plain_end: &[Option<usize>],
-    is_target: &[bool],
-    hot: &[Piece],
-    i: usize,
-) -> Option<usize> {
-    let reg = insns.get(i + 1)?.reg;
-    let back = plain_end[..i].iter().zip(&is_target[1..=i]).zip(&insns[..i]).enumerate().rev();
-    for (j, ((end, &target), insn)) in back {
-        let end = (*end)?;
-        if target {
-            return None;
-        }
-        if insn.op == Op::Star && insn.reg == reg {
-            return hot[end..].iter().all(|p| p.len() == 0).then_some(j);
+/// Per register, the `Star` that a compare-and-jump could fuse with
+/// (`Fusion::star_smi_compare`): the instruction that stored the
+/// register, emitted on its own, with no code emitted and no jump target
+/// between it and what would fuse with it, so that `acc` still holds the
+/// register (instructions with no code don't change `acc`).
+/// `JitCode::compile_region` keeps this as it emits, a step per
+/// instruction and a step per piece, so asking costs nothing.
+///
+/// It walked back from each instruction instead, as far as the code last
+/// emitted. That walk is as long as the run of instructions that emit no
+/// code, and such runs are long: `x | 0` on an int32 is the identity and
+/// selects `nop`, so `return a|0|0|0…` of 8,000 terms cost 2,124M
+/// instructions against 459M when the walk stopped at the last jump
+/// target instead, and quadrupled whenever the terms doubled. Keeping it
+/// costs 107M, and doubling the terms no longer more than doubles it.
+struct Stars {
+    /// Per register (an `Insn`'s is a `u8`), when its `Star` was last
+    /// seen and which instruction it was.
+    at: [(u64, u32); 256],
+    /// What `at` is read against: bumped to forget every register at
+    /// once, which is what code or a jump target in between does.
+    now: u64,
+    /// The hot pieces taken in, so each is looked at once.
+    seen: usize,
+}
+
+impl Stars {
+    fn new() -> Stars {
+        Stars { at: [(0, 0); 256], now: 1, seen: 0 }
+    }
+
+    /// Forget them all: nothing before this point fuses.
+    fn forget(&mut self) {
+        self.now += 1;
+    }
+
+    /// Take in the hot pieces emitted since the last look: code among
+    /// them comes after the `Star`s, which then no longer hold `acc`.
+    fn emitted(&mut self, hot: &[Piece]) {
+        let code = hot[self.seen..].iter().any(|p| p.len() != 0);
+        self.seen = hot.len();
+        if code {
+            self.forget();
         }
     }
-    None
+
+    /// Note instruction `i`, a `Star` of `reg` emitted on its own (after
+    /// `emitted` has taken in its code, which is the last there is).
+    fn star(&mut self, reg: u8, i: usize) {
+        self.at[reg as usize] = (self.now, i as u32);
+    }
+
+    /// Which instruction stored `reg`, if its `Star` still fuses.
+    fn of(&self, reg: u8) -> Option<usize> {
+        let (when, i) = self.at[reg as usize];
+        (when == self.now).then_some(i as usize)
+    }
 }
 
 /// A stencil piece to copy (see `JitCode::compile_region`): the stencil,
@@ -10814,13 +10868,12 @@ impl JitCode {
                 let run = (pinned.contains(&true) && changes(&pinned))
                     .then(|| infer(insns, entry, entry_state, &Spec { pinned: &pinned, ..spec1 }));
                 let ins = run.as_ref().map_or(&ins1, |r| &r.0);
-                let strays =
-                    |r: usize, ok: Ty| ins.iter().flatten().any(|st| st.regs[r] != ok && st.regs[r] != Ty::Bot);
+                let (not_f64, not_i32) = Regs::strays(ins, nregs);
                 let mut retry = false;
                 for (r, h) in homes.iter().enumerate() {
                     match h {
-                        Home::Fpr(_) if strays(r, Ty::F64) => (no_fp[r], retry) = (true, true),
-                        Home::Int(_) if strays(r, Ty::I32) => (no_int[r], retry) = (true, true),
+                        Home::Fpr(_) if not_f64[r] => (no_fp[r], retry) = (true, true),
+                        Home::Int(_) if not_i32[r] => (no_int[r], retry) = (true, true),
                         _ => {}
                     }
                 }
@@ -11300,10 +11353,27 @@ impl JitCode {
         let mut plain_end: Vec<Option<usize>> = vec![None; n];
         let mut plain_from: Option<usize> = None;
         let mut plain_start: Vec<usize> = vec![0; n];
+        let mut stars = Stars::new();
         let mut i = 0;
         while i < n {
-            if let Some(k) = plain_from.take() {
+            let plain = plain_from.take();
+            if let Some(k) = plain {
                 plain_end[k] = Some(hot.len());
+            }
+            // The `Star`s a compare-and-jump could fuse with, now that
+            // the instruction before this one has had its say: its code,
+            // if any, is behind them, and it joins them if it is a `Star`
+            // itself. Not emitted on its own (a fused group, a
+            // polymorphic cache, unreachable) it ends them, as does a
+            // jump into here, which leaves `acc` anything.
+            stars.emitted(&hot);
+            match plain {
+                Some(k) if insns[k].op == Op::Star => stars.star(insns[k].reg, k),
+                Some(_) => {}
+                None => stars.forget(),
+            }
+            if is_target[i] {
+                stars.forget();
             }
             let (Some(s), Some(st)) = (&sel[i], &ins[i]) else {
                 i += 1;
@@ -11345,9 +11415,11 @@ impl JitCode {
                 continue;
             }
 
-            // The `Star` before, if emitted on its own with no code since.
-            // (Instructions with no code don't change the `acc` register.)
-            let star_before = star_before(insns, &plain_end, &is_target, &hot, i);
+            // The `Star` before, if emitted on its own with no code since
+            // — the conversions, the interrupt check and the tier count
+            // just emitted included.
+            stars.emitted(&hot);
+            let star_before = insns.get(i + 1).and_then(|next| stars.of(next.reg));
             let fused = match star_before.and_then(|j| Some((j, fusion.star_smi_compare(j, i)?))) {
                 Some((j, f)) => {
                     // The `Star` is dead too if nothing reads its register

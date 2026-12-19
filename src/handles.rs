@@ -1593,14 +1593,16 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.done(r)
     }
 
-    /// `o[name]`.
+    /// `o[name]`, an index-like name (`"0"`) reading the element of that
+    /// index as JavaScript does: see [`Local::get`](crate::vm::Local::get).
     pub fn get(&mut self, o: ScopedLocal<'s>, name: Atom) -> ScopedResult<'s> {
         let o = self.now(o);
         let r = o.get(self.vm_mut(), name);
         self.publish(r)
     }
 
-    /// `o[name] = value`.
+    /// `o[name] = value`, an index-like name included: see
+    /// [`Local::get`](crate::vm::Local::get).
     pub fn set(&mut self, o: ScopedLocal<'s>, name: Atom, value: ScopedLocal<'s>) -> ScopedResult<'s, ()> {
         let (o, value) = (self.now(o), self.now(value));
         let r = o.set(self.vm_mut(), name, value);

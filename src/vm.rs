@@ -11229,6 +11229,25 @@ impl Vm {
         crate::promise::dequeue(self).map(|record| JobToken::from_record(&self.globals, record))
     }
 
+    /// The promise `token`'s job will settle, if it has one: a promise
+    /// reaction's and a thenable job's capability promise, and `None` for
+    /// a job the host enqueued or for an `await`'s reaction, which
+    /// resumes a coroutine and settles no promise of its own. A host asks
+    /// this of a queued job to attribute it to the promise it belongs to
+    /// (`MaybeGetPromiseFromJSMicroTask`).
+    ///
+    /// Panics if `token` belongs to another VM, as reading a value of one
+    /// VM through another would answer about an unrelated cell.
+    ///
+    /// The value is read from the slots the token roots, so it is the
+    /// promise wherever collections have moved it since the job was
+    /// dequeued.
+    pub fn job_promise(&mut self, token: &JobToken) -> Option<Local> {
+        assert!(token.is_of(self), "Vm::job_promise: a job token of another VM");
+        let p = crate::promise::job_promise(token.tag, &token.values())?;
+        Some(self.local(p))
+    }
+
     /// Execute exactly one token. Rejects foreign tokens, poisoned VMs, and
     /// nested checkpoints, returning the unconsumed token in
     /// [`RunJobError::Refused`]. Jobs enqueued by it remain pending, even with
@@ -13766,8 +13785,32 @@ impl JobToken {
         JobToken { globals: globals.clone(), tag, realm, slots }
     }
 
-    fn is_of(&self, vm: &Vm) -> bool {
+    pub(crate) fn is_of(&self, vm: &Vm) -> bool {
         std::rc::Rc::ptr_eq(&self.globals, &vm.globals)
+    }
+
+    /// The realm the job runs in, as [`HandleScope::job_realm`] hands it
+    /// out: the index alone, which names a realm of this token's VM.
+    pub(crate) fn realm_index(&self) -> u32 {
+        self.realm
+    }
+
+    /// Its value words, read from the slots that root them.
+    fn values(&self) -> [Value; crate::promise::JOB_VALUES] {
+        let all = self.globals.slots.borrow();
+        std::array::from_fn(|i| all[self.slots[i] as usize])
+    }
+
+    /// Whether this is one of the engine's own jobs -- a promise reaction
+    /// or a `PromiseResolveThenableJob` -- rather than one the host
+    /// enqueued with [`Vm::enqueue_host_job`]. A host that installs its
+    /// own queue holds both kinds in one FIFO order and has to tell them
+    /// apart to drive them (`IsJSMicroTask`).
+    ///
+    /// Needs no VM: it is the job's own kind, and a token of another VM
+    /// answers about itself.
+    pub fn is_engine_job(&self) -> bool {
+        crate::promise::is_engine_tag(self.tag)
     }
 
     fn record(&self) -> [Value; crate::promise::JOB] {

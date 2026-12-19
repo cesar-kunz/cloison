@@ -1410,6 +1410,12 @@ pub struct Vm {
     job_policy: JobPolicy,
     // gc: none (word offset into the shared job queue)
     pub(crate) job_head: usize,
+    /// Who to ask for the incumbent global when a job is made
+    /// ([`Vm::set_job_host`]). What it hands back is a `Global`, a slot
+    /// of this VM's that a collection rewrites, and the value goes into
+    /// the job's record, which is a JavaScript array.
+    // gc: none (the host's own state, holding no address of ours)
+    job_host: Option<std::rc::Rc<dyn JobHost>>,
     /// The running native's activation, and each atom's last to take it
     /// (one takes it once).
     // gc: none (a serial number)
@@ -2343,6 +2349,7 @@ impl Vm {
             draining_jobs: false,
             job_policy: JobPolicy::Automatic,
             job_head: 0,
+            job_host: None,
             held_serial: 0,
             held_next: 0,
             held_by: Vec::new(),
@@ -11213,6 +11220,47 @@ impl Vm {
         })
     }
 
+    /// Hand the incumbent global to `host`, asked once for every job the
+    /// engine makes from now on: what a host that owns the queue installs
+    /// alongside [`Vm::set_job_policy`].
+    ///
+    /// It is asked when the job is *made*, not when it runs: for a promise
+    /// reaction that is where `then` or `await` created the reaction, as
+    /// HostMakeJobCallback has it, and the answer is carried on the
+    /// reaction until the promise settles. Every other job -- a
+    /// `PromiseResolveThenableJob`, one the host enqueued -- is made where
+    /// it is queued, so it is asked there. [`Vm::job_incumbent_global`]
+    /// reads the answer back off a dequeued job.
+    pub fn set_job_host(&mut self, host: std::rc::Rc<dyn JobHost>) {
+        self.job_host = Some(host);
+    }
+
+    /// The host's own answer, as [`promise::incumbent`] asks it: the raw
+    /// value of the `Global` it handed back, `Value::UNDEFINED` for no
+    /// host, no incumbent, or a `Global` whose VM has gone.
+    pub(crate) fn host_incumbent_global(&self) -> Value {
+        // (The common case, no host: a field test, not a call.)
+        if self.job_host.is_none() {
+            return Value::UNDEFINED;
+        }
+        let Some(host) = self.job_host.clone() else { return Value::UNDEFINED };
+        let Some(g) = host.incumbent_global() else { return Value::UNDEFINED };
+        assert!(g.is_of(self), "JobHost::incumbent_global: a Global of another VM");
+        g.raw_value()
+    }
+
+    /// The incumbent global the host gave for `token`'s job when the job
+    /// was made, if it gave one (`MaybeGetHostDefinedDataFromJSMicroTask`).
+    /// `None` without a [`JobHost`], and for a job made before one was
+    /// installed.
+    ///
+    /// Panics if `token` belongs to another VM.
+    pub fn job_incumbent_global(&mut self, token: &JobToken) -> Option<Local> {
+        assert!(token.is_of(self), "Vm::job_incumbent_global: a job token of another VM");
+        let g = crate::promise::job_incumbent(&token.values())?;
+        Some(self.local(g))
+    }
+
     /// Remove the next job without executing it. Its roots survive subsequent runs.
     /// Dropping the returned [`JobToken`] abandons the job, so any promise waiting
     /// on it will never settle. Returns `None` if the queue is empty, if the VM is
@@ -13736,6 +13784,28 @@ pub enum JobPolicy {
     #[default]
     Automatic,
     HostControlled,
+}
+
+/// What a host that owns the job queue answers about a job the engine is
+/// making ([`Vm::set_job_host`]).
+///
+/// The one question so far is the incumbent global, which the HTML event
+/// loop needs to attribute a job to the settings object that was current
+/// when the job's callback was made, and which a host reads back off a
+/// dequeued job with [`Vm::job_incumbent_global`].
+pub trait JobHost {
+    /// The incumbent global now, as a root of the VM's, or `None` for
+    /// none. A host whose incumbent changes keeps a [`Global`] per
+    /// settings object and hands back a clone of the current one, which
+    /// takes a slot and frees it again.
+    ///
+    /// Answering with a `Global` rather than making a value is the whole
+    /// contract: the engine asks this while it is building a job, with
+    /// cells of its own in hand that a collection would move, so the
+    /// answer may not run JavaScript and may not allocate in the heap.
+    /// Cloning a `Global` does neither -- it is a slot of the VM's that a
+    /// collection rewrites. A `Global` of another VM is a panic.
+    fn incumbent_global(&self) -> Option<Global>;
 }
 
 /// A dequeued job, rooted until consumed or dropped. Dropping it abandons

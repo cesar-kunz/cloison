@@ -273,6 +273,26 @@ pub(crate) fn barrier_young<T>(host: *const u8, a: *const T) {
     }
 }
 
+/// The write barrier for a store of `n` values at `a` on, in the cell at
+/// `host`: the cards they fall on, for a caller that wrote them as one
+/// (`Vm::push_words`) instead of calling [`store`] for each.
+///
+/// A card is scanned whole, so marking the first value's and the last's
+/// covers every value between them. It marks where [`barrier`] would not
+/// have -- it does not ask whether each value is a cell the marker has
+/// yet to reach -- which costs the next minor collection the scan of a
+/// card and loses nothing: the barrier's own rule is that a card too
+/// many is sound and a card too few is not. A young host needs none, as
+/// in [`barrier_young`].
+///
+/// # Safety
+/// `a` must be the first of `n` value slots of the cell at `host`.
+pub(crate) unsafe fn barrier_range(host: *const u8, a: *const Value, n: usize) {
+    debug_assert!(n > 0 && n * size_of::<Value>() <= crate::layout::CARD, "a range over two cards");
+    barrier_young(host, a);
+    barrier_young(host, unsafe { a.add(n - 1) });
+}
+
 /// Store `v` at `a`, in the cell at `host`, which may be old: a word the
 /// marker may be reading (`layout::Word`), then the [`barrier`].
 ///

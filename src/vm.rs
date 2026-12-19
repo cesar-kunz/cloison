@@ -12923,6 +12923,50 @@ pub(crate) fn array_push(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Val
     Ok(Value::from_i32(o.elems_len() as i32))
 }
 
+/// Push `vals` onto `o`, an array of the engine's own that no script and
+/// no compiled code ever touches (the job queue, a promise's reaction
+/// list): the words of one record, stored as one.
+///
+/// [`Vm::store_element`] is written for a store a script asked for, and
+/// does its work for each word in turn: it reads the shape, widens the
+/// elements' type if the value does not fit, keeps the `array_push`
+/// stencils' cache in step, and ends in the write barrier. For a record
+/// of six or eight words pushed as a unit that is six or eight times
+/// work that can be done once -- the push path was most of what the
+/// incumbent word cost when it was measured, more than the word itself.
+/// So: the elements' type is widened once for the whole record; the
+/// values are copied with [`layout::copy_words`](crate::layout::copy_words),
+/// which the marker may read safely; and the barrier is replaced by
+/// [`heap::barrier_range`](crate::heap::barrier_range), which marks the
+/// cards the record falls on.
+///
+/// It skips the stencils' push cache, which is why this is only for an
+/// array compiled code cannot push onto: see `Shape::push_key`.
+pub(crate) fn push_words(vm: &mut Vm, o: Obj, vals: &[Value]) {
+    let len = o.elems_len() as usize;
+    // SAFETY: `o` is an array of the engine's own, with elements.
+    if len + vals.len() > unsafe { Object::elems_cap(o.ptr().cast_const()) } as usize {
+        // (`vals` may be a Rust caller's only root: rooted across the
+        // growth, as `array_push` does.)
+        vm.rooted(vals, |vm| vm.reserve_elems(o, len + vals.len()));
+    }
+    unsafe {
+        // The elements' type for every value of the record at once.
+        let s = o.shape().live();
+        let elems = vals.iter().fold(s.elems, |t, v| t.join(FieldType::of(*v)));
+        if elems != s.elems {
+            let t = vm.elements_transition(o.shape(), elems);
+            crate::object::set_shape(o.ptr(), t);
+        }
+        let at = o.elems().add(len);
+        crate::layout::copy_words(vals.as_ptr(), at, vals.len());
+        // The barrier for the record, in place of one store's each.
+        crate::heap::barrier_range(o.elems().cast::<u8>().sub(8), at, vals.len());
+        // SAFETY: within the capacity reserved above.
+        o.set_elems_len((len + vals.len()) as u32);
+    }
+}
+
 /// `push` onto an array with elements that have attributes, or that
 /// isn't extensible: through the generic stores, which throw where they
 /// can't store.

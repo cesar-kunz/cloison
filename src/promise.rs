@@ -891,8 +891,10 @@ fn enqueue_with(vm: &mut Vm, job: [Value; JOB - 2], incumbent: Value) -> Result<
     record[..JOB - 2].copy_from_slice(&job);
     record[JOB - 2] = incumbent;
     record[JOB - 1] = Value::from_i32(realm as i32);
-    let jobs = object_value(root(vm, Root::Jobs).ptr());
-    array_push(vm, jobs, &record)?;
+    // (The queue is the engine's own array: its words go in as one
+    // record, not one store at a time. See `Vm::push_words`.)
+    let jobs = root(vm, Root::Jobs);
+    crate::vm::push_words(vm, jobs, &record);
     Ok(())
 }
 
@@ -1140,7 +1142,9 @@ fn perform_reaction(vm: &mut Vm, p: Obj, on_fulfilled: Value, on_rejected: Value
                 list = vm.mu().new_array().v();
                 put_cell(cells(p), REACTIONS, list);
             }
-            array_push(vm, list, &[cap.promise, cap.resolve, cap.reject, on_fulfilled, on_rejected, incumbent])?;
+            // (As the queue: one record, one widening, one barrier.)
+            let r = [cap.promise, cap.resolve, cap.reject, on_fulfilled, on_rejected, incumbent];
+            crate::vm::push_words(vm, Obj::of(list), &r);
         }
         state => {
             let handler = if state == FULFILLED { on_fulfilled } else { on_rejected };

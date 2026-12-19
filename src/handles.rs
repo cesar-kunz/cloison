@@ -814,6 +814,33 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         Ok(Realm { vm: vm.serial, index })
     }
 
+    /// The realm `token`'s job runs in: a promise reaction runs in the
+    /// realm of the handler that made it, a thenable job in the realm of
+    /// its `then`, and a host job in the realm that was current when it
+    /// was enqueued. [`HandleScope::job_global`] is the global object of
+    /// it, which is what a host asks a queued job for
+    /// (`GetExecutionGlobalFromJSMicroTask`).
+    ///
+    /// Panics if `token` belongs to another VM.
+    pub fn job_realm(&mut self, token: &crate::vm::JobToken) -> Realm {
+        let vm = self.vm_mut();
+        assert!(token.is_of(vm), "HandleScope::job_realm: a job token of another VM");
+        Realm { vm: vm.serial, index: token.realm_index() }
+    }
+
+    /// The global object of the realm [`HandleScope::job_realm`] names.
+    pub fn job_global(&mut self, token: &crate::vm::JobToken) -> ScopedLocal<'s> {
+        let r = self.job_realm(token);
+        self.global_of(r)
+    }
+
+    /// The promise `token`'s job will settle, if it has one: see
+    /// [`Vm::job_promise`](crate::vm::Vm::job_promise).
+    pub fn job_promise(&mut self, token: &crate::vm::JobToken) -> Option<ScopedLocal<'s>> {
+        let p = self.vm_mut().job_promise(token)?;
+        Some(self.root(p))
+    }
+
     /// `r`'s index in this VM, or a panic if `r` is another VM's: a
     /// realm is an index, so a foreign one would name an unrelated realm
     /// of this VM or none, and `realm::enter` swaps the current realm

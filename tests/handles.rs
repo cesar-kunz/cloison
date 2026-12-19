@@ -4547,6 +4547,83 @@ fn host_jobs_restore_realms_and_recover_from_callback_panic() {
     });
 }
 
+/// A host driving its own queue holds the engine's jobs and its own in
+/// one order and has to tell them apart and attribute them: whether a
+/// token is the engine's job, which global it runs in, and which promise
+/// it will settle. The answers come from the token's own rooted words,
+/// so they survive the runs and collections between dequeue and
+/// execution.
+#[test]
+fn host_jobs_say_their_kind_their_global_and_their_promise() {
+    let mut vm = Vm::new();
+    vm.set_job_policy(cloison::vm::JobPolicy::HostControlled);
+    vm.with_handles(|s| {
+        let which = s.intern("which");
+        s.run(&js("globalThis.which = 'main'; var p = Promise.resolve(1); var q = p.then(x => x);")).unwrap();
+        let same_as_q = s.run(&js("(function (x) { return x === q; })")).unwrap();
+        let undefined = s.root(Local::UNDEFINED);
+
+        // The reaction `then` queued: the engine's, in the realm of the
+        // handler, settling the promise `then` gave back.
+        let token = s.dequeue_job().expect("a reaction is queued");
+        assert!(token.is_engine_job(), "a promise reaction is the engine's job");
+        let p = s.job_promise(&token).expect("a reaction settles a promise");
+        let answer = s.call(same_as_q, undefined, &[p]).unwrap();
+        assert_eq!(s.display(answer), "true", "the promise is the one `then` returned");
+        let g = s.job_global(&token);
+        let name = s.get(g, which).unwrap();
+        assert_eq!(s.display(name), "main");
+        // Collections and runs between dequeue and the questions move the
+        // cells; the token's slots are rewritten, so the answers hold.
+        s.run(&js(CHURN)).unwrap();
+        let p = s.job_promise(&token).expect("a reaction settles a promise");
+        let answer = s.call(same_as_q, undefined, &[p]).unwrap();
+        assert_eq!(s.display(answer), "true", "still the promise `then` returned");
+        s.run_job(token).unwrap();
+
+        // A job of the host's: not the engine's, and no promise of its own.
+        let callback = s.run(&js("(function () { globalThis.ran = 'host'; })")).unwrap();
+        s.enqueue_host_job(callback).unwrap();
+        let token = s.dequeue_job().expect("the host's job is queued");
+        assert!(!token.is_engine_job(), "a host job is not the engine's");
+        assert!(s.job_promise(&token).is_none(), "a host job settles no promise");
+        let g = s.job_global(&token);
+        let name = s.get(g, which).unwrap();
+        assert_eq!(s.display(name), "main", "a host job runs in the realm that enqueued it");
+        s.run_job(token).unwrap();
+        let ran = s.run(&js("ran")).unwrap();
+        assert_eq!(s.display(ran), "host");
+
+        // A thenable job is the engine's too, and names the promise it
+        // will resolve.
+        s.run(&js("var t = Promise.resolve({then(resolve) { resolve(7); }});")).unwrap();
+        let token = s.dequeue_job().expect("a thenable job is queued");
+        assert!(token.is_engine_job(), "a thenable job is the engine's");
+        assert!(s.job_promise(&token).is_some(), "a thenable job names its promise");
+        s.run_job(token).unwrap();
+
+        // The realm is the handler's, not the one that resolved: a
+        // reaction whose handler was made in another realm runs there.
+        let r = s.create_realm();
+        s.with_realm(r, |s| {
+            s.run(&js("globalThis.which = 'other';")).unwrap();
+        });
+        let there = s.global_of(r);
+        let name = s.get(there, which).unwrap();
+        assert_eq!(s.display(name), "other");
+        let handler = s.with_realm(r, |s| s.run(&js("(function (x) { return x; })")).unwrap());
+        let attach = s.run(&js("(function (h) { return Promise.resolve(2).then(h); })")).unwrap();
+        s.call(attach, undefined, &[handler]).unwrap();
+        let token = s.dequeue_job().expect("the cross-realm reaction is queued");
+        let g = s.job_global(&token);
+        let name = s.get(g, which).unwrap();
+        assert_eq!(s.display(name), "other", "the job runs in its handler's realm");
+        s.run_job(token).unwrap();
+        assert!(s.dequeue_job().is_none(), "the queue is empty again");
+    });
+    vm.verify_heap();
+}
+
 #[test]
 fn host_jobs_thenable_records_remain_distinct_from_host_callbacks() {
     let mut vm = Vm::new();

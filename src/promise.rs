@@ -848,6 +848,24 @@ pub(crate) fn enqueue_host(vm: &mut Vm, callback: Value) -> Result<()> {
     )
 }
 
+/// Whether `tag` marks one of the engine's own jobs -- a promise reaction
+/// or a `PromiseResolveThenableJob` -- rather than a job the host
+/// enqueued. The host's queue holds both in one order and has to tell
+/// them apart (`IsJSMicroTask`).
+pub(crate) fn is_engine_tag(tag: i32) -> bool {
+    tag != HOST
+}
+
+/// The promise a job will settle, from its tag and its value words
+/// (`record[1..1 + JOB_VALUES]`): the capability's promise for a reaction
+/// and for a thenable job, which is the first of them in both layouts.
+/// `None` for a host job, whose first word is the callback, and for a
+/// reaction with no capability -- an `await`'s, resumed through its
+/// coroutine and settling nothing of its own.
+pub(crate) fn job_promise(tag: i32, values: &[Value; JOB_VALUES]) -> Option<Value> {
+    (is_engine_tag(tag) && is_object(values[0])).then_some(values[0])
+}
+
 pub(crate) fn jobs_pending(vm: &Vm) -> bool {
     vm.job_head < len(root(vm, Root::Jobs))
 }

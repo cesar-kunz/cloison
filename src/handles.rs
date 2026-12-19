@@ -834,6 +834,18 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.global_of(r)
     }
 
+    /// The incumbent global the host gave when `token`'s job was made:
+    /// see [`Vm::job_incumbent_global`](crate::vm::Vm::job_incumbent_global).
+    pub fn job_incumbent_global(&mut self, token: &crate::vm::JobToken) -> Option<ScopedLocal<'s>> {
+        let g = self.vm_mut().job_incumbent_global(token)?;
+        Some(self.root(g))
+    }
+
+    /// [`Vm::set_job_host`](crate::vm::Vm::set_job_host).
+    pub fn set_job_host(&mut self, host: std::rc::Rc<dyn crate::vm::JobHost>) {
+        self.vm_mut().set_job_host(host);
+    }
+
     /// The promise `token`'s job will settle, if it has one: see
     /// [`Vm::job_promise`](crate::vm::Vm::job_promise).
     pub fn job_promise(&mut self, token: &crate::vm::JobToken) -> Option<ScopedLocal<'s>> {

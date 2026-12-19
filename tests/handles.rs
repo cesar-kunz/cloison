@@ -4624,6 +4624,94 @@ fn host_jobs_say_their_kind_their_global_and_their_promise() {
     vm.verify_heap();
 }
 
+/// The HTML event loop attributes a job to the settings object that was
+/// current when the job's *callback* was made, not when the job runs or
+/// when the promise settled: a reaction takes its incumbent global where
+/// `then` or `await` created it (HostMakeJobCallback), and every other
+/// job takes it where it is queued. The host answers with a `Global`, so
+/// answering can neither run JavaScript nor allocate.
+#[test]
+fn a_reaction_keeps_the_incumbent_of_the_then_that_made_it() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A host whose incumbent changes between calls, as a browser's does
+    /// from one task to the next.
+    struct Incumbent(RefCell<Option<cloison::vm::Global>>);
+    impl cloison::vm::JobHost for Incumbent {
+        fn incumbent_global(&self) -> Option<cloison::vm::Global> {
+            self.0.borrow().clone()
+        }
+    }
+
+    let mut vm = Vm::new();
+    vm.set_job_policy(cloison::vm::JobPolicy::HostControlled);
+    let host = Rc::new(Incumbent(RefCell::new(None)));
+    vm.set_job_host(Rc::clone(&host) as Rc<dyn cloison::vm::JobHost>);
+    vm.with_handles(|s| {
+        let tag = s.intern("tag");
+        // Two objects standing for two settings objects.
+        let first = s.run(&js("({tag: 'first'})")).unwrap();
+        let first = s.persist(first);
+        let second = s.run(&js("({tag: 'second'})")).unwrap();
+        let second = s.persist(second);
+
+        // `then` runs while the first is incumbent, on a promise that is
+        // still pending; the second becomes incumbent before anything
+        // resolves it.
+        *host.0.borrow_mut() = Some(first.clone());
+        s.run(&js("var settle; var p = new Promise(r => { settle = r; }); var q = p.then(x => x);")).unwrap();
+        assert!(s.dequeue_job().is_none(), "nothing is queued until the promise settles");
+        *host.0.borrow_mut() = Some(second.clone());
+        s.run(&js("settle(1);")).unwrap();
+        let token = s.dequeue_job().expect("the reaction is queued now");
+        let g = s.job_incumbent_global(&token).expect("the host gave an incumbent");
+        let name = s.get(g, tag).unwrap();
+        assert_eq!(s.display(name), "first", "the incumbent is the one `then` was called under");
+        s.run_job(token).unwrap();
+
+        // A job the host enqueues takes the incumbent of its own moment.
+        let callback = s.run(&js("(function () {})")).unwrap();
+        s.enqueue_host_job(callback).unwrap();
+        let token = s.dequeue_job().expect("the host's job is queued");
+        let g = s.job_incumbent_global(&token).expect("the host gave an incumbent");
+        let name = s.get(g, tag).unwrap();
+        assert_eq!(s.display(name), "second", "a host job takes the incumbent where it is queued");
+        s.run_job(token).unwrap();
+
+        // So does a thenable job, whose callback is its `then`.
+        s.run(&js("Promise.resolve({then(r) { r(2); }});")).unwrap();
+        let token = s.dequeue_job().expect("a thenable job is queued");
+        let g = s.job_incumbent_global(&token).expect("the host gave an incumbent");
+        let name = s.get(g, tag).unwrap();
+        assert_eq!(s.display(name), "second");
+        s.run_job(token).unwrap();
+
+        // No incumbent: the host says so, and the job carries none.
+        *host.0.borrow_mut() = None;
+        s.run(&js("Promise.resolve(3).then(x => x);")).unwrap();
+        let token = s.dequeue_job().expect("the reaction is queued");
+        assert!(s.job_incumbent_global(&token).is_none(), "no incumbent, nothing recorded");
+        s.run_job(token).unwrap();
+    });
+    vm.verify_heap();
+}
+
+/// Without a `JobHost` a job carries no incumbent, and the queue behaves
+/// as it did before there was one to ask.
+#[test]
+fn jobs_carry_no_incumbent_without_a_host() {
+    let mut vm = Vm::new();
+    vm.set_job_policy(cloison::vm::JobPolicy::HostControlled);
+    vm.with_handles(|s| {
+        s.run(&js("Promise.resolve(1).then(x => x);")).unwrap();
+        let token = s.dequeue_job().expect("the reaction is queued");
+        assert!(s.job_incumbent_global(&token).is_none());
+        assert!(token.is_engine_job());
+        s.run_job(token).unwrap();
+    });
+}
+
 #[test]
 fn host_jobs_thenable_records_remain_distinct_from_host_callbacks() {
     let mut vm = Vm::new();

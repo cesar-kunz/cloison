@@ -3124,9 +3124,13 @@ impl Vm {
     /// doesn't, so `Local::get` and `Local::set` send an index-like name
     /// through the keyed door rather than past the element it names.
     pub(crate) fn index_key_of(&mut self, name: Atom) -> Option<Value> {
-        let i = crate::props::index_of_name(self.atom_name(name));
-        // (The string is the atom's own, made once and kept by it.)
-        i.map(|_| self.atom_string(name))
+        let i = crate::props::index_of_name(self.atom_name(name))?;
+        // The index as a number, not the name's own string:
+        // `Vm::property_key` reads `Key::Index` straight out of either, and
+        // a number is a value and not a cell, so a named operation makes
+        // nothing in the heap -- which matters because it makes the key
+        // before its guards have run (`Local::get`).
+        Some(Value::number(f64::from(i)))
     }
 
     // ---- Shapes ----
@@ -11231,6 +11235,14 @@ impl Vm {
     /// `PromiseResolveThenableJob`, one the host enqueued -- is made where
     /// it is queued, so it is asked there. [`Vm::job_incumbent_global`]
     /// reads the answer back off a dequeued job.
+    ///
+    /// Installing a host therefore puts a callback of the host's in the
+    /// middle of every `then`, `await` and thenable resolution, and a
+    /// callback's values end when it returns: so from here on, making a
+    /// job ends the life of the bare [`Local`]s outstanding at that
+    /// moment, wherever in a run it happens, and un-vouches an error the
+    /// host kept. What must outlive it is a `Global` or a handle scope's
+    /// value, which a collection rewrites in place.
     pub fn set_job_host(&mut self, host: std::rc::Rc<dyn JobHost>) {
         self.job_host = Some(host);
     }
@@ -11245,8 +11257,9 @@ impl Vm {
 
     /// The incumbent global the host gave for `token`'s job when the job
     /// was made, if it gave one (`MaybeGetHostDefinedDataFromJSMicroTask`).
-    /// `None` without a [`JobHost`], and for a job made before one was
-    /// installed.
+    /// `None` without a [`JobHost`], for a job made before one was
+    /// installed, for a host that answered `None`, and for one that
+    /// answered with a `Global` of something that is not an object.
     ///
     /// Panics if `token` belongs to another VM.
     pub fn job_incumbent_global(&mut self, token: &JobToken) -> Option<Local> {
@@ -12942,7 +12955,23 @@ pub(crate) fn array_push(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Val
 ///
 /// It skips the stencils' push cache, which is why this is only for an
 /// array compiled code cannot push onto: see `Shape::push_key`.
-pub(crate) fn push_words(vm: &mut Vm, o: Obj, vals: &[Value]) {
+pub(crate) fn push_words<const N: usize>(vm: &mut Vm, o: Obj, vals: &[Value; N]) {
+    // A record of no words is nothing to push, and one over a card's
+    // worth of them would leave a card between its first and its last
+    // unmarked, which `heap::barrier_range` may not have: both are
+    // settled here, where the length is the type.
+    const {
+        assert!(N > 0, "a record of no words");
+        assert!(N * size_of::<Value>() <= crate::layout::CARD, "a record wider than a card");
+    }
+    // The array is one of the engine's own and dense: `array_push` sends
+    // every other kind down a generic path, and this writes the elements
+    // directly. A far array keeps its store in the last of them
+    // (`far::store_slot`), which a write past the length would take.
+    debug_assert!(
+        o.class() == Class::Array && o.flags() & !(crate::object::EXTERNAL | PROTOTYPE) == 0,
+        "push_words onto an array with flags or another class"
+    );
     let len = o.elems_len() as usize;
     // SAFETY: `o` is an array of the engine's own, with elements.
     if len + vals.len() > unsafe { Object::elems_cap(o.ptr().cast_const()) } as usize {
@@ -14904,6 +14933,38 @@ out.join();"#;
         assert!(vm.enqueue_host_job(Local::UNDEFINED).is_err_and(|e| e.0.contains("poisoned")));
         assert!(vm.run_next_job().is_err_and(|e| e.0.contains("poisoned")));
         assert!(vm.checkpoint().is_err_and(|e| e.0.contains("poisoned")));
+    }
+
+    /// A record pushed as one widens the elements' type for all of its
+    /// words exactly as a store of each word would. Nothing else in the
+    /// tree notices if it does not -- these arrays are the engine's own,
+    /// no compiled code reads their elements, and the verifier passes
+    /// either way -- so this is what holds `Vm::push_words` and
+    /// `Vm::store_element` to the same shape.
+    #[test]
+    fn a_record_pushed_as_one_widens_the_elements_type() {
+        let mut vm = Vm::new();
+        // (Everything the record names made before the record: nothing
+        // here collects, and nothing is taken across an allocation.)
+        let w = vm.string_constant(&[b'w' as u16]);
+        // take: nothing in a push reaches a safepoint, so no cell moves
+        // between here and the last use of these.
+        let o = vm.mu().new_array().v();
+        // take: as `o`.
+        let (a, b) = (vm.mu().new_array().v(), vm.mu().new_array().v());
+        // Mixed, so the type has to widen past any one of them: an int, a
+        // double, an object, undefined, a string, a boolean.
+        let r = [Value::from_i32(1), Value::from_f64(1.5), o, Value::UNDEFINED, w, Value::TRUE];
+        push_words(&mut vm, Obj::of(a), &r);
+        // The same words, one store each, through the path a script takes.
+        array_push(&mut vm, b, &r).expect("push");
+        let (ea, eb) = (Obj::of(a).shape().live().elems, Obj::of(b).shape().live().elems);
+        assert_eq!(ea, eb, "a record as one and a word at a time give the same elements type");
+        assert_ne!(ea, crate::object::FieldType::None, "the type widened for the values stored");
+        assert_eq!(Obj::of(a).elems_len(), 6);
+        // And the words are the words.
+        let back: Vec<Value> = (0..6).map(|i| Obj::of(a).elem(i)).collect();
+        assert_eq!(back, r.to_vec(), "every word of the record, in order");
     }
 
     #[test]

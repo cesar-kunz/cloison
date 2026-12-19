@@ -223,7 +223,12 @@ assert_eq!(display(o.local().get(&mut vm, k).unwrap(), &vm), "vvv");
 
 The operations are `Local`'s (`get`, `set`, `get_keyed`, `call_other`,
 `to_number`, `string_units`, ...); see its documentation for the rule
-and what enforces it.
+and what enforces it. `get` and `set` take an `Atom`, a name, and a name
+that spells a canonical array index (`"0"`, not `"01"`, `"-1"`, `" 1"`,
+`"1e1"` or `"4294967295"`) reaches the element that `get_keyed` and
+`set_keyed` reach with the same key: the two doors answer alike on an
+array, a typed array, a string object, a proxy and a plain object with
+an integer-named property.
 
 For several values used together across runs and operations, a handle
 scope (`cloison::handles`) roots each one it hands out until the scope
@@ -451,6 +456,26 @@ success, or an error from execution. `checkpoint` runs until the queue and any
 ready `Atomics.waitAsync` waiters are drained or a job fails, without waiting
 for external events. The remaining jobs survive a failure. These operations are
 also available on `HandleScope`, with scoped exceptions.
+
+A host holding the engine's jobs and its own in one order has to ask a queued
+job what it is, which five further operations answer.
+`JobToken::is_engine_job` distinguishes a promise reaction or a
+`PromiseResolveThenableJob` from a job the host enqueued. `job_promise` names
+the object the job will settle -- a reaction's or a thenable job's capability
+promise, and `None` for a host job or for an `await`'s reaction, which resumes
+a coroutine and settles nothing; it is any object, not necessarily a promise,
+because a `Symbol.species` constructor may return an ordinary one. `job_realm`
+and `job_global` report where the job will run, which is its callable's realm
+and not the realm that enqueued it. `job_incumbent_global` reports what
+`set_job_host` was asked for when the job's callback was made: a `JobHost`
+answers `incumbent_global` with a `Global` it already holds, and is asked where
+`then` or `await` creates a reaction and where any other job is queued, so a
+reaction carries the incumbent of the `then` that made it rather than of
+whatever later resolved the promise. The hook is handed no `Vm` and may not run
+JavaScript or allocate; a `Local` it makes with `Global::local` dies when it
+returns, as one made in any other callback does. The two queries that read a
+token's words answer `None` on a poisoned VM, whose references a failed
+collection may have left half updated.
 
 Explicit checkpoints and `dequeue_job` are guarded while JavaScript or another
 checkpoint is running; `jobs_pending` and `enqueue_host_job` remain usable

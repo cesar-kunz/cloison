@@ -4589,7 +4589,9 @@ fn host_jobs_say_their_kind_their_global_and_their_promise() {
         assert!(s.job_promise(&token).is_none(), "a host job settles no promise");
         let g = s.job_global(&token);
         let name = s.get(g, which).unwrap();
-        assert_eq!(s.display(name), "main", "a host job runs in the realm that enqueued it");
+        // (Its callback was made here, which is the realm it runs in; a
+        // callback of another realm's is `a_host_jobs_realm_is_its_callbacks`.)
+        assert_eq!(s.display(name), "main", "a host job runs in its callback's realm");
         s.run_job(token).unwrap();
         let ran = s.run(&js("ran")).unwrap();
         assert_eq!(s.display(ran), "host");

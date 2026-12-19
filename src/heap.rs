@@ -286,9 +286,15 @@ pub(crate) fn barrier_young<T>(host: *const u8, a: *const T) {
 /// in [`barrier_young`].
 ///
 /// # Safety
-/// `a` must be the first of `n` value slots of the cell at `host`.
+/// `a` must be the first of `n` value slots of the cell at `host`, and
+/// `n` must be at least 1 and no more than a card's worth of values
+/// (`CARD / 8`, sixteen): for more than that, the first value's card and
+/// the last's do not cover the values between them, and a card left
+/// clean is the unsound direction. `Vm::push_words`, the caller, settles
+/// both from the length of the record's type.
 pub(crate) unsafe fn barrier_range(host: *const u8, a: *const Value, n: usize) {
-    debug_assert!(n > 0 && n * size_of::<Value>() <= crate::layout::CARD, "a range over two cards");
+    debug_assert!(n > 0, "a range of no values");
+    debug_assert!(n * size_of::<Value>() <= crate::layout::CARD, "a range past the cards it marks");
     barrier_young(host, a);
     barrier_young(host, unsafe { a.add(n - 1) });
 }

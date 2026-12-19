@@ -834,6 +834,9 @@ impl<'vm, 's> HandleScope<'vm, 's> {
 
     /// The global object of the realm [`HandleScope::job_realm`] names.
     pub fn job_global(&mut self, token: &crate::vm::JobToken) -> ScopedLocal<'s> {
+        // (Named here as well as in `job_realm`, which it goes through:
+        // a panic should name the operation the host called.)
+        assert!(token.is_of(self.vm_mut()), "HandleScope::job_global: a job token of another VM");
         let r = self.job_realm(token);
         self.global_of(r)
     }

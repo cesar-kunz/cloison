@@ -4697,6 +4697,124 @@ fn a_reaction_keeps_the_incumbent_of_the_then_that_made_it() {
     vm.verify_heap();
 }
 
+/// A `Local` the incumbent hook makes dies when the hook returns, as one
+/// made in any other callback of the host's does. The hook is handed no
+/// VM, but `Global::local` needs none, so a host could keep what it made
+/// and hand it back later in the same run -- after the JavaScript that
+/// resumes has moved the cell. (The same shape as the two P1s of the
+/// review of 2026-12-15, one channel further on.)
+#[test]
+fn a_local_the_incumbent_hook_made_is_stale_when_it_returns() {
+    use cloison::cx::{HostCall, RawCx};
+    use cloison::vm::Result;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    thread_local! {
+        static KEPT: RefCell<Option<Local>> = const { RefCell::new(None) };
+    }
+
+    /// Keeps the `Local` it makes, which is the misuse this refuses.
+    struct Keeper(Global);
+    impl cloison::vm::JobHost for Keeper {
+        fn incumbent_global(&self) -> Option<Global> {
+            KEPT.with(|k| *k.borrow_mut() = Some(self.0.local()));
+            Some(self.0.clone())
+        }
+    }
+
+    /// Hands the kept `Local` back to the engine, which checks it at the
+    /// boundary: a panic if the hook's values are over, as they must be.
+    fn give_back(_: &RawCx, _: &HostCall<'_>) -> Result<Local> {
+        Ok(KEPT.with(|k| k.borrow_mut().take().expect("the hook kept one")))
+    }
+
+    let mut vm = Vm::new();
+    vm.set_job_policy(cloison::vm::JobPolicy::HostControlled);
+    let g = vm.with_handles(|s| {
+        let o = s.run(&js("({tag: 'incumbent'})")).unwrap();
+        s.persist(o)
+    });
+    vm.set_job_host(Rc::new(Keeper(g)) as Rc<dyn cloison::vm::JobHost>);
+    let refused = catch_unwind(AssertUnwindSafe(|| {
+        vm.with_handles(|s| {
+            let f = s.host_function("give_back", 0, give_back);
+            let g = s.global_object();
+            let k = s.intern("give_back");
+            s.set(g, k, f).unwrap();
+            // One run: the hook is asked by `then`, cells move, and the
+            // kept `Local` comes back to the engine afterwards.
+            s.run(&js("Promise.resolve(1).then(x => x);
+                       for (var i = 0; i < 20000; i++) var t = {i: [i]};
+                       give_back();"))
+                .unwrap();
+        });
+    }));
+    assert!(refused.is_err(), "a Local the hook made must not outlive the hook");
+}
+
+/// A host job runs in its callback's realm, not in the realm that was
+/// current when the host enqueued it: `job_global` says so, and the job
+/// then runs there.
+#[test]
+fn a_host_jobs_realm_is_its_callbacks() {
+    let mut vm = Vm::new();
+    vm.set_job_policy(cloison::vm::JobPolicy::HostControlled);
+    vm.with_handles(|s| {
+        let (which, ran) = (s.intern("which"), s.intern("ran"));
+        s.run(&js("globalThis.which = 'main';")).unwrap();
+        let r = s.create_realm();
+        s.with_realm(r, |s| {
+            s.run(&js("globalThis.which = 'other'; globalThis.ran = 'not yet';")).unwrap();
+        });
+        // Made in the other realm, enqueued from this one.
+        let callback = s.with_realm(r, |s| s.run(&js("(function () { globalThis.ran = 'there'; })")).unwrap());
+        s.enqueue_host_job(callback).unwrap();
+        let token = s.dequeue_job().expect("the host's job is queued");
+        let g = s.job_global(&token);
+        let name = s.get(g, which).unwrap();
+        assert_eq!(s.display(name), "other", "the job's global is its callback's realm's");
+        s.run_job(token).unwrap();
+        // And that is where it ran.
+        let there = s.global_of(r);
+        let done = s.get(there, ran).unwrap();
+        assert_eq!(s.display(done), "there");
+        let here = s.global_object();
+        let mine = s.get(here, which).unwrap();
+        assert_eq!(s.display(mine), "main");
+    });
+}
+
+/// What `job_promise` reports is the object `then` handed back, which a
+/// `Symbol.species` constructor may have made an ordinary object: the
+/// precedent reports it too, and a host that needs a promise checks the
+/// class of what it gets.
+#[test]
+fn a_jobs_promise_is_whatever_the_species_made() {
+    let mut vm = Vm::new();
+    vm.set_job_policy(cloison::vm::JobPolicy::HostControlled);
+    vm.with_handles(|s| {
+        s.run(&js("var marker = {};
+                   var p = Promise.resolve(1);
+                   p.constructor = {};
+                   p.constructor[Symbol.species] = function (executor) {
+                       executor(function () {}, function () {});
+                       return marker;
+                   };
+                   var q = p.then(x => x);"))
+            .unwrap();
+        let q = s.run(&js("q")).unwrap();
+        assert_eq!(s.display(q), "[object Object]", "the species made a plain object");
+        let token = s.dequeue_job().expect("the reaction is queued");
+        let got = s.job_promise(&token).expect("the capability object is reported");
+        let is_marker = s.run(&js("(function (x) { return x === marker && !(x instanceof Promise); })")).unwrap();
+        let undefined = s.root(Local::UNDEFINED);
+        let answer = s.call(is_marker, undefined, &[got]).unwrap();
+        assert_eq!(s.display(answer), "true", "the object `then` returned, not a promise");
+        s.run_job(token).unwrap();
+    });
+}
+
 /// Without a `JobHost` a job carries no incumbent, and the queue behaves
 /// as it did before there was one to ask.
 #[test]

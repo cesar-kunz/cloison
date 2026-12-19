@@ -2911,6 +2911,11 @@ impl Vm {
     /// The atom of name `s`, for good: a caller outside the VM may hold it
     /// across any collection (Codex on #40; the VM's own use `intern_name`,
     /// which the collector frees once nothing names: see `prune_atoms`).
+    ///
+    /// Any string is a name here, an index-like one (`"0"`) included:
+    /// [`Local::get`] and [`Local::set`] read that as the element of the
+    /// index, as JavaScript does, so a host needs no rule of its own for
+    /// which of the two doors a key wants.
     pub fn intern(&mut self, s: &str) -> Atom {
         let a = self.intern_name(s);
         self.atom_used[a.0 as usize] = PINNED_ATOM;
@@ -3102,6 +3107,19 @@ impl Vm {
 
     pub fn atom_name(&self, a: Atom) -> &str {
         self.atoms[a.0 as usize].as_deref().expect("the name of an atom freed")
+    }
+
+    /// The key value for `name` if it spells a canonical array index, and
+    /// `None` -- allocating nothing -- for every other name. For the
+    /// host's named operations: an `Atom` is a name, and the engine's own
+    /// code reaches an element through the keyed paths alone, its bytecode
+    /// knowing at compile time which door a property access wants. A host
+    /// doesn't, so `Local::get` and `Local::set` send an index-like name
+    /// through the keyed door rather than past the element it names.
+    pub(crate) fn index_key_of(&mut self, name: Atom) -> Option<Value> {
+        let i = crate::props::index_of_name(self.atom_name(name));
+        // (The string is the atom's own, made once and kept by it.)
+        i.map(|_| self.atom_string(name))
     }
 
     // ---- Shapes ----
@@ -13466,18 +13484,34 @@ impl Local {
         vm.local(v)
     }
 
-    /// `self[name]`.
+    /// `self[name]`, a name that spells a canonical array index (`"0"`,
+    /// `"12"`) included: that is the element of the index, the answer
+    /// `self[key]` gives for the same characters, and what JavaScript
+    /// reads `o["0"]` as. See [`Vm::index_key_of`].
     pub fn get(self, vm: &mut Vm, name: Atom) -> Result<Local> {
-        let (o, name) = (vm.host_value(self, "Local::get"), vm.host_atom(name, "Local::get"));
-        let v = vm.host_op(|vm| vm.get(o, name))?;
+        let name = vm.host_atom(name, "Local::get");
+        // (The key before the receiver: making it may allocate and so
+        // collect, and no cell may move between a value being taken and
+        // the operation it was taken for.)
+        let key = vm.index_key_of(name);
+        let o = vm.host_value(self, "Local::get");
+        let v = match key {
+            Some(key) => vm.host_op(|vm| vm.get_keyed(o, key))?,
+            None => vm.host_op(|vm| vm.get(o, name))?,
+        };
         Ok(vm.local(v))
     }
 
-    /// `self[name] = value`.
+    /// `self[name] = value`, a name that spells a canonical array index
+    /// included: see [`Local::get`].
     pub fn set(self, vm: &mut Vm, name: Atom, value: Local) -> Result<()> {
-        let (o, v) = (vm.host_value(self, "Local::set"), vm.host_value(value, "Local::set"));
         let name = vm.host_atom(name, "Local::set");
-        vm.host_op(|vm| vm.set(o, name, v))
+        let key = vm.index_key_of(name);
+        let (o, v) = (vm.host_value(self, "Local::set"), vm.host_value(value, "Local::set"));
+        match key {
+            Some(key) => vm.host_op(|vm| vm.set_keyed(o, key, v)),
+            None => vm.host_op(|vm| vm.set(o, name, v)),
+        }
     }
 
     /// `self[key]`.

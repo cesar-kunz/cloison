@@ -314,6 +314,76 @@ fn scope_operations() {
     });
 }
 
+/// A name that spells a canonical array index is the element of that
+/// index, as JavaScript reads `o["0"]`: the named operations and the
+/// keyed ones answer the same thing, over an array, a plain object with
+/// an integer-named own property, a typed array, a string object and a
+/// proxy. The named ones answered `undefined` for every index-like name
+/// until this was fixed, so a host interning a property name -- which is
+/// what a generated binding layer does -- got no element, no error and no
+/// way to tell. A name that only looks like an index stays a name.
+#[test]
+fn a_named_operation_reaches_an_index_like_key() {
+    let mut vm = Vm::new();
+    vm.with_handles(|s| {
+        let (zero, one) = (s.intern("0"), s.intern("1"));
+        for (src, want) in [
+            ("[10, 20, 30]", "10"),
+            ("({0: 'own', 1: 'next'})", "own"),
+            ("new Uint8Array([10, 20])", "10"),
+            ("new String('ab')", "a"),
+        ] {
+            let o = s.run(&js(src)).unwrap();
+            let named = s.get(o, zero).unwrap();
+            let key = s.string("0").unwrap();
+            let keyed = s.get_keyed(o, key).unwrap();
+            assert_eq!(s.display(named), want, "{src}: no element for the name \"0\"");
+            assert_eq!(s.display(named), s.display(keyed), "{src}: the two doors disagree");
+        }
+
+        // A named set reaches the element, and JavaScript sees it: the
+        // array's own, and a typed array's through its conversion.
+        let a = s.run(&js("[10, 20, 30]")).unwrap();
+        let ninetynine = s.root(Local::from(99));
+        s.set(a, one, ninetynine).unwrap();
+        let back = s.get(a, one).unwrap();
+        assert_eq!(s.to_number(back).unwrap(), 99.0);
+        let read = s.run(&js("(function (a) { return a[1] + ',' + a.length; })")).unwrap();
+        let undefined = s.root(Local::UNDEFINED);
+        let seen = s.call(read, undefined, &[a]).unwrap();
+        assert_eq!(s.display(seen), "99,3");
+        let five = s.intern("5");
+        s.set(a, five, ninetynine).unwrap();
+        let seen = s.call(read, undefined, &[a]).unwrap();
+        assert_eq!(s.display(seen), "99,6", "a named set past the end grows the array");
+        let t = s.run(&js("new Uint8Array([10, 20])")).unwrap();
+        s.set(t, one, ninetynine).unwrap();
+        let back = s.get(t, one).unwrap();
+        assert_eq!(s.to_number(back).unwrap(), 99.0);
+
+        // A proxy's trap is reached with the key JavaScript would hand it:
+        // a string, not a name the engine kept to itself.
+        let p = s.run(&js("new Proxy({}, {get: (t, k) => typeof k + ':' + String(k)})")).unwrap();
+        let trapped = s.get(p, zero).unwrap();
+        assert_eq!(s.display(trapped), "string:0");
+
+        // Only a canonical index is one: a leading zero, a sign, a space,
+        // an exponent and 2^32 - 1 are all names, and the named door is
+        // where they answer.
+        let o = s.run(&js("({'01': 'a', '-1': 'b', '4294967295': 'c', ' 1': 'd', '1e1': 'e', x: 'f'})")).unwrap();
+        for (name, want) in [("01", "a"), ("-1", "b"), ("4294967295", "c"), (" 1", "d"), ("1e1", "e"), ("x", "f")] {
+            let k = s.intern(name);
+            let got = s.get(o, k).unwrap();
+            let keyed = s.string(name).unwrap();
+            let keyed = s.get_keyed(o, keyed).unwrap();
+            assert_eq!(s.display(got), want, "{name} is a name, not an index");
+            assert_eq!(s.display(got), s.display(keyed), "{name}: the two doors disagree");
+        }
+    });
+    vm.verify_heap();
+    assert_eq!(vm.handle_depth(), 0);
+}
+
 /// Scopes nested three and more deep, each lifting the values of the
 /// ones around it, and `escape_scope` giving back a value of an outer
 /// scope's (lifted in): the copy is the outer value, rooted again.

@@ -85,7 +85,6 @@ no-gc collections::append
 no-gc promise::enqueue
 no-gc promise::enqueue_with
 no-gc promise::incumbent
-no-gc vm::Vm::host_incumbent_global
 
 # --- Objects no JS sees ---
 # `internal <function>`: its result is an object JS never sees, every

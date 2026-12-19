@@ -814,11 +814,15 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         Ok(Realm { vm: vm.serial, index })
     }
 
-    /// The realm `token`'s job runs in: a promise reaction runs in the
-    /// realm of the handler that made it, a thenable job in the realm of
-    /// its `then`, and a host job in the realm that was current when it
-    /// was enqueued. [`HandleScope::job_global`] is the global object of
-    /// it, which is what a host asks a queued job for
+    /// The realm `token`'s job runs in, which in every case is the realm
+    /// of the function the job will call (GetFunctionRealm of it): the
+    /// handler for a promise reaction, the `then` for a thenable job, and
+    /// the callback for a host job -- *not* the realm that was current
+    /// when the host enqueued it, which is only the same realm when the
+    /// callback was made there. A callable with no realm of its own, a
+    /// revoked proxy, and a reaction resumed through a coroutine fall back
+    /// as `promise::job_realm` says. [`HandleScope::job_global`] is the
+    /// global object of it, which is what a host asks a queued job for
     /// (`GetExecutionGlobalFromJSMicroTask`).
     ///
     /// Panics if `token` belongs to another VM.
@@ -846,7 +850,8 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.vm_mut().set_job_host(host);
     }
 
-    /// The promise `token`'s job will settle, if it has one: see
+    /// The object `token`'s job will settle, if it has one -- any object,
+    /// not necessarily a promise: see
     /// [`Vm::job_promise`](crate::vm::Vm::job_promise).
     pub fn job_promise(&mut self, token: &crate::vm::JobToken) -> Option<ScopedLocal<'s>> {
         let p = self.vm_mut().job_promise(token)?;

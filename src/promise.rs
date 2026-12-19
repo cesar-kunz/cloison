@@ -846,8 +846,28 @@ fn job_realm(vm: &mut Vm, tag: i32, job: &[Value; JOB - 2]) -> u32 {
 /// a reaction job, and at the queue for every other -- as
 /// HostMakeJobCallback is. The host hands back a root it already holds, so
 /// this runs no JavaScript and allocates nothing: no cell moves here.
-pub(crate) fn incumbent(vm: &Vm) -> Value {
-    vm.host_incumbent_global()
+pub(crate) fn incumbent(vm: &mut Vm) -> Value {
+    let Some(host) = vm.job_host() else { return Value::UNDEFINED };
+    /// The ask, ended as the hook returns or unwinds: the hook is handed
+    /// no VM, but a `Global` of the host's hands out a `Local` without
+    /// one (`Global::local`), so it can make one and keep it, and the
+    /// JavaScript that resumes here moves cells. What it made stops being
+    /// this VM's, as it does for every other callback of the host's
+    /// (`Vm::host_returned`, and the same reasoning as the trampoline's).
+    struct Asked<'a>(&'a mut Vm);
+    impl Drop for Asked<'_> {
+        fn drop(&mut self) {
+            self.0.host_returned();
+        }
+    }
+    let asked = Asked(vm);
+    match host.incumbent_global() {
+        Some(g) => {
+            assert!(g.is_of(asked.0), "JobHost::incumbent_global: a Global of another VM");
+            g.raw_value()
+        }
+        None => Value::UNDEFINED,
+    }
 }
 
 /// The incumbent global recorded on a job, from its value words, if it is
@@ -894,12 +914,20 @@ pub(crate) fn is_engine_tag(tag: i32) -> bool {
     tag != HOST
 }
 
-/// The promise a job will settle, from its tag and its value words
+/// The object a job will settle, from its tag and its value words
 /// (`record[1..1 + JOB_VALUES]`): the capability's promise for a reaction
 /// and for a thenable job, which is the first of them in both layouts.
 /// `None` for a host job, whose first word is the callback, and for a
 /// reaction with no capability -- an `await`'s, resumed through its
 /// coroutine and settling nothing of its own.
+///
+/// Any object, not necessarily a `Class::Promise`: a `Symbol.species`
+/// constructor may return an ordinary object, which NewPromiseCapability
+/// accepts and `then` hands back, so `p.then(f)` can settle a plain
+/// object. The test is the precedent's own (`is_object`, as the QuickJS
+/// shim's `MaybeGetPromiseFromJSMicroTask`), because a host attributing a
+/// job by identity wants the object `then` returned, whatever class it
+/// is.
 pub(crate) fn job_promise(tag: i32, values: &[Value; JOB_VALUES]) -> Option<Value> {
     (is_engine_tag(tag) && is_object(values[0])).then_some(values[0])
 }

@@ -11235,18 +11235,12 @@ impl Vm {
         self.job_host = Some(host);
     }
 
-    /// The host's own answer, as [`promise::incumbent`] asks it: the raw
-    /// value of the `Global` it handed back, `Value::UNDEFINED` for no
-    /// host, no incumbent, or a `Global` whose VM has gone.
-    pub(crate) fn host_incumbent_global(&self) -> Value {
-        // (The common case, no host: a field test, not a call.)
-        if self.job_host.is_none() {
-            return Value::UNDEFINED;
-        }
-        let Some(host) = self.job_host.clone() else { return Value::UNDEFINED };
-        let Some(g) = host.incumbent_global() else { return Value::UNDEFINED };
-        assert!(g.is_of(self), "JobHost::incumbent_global: a Global of another VM");
-        g.raw_value()
+    /// The host to ask for a job's incumbent global, if one is installed
+    /// (see [`promise::incumbent`], which asks it and ends the life of
+    /// what it made).
+    pub(crate) fn job_host(&self) -> Option<std::rc::Rc<dyn JobHost>> {
+        // (None in the common case, where the clone is the same branch.)
+        self.job_host.clone()
     }
 
     /// The incumbent global the host gave for `token`'s job when the job
@@ -11256,7 +11250,12 @@ impl Vm {
     ///
     /// Panics if `token` belongs to another VM.
     pub fn job_incumbent_global(&mut self, token: &JobToken) -> Option<Local> {
+        assert_eq!(self.heap.gc.in_finalize, 0, "VM operation inside a host finalizer");
         assert!(token.is_of(self), "Vm::job_incumbent_global: a job token of another VM");
+        // (As [`Vm::job_promise`]: a poisoned VM answers nothing.)
+        if self.poisoned() {
+            return None;
+        }
         let g = crate::promise::job_incumbent(&token.values())?;
         Some(self.local(g))
     }
@@ -11277,12 +11276,20 @@ impl Vm {
         crate::promise::dequeue(self).map(|record| JobToken::from_record(&self.globals, record))
     }
 
-    /// The promise `token`'s job will settle, if it has one: a promise
+    /// The object `token`'s job will settle, if it has one: a promise
     /// reaction's and a thenable job's capability promise, and `None` for
     /// a job the host enqueued or for an `await`'s reaction, which
     /// resumes a coroutine and settles no promise of its own. A host asks
     /// this of a queued job to attribute it to the promise it belongs to
     /// (`MaybeGetPromiseFromJSMicroTask`).
+    ///
+    /// **Any object, not necessarily a promise.** A `Symbol.species`
+    /// constructor may return an ordinary object, which
+    /// NewPromiseCapability accepts, so `p.then(f)` can hand back -- and
+    /// this can report -- a plain object. That is the object a host
+    /// attributing the job by identity wants, and it is what the QuickJS
+    /// shim reports too; a host that needs a real promise checks the
+    /// class of what it gets.
     ///
     /// Panics if `token` belongs to another VM, as reading a value of one
     /// VM through another would answer about an unrelated cell.
@@ -11291,7 +11298,16 @@ impl Vm {
     /// promise wherever collections have moved it since the job was
     /// dequeued.
     pub fn job_promise(&mut self, token: &JobToken) -> Option<Local> {
+        assert_eq!(self.heap.gc.in_finalize, 0, "VM operation inside a host finalizer");
         assert!(token.is_of(self), "Vm::job_promise: a job token of another VM");
+        // (A token outlives a collection that failed, and this reads the
+        // class out of the cell its words name, which that collection may
+        // have left half updated: no answer rather than a wrong one. Not
+        // for termination, which leaves every reference right and through
+        // which a host still has a teardown to do.)
+        if self.poisoned() {
+            return None;
+        }
         let p = crate::promise::job_promise(token.tag, &token.values())?;
         Some(self.local(p))
     }
@@ -13805,6 +13821,12 @@ pub trait JobHost {
     /// answer may not run JavaScript and may not allocate in the heap.
     /// Cloning a `Global` does neither -- it is a slot of the VM's that a
     /// collection rewrites. A `Global` of another VM is a panic.
+    ///
+    /// A [`Local`] this makes, with [`Global::local`], dies when it
+    /// returns, as one made in any other callback of the host's does: the
+    /// JavaScript that resumes here collects and moves cells, so a `Local`
+    /// put away in the host's own state would otherwise be read where the
+    /// cell used to be. Keep a value as a `Global`.
     fn incumbent_global(&self) -> Option<Global>;
 }
 
@@ -14847,18 +14869,31 @@ out.join();"#;
         let m = crate::js::compile("Promise.resolve().then(() => 1); Promise.resolve().then(() => 2);").unwrap();
         vm.run(&m).unwrap();
         let token = vm.dequeue_job().unwrap();
-        assert!(vm.jobs_pending());
-        // Finalize guard rejects dequeue and checkpoint operations.
+        let held = vm.dequeue_job().unwrap();
+        assert!(!vm.jobs_pending());
+        // The queries answer while the VM is usable.
+        assert!(vm.job_promise(&held).is_some());
+        // Finalize guard rejects dequeue and checkpoint operations, and
+        // the queries that read a token's words.
         vm.heap.gc.in_finalize = 1;
         assert!(catch_unwind(AssertUnwindSafe(|| vm.dequeue_job())).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| vm.run_next_job())).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| vm.checkpoint())).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| vm.enqueue_host_job(Local::UNDEFINED))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| vm.job_promise(&held))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| vm.job_incumbent_global(&held))).is_err());
         vm.heap.gc.in_finalize = 0;
-        // Poisoned VM fails safely without touching the half-collected queue.
+        // Poisoned VM fails safely without touching the half-collected
+        // queue, or the cells a token's words name.
         vm.heap.gc.unfinished = true;
         assert!(!vm.jobs_pending());
         assert!(vm.dequeue_job().is_none());
+        assert!(vm.job_promise(&held).is_none());
+        assert!(vm.job_incumbent_global(&held).is_none());
+        vm.heap.gc.unfinished = false;
+        assert!(vm.job_promise(&held).is_some(), "the token is unharmed once the VM is usable again");
+        vm.heap.gc.unfinished = true;
+        drop(held);
         let err = vm.run_job(token).unwrap_err();
         assert!(err.error().0.contains("poisoned"));
         let recovered = err.into_token().expect("poisoned VM refusal must return token");

@@ -314,6 +314,76 @@ fn scope_operations() {
     });
 }
 
+/// A name that spells a canonical array index is the element of that
+/// index, as JavaScript reads `o["0"]`: the named operations and the
+/// keyed ones answer the same thing, over an array, a plain object with
+/// an integer-named own property, a typed array, a string object and a
+/// proxy. The named ones answered `undefined` for every index-like name
+/// until this was fixed, so a host interning a property name -- which is
+/// what a generated binding layer does -- got no element, no error and no
+/// way to tell. A name that only looks like an index stays a name.
+#[test]
+fn a_named_operation_reaches_an_index_like_key() {
+    let mut vm = Vm::new();
+    vm.with_handles(|s| {
+        let (zero, one) = (s.intern("0"), s.intern("1"));
+        for (src, want) in [
+            ("[10, 20, 30]", "10"),
+            ("({0: 'own', 1: 'next'})", "own"),
+            ("new Uint8Array([10, 20])", "10"),
+            ("new String('ab')", "a"),
+        ] {
+            let o = s.run(&js(src)).unwrap();
+            let named = s.get(o, zero).unwrap();
+            let key = s.string("0").unwrap();
+            let keyed = s.get_keyed(o, key).unwrap();
+            assert_eq!(s.display(named), want, "{src}: no element for the name \"0\"");
+            assert_eq!(s.display(named), s.display(keyed), "{src}: the two doors disagree");
+        }
+
+        // A named set reaches the element, and JavaScript sees it: the
+        // array's own, and a typed array's through its conversion.
+        let a = s.run(&js("[10, 20, 30]")).unwrap();
+        let ninetynine = s.root(Local::from(99));
+        s.set(a, one, ninetynine).unwrap();
+        let back = s.get(a, one).unwrap();
+        assert_eq!(s.to_number(back).unwrap(), 99.0);
+        let read = s.run(&js("(function (a) { return a[1] + ',' + a.length; })")).unwrap();
+        let undefined = s.root(Local::UNDEFINED);
+        let seen = s.call(read, undefined, &[a]).unwrap();
+        assert_eq!(s.display(seen), "99,3");
+        let five = s.intern("5");
+        s.set(a, five, ninetynine).unwrap();
+        let seen = s.call(read, undefined, &[a]).unwrap();
+        assert_eq!(s.display(seen), "99,6", "a named set past the end grows the array");
+        let t = s.run(&js("new Uint8Array([10, 20])")).unwrap();
+        s.set(t, one, ninetynine).unwrap();
+        let back = s.get(t, one).unwrap();
+        assert_eq!(s.to_number(back).unwrap(), 99.0);
+
+        // A proxy's trap is reached with the key JavaScript would hand it:
+        // a string, not a name the engine kept to itself.
+        let p = s.run(&js("new Proxy({}, {get: (t, k) => typeof k + ':' + String(k)})")).unwrap();
+        let trapped = s.get(p, zero).unwrap();
+        assert_eq!(s.display(trapped), "string:0");
+
+        // Only a canonical index is one: a leading zero, a sign, a space,
+        // an exponent and 2^32 - 1 are all names, and the named door is
+        // where they answer.
+        let o = s.run(&js("({'01': 'a', '-1': 'b', '4294967295': 'c', ' 1': 'd', '1e1': 'e', x: 'f'})")).unwrap();
+        for (name, want) in [("01", "a"), ("-1", "b"), ("4294967295", "c"), (" 1", "d"), ("1e1", "e"), ("x", "f")] {
+            let k = s.intern(name);
+            let got = s.get(o, k).unwrap();
+            let keyed = s.string(name).unwrap();
+            let keyed = s.get_keyed(o, keyed).unwrap();
+            assert_eq!(s.display(got), want, "{name} is a name, not an index");
+            assert_eq!(s.display(got), s.display(keyed), "{name}: the two doors disagree");
+        }
+    });
+    vm.verify_heap();
+    assert_eq!(vm.handle_depth(), 0);
+}
+
 /// Scopes nested three and more deep, each lifting the values of the
 /// ones around it, and `escape_scope` giving back a value of an outer
 /// scope's (lifted in): the copy is the outer value, rooted again.
@@ -4474,6 +4544,171 @@ fn host_jobs_restore_realms_and_recover_from_callback_panic() {
         s.checkpoint().unwrap();
         let v = s.run(&js("marker")).unwrap();
         assert_eq!(s.display(v), "recovered");
+    });
+}
+
+/// A host driving its own queue holds the engine's jobs and its own in
+/// one order and has to tell them apart and attribute them: whether a
+/// token is the engine's job, which global it runs in, and which promise
+/// it will settle. The answers come from the token's own rooted words,
+/// so they survive the runs and collections between dequeue and
+/// execution.
+#[test]
+fn host_jobs_say_their_kind_their_global_and_their_promise() {
+    let mut vm = Vm::new();
+    vm.set_job_policy(cloison::vm::JobPolicy::HostControlled);
+    vm.with_handles(|s| {
+        let which = s.intern("which");
+        s.run(&js("globalThis.which = 'main'; var p = Promise.resolve(1); var q = p.then(x => x);")).unwrap();
+        let same_as_q = s.run(&js("(function (x) { return x === q; })")).unwrap();
+        let undefined = s.root(Local::UNDEFINED);
+
+        // The reaction `then` queued: the engine's, in the realm of the
+        // handler, settling the promise `then` gave back.
+        let token = s.dequeue_job().expect("a reaction is queued");
+        assert!(token.is_engine_job(), "a promise reaction is the engine's job");
+        let p = s.job_promise(&token).expect("a reaction settles a promise");
+        let answer = s.call(same_as_q, undefined, &[p]).unwrap();
+        assert_eq!(s.display(answer), "true", "the promise is the one `then` returned");
+        let g = s.job_global(&token);
+        let name = s.get(g, which).unwrap();
+        assert_eq!(s.display(name), "main");
+        // Collections and runs between dequeue and the questions move the
+        // cells; the token's slots are rewritten, so the answers hold.
+        s.run(&js(CHURN)).unwrap();
+        let p = s.job_promise(&token).expect("a reaction settles a promise");
+        let answer = s.call(same_as_q, undefined, &[p]).unwrap();
+        assert_eq!(s.display(answer), "true", "still the promise `then` returned");
+        s.run_job(token).unwrap();
+
+        // A job of the host's: not the engine's, and no promise of its own.
+        let callback = s.run(&js("(function () { globalThis.ran = 'host'; })")).unwrap();
+        s.enqueue_host_job(callback).unwrap();
+        let token = s.dequeue_job().expect("the host's job is queued");
+        assert!(!token.is_engine_job(), "a host job is not the engine's");
+        assert!(s.job_promise(&token).is_none(), "a host job settles no promise");
+        let g = s.job_global(&token);
+        let name = s.get(g, which).unwrap();
+        assert_eq!(s.display(name), "main", "a host job runs in the realm that enqueued it");
+        s.run_job(token).unwrap();
+        let ran = s.run(&js("ran")).unwrap();
+        assert_eq!(s.display(ran), "host");
+
+        // A thenable job is the engine's too, and names the promise it
+        // will resolve.
+        s.run(&js("var t = Promise.resolve({then(resolve) { resolve(7); }});")).unwrap();
+        let token = s.dequeue_job().expect("a thenable job is queued");
+        assert!(token.is_engine_job(), "a thenable job is the engine's");
+        assert!(s.job_promise(&token).is_some(), "a thenable job names its promise");
+        s.run_job(token).unwrap();
+
+        // The realm is the handler's, not the one that resolved: a
+        // reaction whose handler was made in another realm runs there.
+        let r = s.create_realm();
+        s.with_realm(r, |s| {
+            s.run(&js("globalThis.which = 'other';")).unwrap();
+        });
+        let there = s.global_of(r);
+        let name = s.get(there, which).unwrap();
+        assert_eq!(s.display(name), "other");
+        let handler = s.with_realm(r, |s| s.run(&js("(function (x) { return x; })")).unwrap());
+        let attach = s.run(&js("(function (h) { return Promise.resolve(2).then(h); })")).unwrap();
+        s.call(attach, undefined, &[handler]).unwrap();
+        let token = s.dequeue_job().expect("the cross-realm reaction is queued");
+        let g = s.job_global(&token);
+        let name = s.get(g, which).unwrap();
+        assert_eq!(s.display(name), "other", "the job runs in its handler's realm");
+        s.run_job(token).unwrap();
+        assert!(s.dequeue_job().is_none(), "the queue is empty again");
+    });
+    vm.verify_heap();
+}
+
+/// The HTML event loop attributes a job to the settings object that was
+/// current when the job's *callback* was made, not when the job runs or
+/// when the promise settled: a reaction takes its incumbent global where
+/// `then` or `await` created it (HostMakeJobCallback), and every other
+/// job takes it where it is queued. The host answers with a `Global`, so
+/// answering can neither run JavaScript nor allocate.
+#[test]
+fn a_reaction_keeps_the_incumbent_of_the_then_that_made_it() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A host whose incumbent changes between calls, as a browser's does
+    /// from one task to the next.
+    struct Incumbent(RefCell<Option<cloison::vm::Global>>);
+    impl cloison::vm::JobHost for Incumbent {
+        fn incumbent_global(&self) -> Option<cloison::vm::Global> {
+            self.0.borrow().clone()
+        }
+    }
+
+    let mut vm = Vm::new();
+    vm.set_job_policy(cloison::vm::JobPolicy::HostControlled);
+    let host = Rc::new(Incumbent(RefCell::new(None)));
+    vm.set_job_host(Rc::clone(&host) as Rc<dyn cloison::vm::JobHost>);
+    vm.with_handles(|s| {
+        let tag = s.intern("tag");
+        // Two objects standing for two settings objects.
+        let first = s.run(&js("({tag: 'first'})")).unwrap();
+        let first = s.persist(first);
+        let second = s.run(&js("({tag: 'second'})")).unwrap();
+        let second = s.persist(second);
+
+        // `then` runs while the first is incumbent, on a promise that is
+        // still pending; the second becomes incumbent before anything
+        // resolves it.
+        *host.0.borrow_mut() = Some(first.clone());
+        s.run(&js("var settle; var p = new Promise(r => { settle = r; }); var q = p.then(x => x);")).unwrap();
+        assert!(s.dequeue_job().is_none(), "nothing is queued until the promise settles");
+        *host.0.borrow_mut() = Some(second.clone());
+        s.run(&js("settle(1);")).unwrap();
+        let token = s.dequeue_job().expect("the reaction is queued now");
+        let g = s.job_incumbent_global(&token).expect("the host gave an incumbent");
+        let name = s.get(g, tag).unwrap();
+        assert_eq!(s.display(name), "first", "the incumbent is the one `then` was called under");
+        s.run_job(token).unwrap();
+
+        // A job the host enqueues takes the incumbent of its own moment.
+        let callback = s.run(&js("(function () {})")).unwrap();
+        s.enqueue_host_job(callback).unwrap();
+        let token = s.dequeue_job().expect("the host's job is queued");
+        let g = s.job_incumbent_global(&token).expect("the host gave an incumbent");
+        let name = s.get(g, tag).unwrap();
+        assert_eq!(s.display(name), "second", "a host job takes the incumbent where it is queued");
+        s.run_job(token).unwrap();
+
+        // So does a thenable job, whose callback is its `then`.
+        s.run(&js("Promise.resolve({then(r) { r(2); }});")).unwrap();
+        let token = s.dequeue_job().expect("a thenable job is queued");
+        let g = s.job_incumbent_global(&token).expect("the host gave an incumbent");
+        let name = s.get(g, tag).unwrap();
+        assert_eq!(s.display(name), "second");
+        s.run_job(token).unwrap();
+
+        // No incumbent: the host says so, and the job carries none.
+        *host.0.borrow_mut() = None;
+        s.run(&js("Promise.resolve(3).then(x => x);")).unwrap();
+        let token = s.dequeue_job().expect("the reaction is queued");
+        assert!(s.job_incumbent_global(&token).is_none(), "no incumbent, nothing recorded");
+        s.run_job(token).unwrap();
+    });
+    vm.verify_heap();
+}
+
+/// Without a `JobHost` a job carries no incumbent, and the queue behaves
+/// as it did before there was one to ask.
+#[test]
+fn jobs_carry_no_incumbent_without_a_host() {
+    let mut vm = Vm::new();
+    vm.set_job_policy(cloison::vm::JobPolicy::HostControlled);
+    vm.with_handles(|s| {
+        s.run(&js("Promise.resolve(1).then(x => x);")).unwrap();
+        let token = s.dequeue_job().expect("the reaction is queued");
+        assert!(s.job_incumbent_global(&token).is_none());
+        assert!(token.is_engine_job());
+        s.run_job(token).unwrap();
     });
 }
 

@@ -77,9 +77,15 @@ exotic-gc vm::Vm::define_accessor 1
 exotic-gc vm::array_push 1
 exotic-gc array::create 1
 # A collection's entries and the job queue are arrays no JS sees: never
-# given a property, so `array_push` onto them takes its fast path.
+# given a property, so `array_push` onto them takes its fast path. The
+# host's answer for a job's incumbent global hands back a `Global`, a root
+# slot it already holds, so asking runs no JavaScript and allocates
+# nothing (`JobHost::incumbent_global`).
 no-gc collections::append
 no-gc promise::enqueue
+no-gc promise::enqueue_with
+no-gc promise::incumbent
+no-gc vm::Vm::host_incumbent_global
 
 # --- Objects no JS sees ---
 # `internal <function>`: its result is an object JS never sees, every

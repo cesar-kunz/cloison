@@ -1410,6 +1410,12 @@ pub struct Vm {
     job_policy: JobPolicy,
     // gc: none (word offset into the shared job queue)
     pub(crate) job_head: usize,
+    /// Who to ask for the incumbent global when a job is made
+    /// ([`Vm::set_job_host`]). What it hands back is a `Global`, a slot
+    /// of this VM's that a collection rewrites, and the value goes into
+    /// the job's record, which is a JavaScript array.
+    // gc: none (the host's own state, holding no address of ours)
+    job_host: Option<std::rc::Rc<dyn JobHost>>,
     /// The running native's activation, and each atom's last to take it
     /// (one takes it once).
     // gc: none (a serial number)
@@ -2343,6 +2349,7 @@ impl Vm {
             draining_jobs: false,
             job_policy: JobPolicy::Automatic,
             job_head: 0,
+            job_host: None,
             held_serial: 0,
             held_next: 0,
             held_by: Vec::new(),
@@ -2911,6 +2918,11 @@ impl Vm {
     /// The atom of name `s`, for good: a caller outside the VM may hold it
     /// across any collection (Codex on #40; the VM's own use `intern_name`,
     /// which the collector frees once nothing names: see `prune_atoms`).
+    ///
+    /// Any string is a name here, an index-like one (`"0"`) included:
+    /// [`Local::get`] and [`Local::set`] read that as the element of the
+    /// index, as JavaScript does, so a host needs no rule of its own for
+    /// which of the two doors a key wants.
     pub fn intern(&mut self, s: &str) -> Atom {
         let a = self.intern_name(s);
         self.atom_used[a.0 as usize] = PINNED_ATOM;
@@ -3102,6 +3114,19 @@ impl Vm {
 
     pub fn atom_name(&self, a: Atom) -> &str {
         self.atoms[a.0 as usize].as_deref().expect("the name of an atom freed")
+    }
+
+    /// The key value for `name` if it spells a canonical array index, and
+    /// `None` -- allocating nothing -- for every other name. For the
+    /// host's named operations: an `Atom` is a name, and the engine's own
+    /// code reaches an element through the keyed paths alone, its bytecode
+    /// knowing at compile time which door a property access wants. A host
+    /// doesn't, so `Local::get` and `Local::set` send an index-like name
+    /// through the keyed door rather than past the element it names.
+    pub(crate) fn index_key_of(&mut self, name: Atom) -> Option<Value> {
+        let i = crate::props::index_of_name(self.atom_name(name));
+        // (The string is the atom's own, made once and kept by it.)
+        i.map(|_| self.atom_string(name))
     }
 
     // ---- Shapes ----
@@ -11195,6 +11220,47 @@ impl Vm {
         })
     }
 
+    /// Hand the incumbent global to `host`, asked once for every job the
+    /// engine makes from now on: what a host that owns the queue installs
+    /// alongside [`Vm::set_job_policy`].
+    ///
+    /// It is asked when the job is *made*, not when it runs: for a promise
+    /// reaction that is where `then` or `await` created the reaction, as
+    /// HostMakeJobCallback has it, and the answer is carried on the
+    /// reaction until the promise settles. Every other job -- a
+    /// `PromiseResolveThenableJob`, one the host enqueued -- is made where
+    /// it is queued, so it is asked there. [`Vm::job_incumbent_global`]
+    /// reads the answer back off a dequeued job.
+    pub fn set_job_host(&mut self, host: std::rc::Rc<dyn JobHost>) {
+        self.job_host = Some(host);
+    }
+
+    /// The host's own answer, as [`promise::incumbent`] asks it: the raw
+    /// value of the `Global` it handed back, `Value::UNDEFINED` for no
+    /// host, no incumbent, or a `Global` whose VM has gone.
+    pub(crate) fn host_incumbent_global(&self) -> Value {
+        // (The common case, no host: a field test, not a call.)
+        if self.job_host.is_none() {
+            return Value::UNDEFINED;
+        }
+        let Some(host) = self.job_host.clone() else { return Value::UNDEFINED };
+        let Some(g) = host.incumbent_global() else { return Value::UNDEFINED };
+        assert!(g.is_of(self), "JobHost::incumbent_global: a Global of another VM");
+        g.raw_value()
+    }
+
+    /// The incumbent global the host gave for `token`'s job when the job
+    /// was made, if it gave one (`MaybeGetHostDefinedDataFromJSMicroTask`).
+    /// `None` without a [`JobHost`], and for a job made before one was
+    /// installed.
+    ///
+    /// Panics if `token` belongs to another VM.
+    pub fn job_incumbent_global(&mut self, token: &JobToken) -> Option<Local> {
+        assert!(token.is_of(self), "Vm::job_incumbent_global: a job token of another VM");
+        let g = crate::promise::job_incumbent(&token.values())?;
+        Some(self.local(g))
+    }
+
     /// Remove the next job without executing it. Its roots survive subsequent runs.
     /// Dropping the returned [`JobToken`] abandons the job, so any promise waiting
     /// on it will never settle. Returns `None` if the queue is empty, if the VM is
@@ -11209,6 +11275,25 @@ impl Vm {
             return None;
         }
         crate::promise::dequeue(self).map(|record| JobToken::from_record(&self.globals, record))
+    }
+
+    /// The promise `token`'s job will settle, if it has one: a promise
+    /// reaction's and a thenable job's capability promise, and `None` for
+    /// a job the host enqueued or for an `await`'s reaction, which
+    /// resumes a coroutine and settles no promise of its own. A host asks
+    /// this of a queued job to attribute it to the promise it belongs to
+    /// (`MaybeGetPromiseFromJSMicroTask`).
+    ///
+    /// Panics if `token` belongs to another VM, as reading a value of one
+    /// VM through another would answer about an unrelated cell.
+    ///
+    /// The value is read from the slots the token roots, so it is the
+    /// promise wherever collections have moved it since the job was
+    /// dequeued.
+    pub fn job_promise(&mut self, token: &JobToken) -> Option<Local> {
+        assert!(token.is_of(self), "Vm::job_promise: a job token of another VM");
+        let p = crate::promise::job_promise(token.tag, &token.values())?;
+        Some(self.local(p))
     }
 
     /// Execute exactly one token. Rejects foreign tokens, poisoned VMs, and
@@ -13466,18 +13551,34 @@ impl Local {
         vm.local(v)
     }
 
-    /// `self[name]`.
+    /// `self[name]`, a name that spells a canonical array index (`"0"`,
+    /// `"12"`) included: that is the element of the index, the answer
+    /// `self[key]` gives for the same characters, and what JavaScript
+    /// reads `o["0"]` as. See [`Vm::index_key_of`].
     pub fn get(self, vm: &mut Vm, name: Atom) -> Result<Local> {
-        let (o, name) = (vm.host_value(self, "Local::get"), vm.host_atom(name, "Local::get"));
-        let v = vm.host_op(|vm| vm.get(o, name))?;
+        let name = vm.host_atom(name, "Local::get");
+        // (The key before the receiver: making it may allocate and so
+        // collect, and no cell may move between a value being taken and
+        // the operation it was taken for.)
+        let key = vm.index_key_of(name);
+        let o = vm.host_value(self, "Local::get");
+        let v = match key {
+            Some(key) => vm.host_op(|vm| vm.get_keyed(o, key))?,
+            None => vm.host_op(|vm| vm.get(o, name))?,
+        };
         Ok(vm.local(v))
     }
 
-    /// `self[name] = value`.
+    /// `self[name] = value`, a name that spells a canonical array index
+    /// included: see [`Local::get`].
     pub fn set(self, vm: &mut Vm, name: Atom, value: Local) -> Result<()> {
-        let (o, v) = (vm.host_value(self, "Local::set"), vm.host_value(value, "Local::set"));
         let name = vm.host_atom(name, "Local::set");
-        vm.host_op(|vm| vm.set(o, name, v))
+        let key = vm.index_key_of(name);
+        let (o, v) = (vm.host_value(self, "Local::set"), vm.host_value(value, "Local::set"));
+        match key {
+            Some(key) => vm.host_op(|vm| vm.set_keyed(o, key, v)),
+            None => vm.host_op(|vm| vm.set(o, name, v)),
+        }
     }
 
     /// `self[key]`.
@@ -13685,6 +13786,28 @@ pub enum JobPolicy {
     HostControlled,
 }
 
+/// What a host that owns the job queue answers about a job the engine is
+/// making ([`Vm::set_job_host`]).
+///
+/// The one question so far is the incumbent global, which the HTML event
+/// loop needs to attribute a job to the settings object that was current
+/// when the job's callback was made, and which a host reads back off a
+/// dequeued job with [`Vm::job_incumbent_global`].
+pub trait JobHost {
+    /// The incumbent global now, as a root of the VM's, or `None` for
+    /// none. A host whose incumbent changes keeps a [`Global`] per
+    /// settings object and hands back a clone of the current one, which
+    /// takes a slot and frees it again.
+    ///
+    /// Answering with a `Global` rather than making a value is the whole
+    /// contract: the engine asks this while it is building a job, with
+    /// cells of its own in hand that a collection would move, so the
+    /// answer may not run JavaScript and may not allocate in the heap.
+    /// Cloning a `Global` does neither -- it is a slot of the VM's that a
+    /// collection rewrites. A `Global` of another VM is a panic.
+    fn incumbent_global(&self) -> Option<Global>;
+}
+
 /// A dequeued job, rooted until consumed or dropped. Dropping it abandons
 /// the job without running it, so any promise waiting on it never settles.
 /// Tokens belong to one VM and cannot be cloned or sent to another thread.
@@ -13732,8 +13855,32 @@ impl JobToken {
         JobToken { globals: globals.clone(), tag, realm, slots }
     }
 
-    fn is_of(&self, vm: &Vm) -> bool {
+    pub(crate) fn is_of(&self, vm: &Vm) -> bool {
         std::rc::Rc::ptr_eq(&self.globals, &vm.globals)
+    }
+
+    /// The realm the job runs in, as [`HandleScope::job_realm`] hands it
+    /// out: the index alone, which names a realm of this token's VM.
+    pub(crate) fn realm_index(&self) -> u32 {
+        self.realm
+    }
+
+    /// Its value words, read from the slots that root them.
+    fn values(&self) -> [Value; crate::promise::JOB_VALUES] {
+        let all = self.globals.slots.borrow();
+        std::array::from_fn(|i| all[self.slots[i] as usize])
+    }
+
+    /// Whether this is one of the engine's own jobs -- a promise reaction
+    /// or a `PromiseResolveThenableJob` -- rather than one the host
+    /// enqueued with [`Vm::enqueue_host_job`]. A host that installs its
+    /// own queue holds both kinds in one FIFO order and has to tell them
+    /// apart to drive them (`IsJSMicroTask`).
+    ///
+    /// Needs no VM: it is the job's own kind, and a token of another VM
+    /// answers about itself.
+    pub fn is_engine_job(&self) -> bool {
+        crate::promise::is_engine_tag(self.tag)
     }
 
     fn record(&self) -> [Value; crate::promise::JOB] {

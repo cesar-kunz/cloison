@@ -814,6 +814,45 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         Ok(Realm { vm: vm.serial, index })
     }
 
+    /// The realm `token`'s job runs in: a promise reaction runs in the
+    /// realm of the handler that made it, a thenable job in the realm of
+    /// its `then`, and a host job in the realm that was current when it
+    /// was enqueued. [`HandleScope::job_global`] is the global object of
+    /// it, which is what a host asks a queued job for
+    /// (`GetExecutionGlobalFromJSMicroTask`).
+    ///
+    /// Panics if `token` belongs to another VM.
+    pub fn job_realm(&mut self, token: &crate::vm::JobToken) -> Realm {
+        let vm = self.vm_mut();
+        assert!(token.is_of(vm), "HandleScope::job_realm: a job token of another VM");
+        Realm { vm: vm.serial, index: token.realm_index() }
+    }
+
+    /// The global object of the realm [`HandleScope::job_realm`] names.
+    pub fn job_global(&mut self, token: &crate::vm::JobToken) -> ScopedLocal<'s> {
+        let r = self.job_realm(token);
+        self.global_of(r)
+    }
+
+    /// The incumbent global the host gave when `token`'s job was made:
+    /// see [`Vm::job_incumbent_global`](crate::vm::Vm::job_incumbent_global).
+    pub fn job_incumbent_global(&mut self, token: &crate::vm::JobToken) -> Option<ScopedLocal<'s>> {
+        let g = self.vm_mut().job_incumbent_global(token)?;
+        Some(self.root(g))
+    }
+
+    /// [`Vm::set_job_host`](crate::vm::Vm::set_job_host).
+    pub fn set_job_host(&mut self, host: std::rc::Rc<dyn crate::vm::JobHost>) {
+        self.vm_mut().set_job_host(host);
+    }
+
+    /// The promise `token`'s job will settle, if it has one: see
+    /// [`Vm::job_promise`](crate::vm::Vm::job_promise).
+    pub fn job_promise(&mut self, token: &crate::vm::JobToken) -> Option<ScopedLocal<'s>> {
+        let p = self.vm_mut().job_promise(token)?;
+        Some(self.root(p))
+    }
+
     /// `r`'s index in this VM, or a panic if `r` is another VM's: a
     /// realm is an index, so a foreign one would name an unrelated realm
     /// of this VM or none, and `realm::enter` swaps the current realm
@@ -1593,14 +1632,16 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.done(r)
     }
 
-    /// `o[name]`.
+    /// `o[name]`, an index-like name (`"0"`) reading the element of that
+    /// index as JavaScript does: see [`Local::get`](crate::vm::Local::get).
     pub fn get(&mut self, o: ScopedLocal<'s>, name: Atom) -> ScopedResult<'s> {
         let o = self.now(o);
         let r = o.get(self.vm_mut(), name);
         self.publish(r)
     }
 
-    /// `o[name] = value`.
+    /// `o[name] = value`, an index-like name included: see
+    /// [`Local::get`](crate::vm::Local::get).
     pub fn set(&mut self, o: ScopedLocal<'s>, name: Atom, value: ScopedLocal<'s>) -> ScopedResult<'s, ()> {
         let (o, value) = (self.now(o), self.now(value));
         let r = o.set(self.vm_mut(), name, value);

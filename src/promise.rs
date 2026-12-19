@@ -85,15 +85,23 @@ const THENABLE: i32 = 3;
 const STATE: usize = 0;
 const RESULT: usize = 1;
 const REACTIONS: usize = 2;
-/// A reaction's width: `[promise, resolve, reject, onFulfilled, onRejected]`.
-const REACTION: usize = 5;
-/// A job's width: `[tag, promise, resolve, reject, handler, argument, realm]`
-/// for a reaction job, `[THENABLE, promise, thenable, then, -, -, realm]` for
-/// a thenable job, `[HOST, callback, -, -, -, -, realm]` for a host job.
-pub(crate) const JOB: usize = 7;
+/// A reaction's width: `[promise, resolve, reject, onFulfilled, onRejected,
+/// incumbent]`, the last being what the host answered when the reaction was
+/// made (see [`incumbent`]), carried to the job the reaction queues.
+const REACTION: usize = 6;
+/// Where that incumbent sits in a reaction.
+const REACTION_INCUMBENT: usize = 5;
+/// A job's width: `[tag, promise, resolve, reject, handler, argument,
+/// incumbent, realm]` for a reaction job, `[THENABLE, promise, thenable, then,
+/// -, -, incumbent, realm]` for a thenable job, `[HOST, callback, -, -, -, -,
+/// incumbent, realm]` for a host job.
+pub(crate) const JOB: usize = 8;
 /// The value words of a job record (`1..1 + JOB_VALUES`), the only words that
 /// may hold heap cells (index 0 is the integer tag, the last index the realm).
 pub(crate) const JOB_VALUES: usize = JOB - 2;
+/// Where the incumbent global sits among the value words a [`crate::vm::JobToken`]
+/// hands out (`record[1 + INCUMBENT]`).
+const INCUMBENT: usize = JOB_VALUES - 1;
 const HOST: i32 = 4;
 
 pub(crate) fn install(vm: &mut Vm) {
@@ -564,7 +572,11 @@ fn settle(vm: &mut Vm, p: Obj, state: i32, value: Value) -> Result<()> {
     while i + REACTION <= len(r) {
         let (promise, resolve, reject) = (elem(r, i), elem(r, i + 1), elem(r, i + 2));
         let handler = elem(r, i + if state == FULFILLED { 3 } else { 4 });
-        enqueue(vm, [Value::from_i32(state), promise, resolve, reject, handler, value])?;
+        // (The incumbent the host gave when this reaction was made, not
+        // the one current now: whoever resolved the promise is not whose
+        // `then` the job belongs to.)
+        let incumbent = elem(r, i + REACTION_INCUMBENT);
+        enqueue_with(vm, [Value::from_i32(state), promise, resolve, reject, handler, value], incumbent)?;
         i += REACTION;
     }
     Ok(())
@@ -811,7 +823,7 @@ fn cap_reject(vm: &mut Vm, cap: &Cap, v: Value) -> Result<()> {
 /// `AsyncFromSyncIterator` reaction, falling back to `vm.realm` on a
 /// revoked proxy or realm-less callable (NewPromiseReactionJob /
 /// NewPromiseResolveThenableJob).
-fn job_realm(vm: &mut Vm, tag: i32, job: &[Value; JOB - 1]) -> u32 {
+fn job_realm(vm: &mut Vm, tag: i32, job: &[Value; JOB - 2]) -> u32 {
     let f = match tag {
         HOST => job[1],
         THENABLE => job[3],
@@ -828,10 +840,36 @@ fn job_realm(vm: &mut Vm, tag: i32, job: &[Value; JOB - 1]) -> u32 {
     }
 }
 
-fn enqueue(vm: &mut Vm, job: [Value; JOB - 1]) -> Result<()> {
+/// What the host answers for a job being made: the incumbent global, or
+/// `Value::UNDEFINED` without a [`crate::vm::JobHost`] or for no incumbent.
+/// Asked where the job's callback is made -- when a reaction is created for
+/// a reaction job, and at the queue for every other -- as
+/// HostMakeJobCallback is. The host hands back a root it already holds, so
+/// this runs no JavaScript and allocates nothing: no cell moves here.
+pub(crate) fn incumbent(vm: &Vm) -> Value {
+    vm.host_incumbent_global()
+}
+
+/// The incumbent global recorded on a job, from its value words, if it is
+/// an object.
+pub(crate) fn job_incumbent(values: &[Value; JOB_VALUES]) -> Option<Value> {
+    is_object(values[INCUMBENT]).then_some(values[INCUMBENT])
+}
+
+/// Queue `job`, asking the host for the incumbent global now: for every
+/// job whose callback is made where it is queued.
+fn enqueue(vm: &mut Vm, job: [Value; JOB - 2]) -> Result<()> {
+    let incumbent = incumbent(vm);
+    enqueue_with(vm, job, incumbent)
+}
+
+/// Queue `job` with an `incumbent` taken earlier: a reaction's, answered
+/// when the reaction was made and kept on it until the promise settled.
+fn enqueue_with(vm: &mut Vm, job: [Value; JOB - 2], incumbent: Value) -> Result<()> {
     let realm = job_realm(vm, job[0].as_i32_unchecked(), &job);
     let mut record = [Value::UNDEFINED; JOB];
-    record[..JOB - 1].copy_from_slice(&job);
+    record[..JOB - 2].copy_from_slice(&job);
+    record[JOB - 2] = incumbent;
     record[JOB - 1] = Value::from_i32(realm as i32);
     let jobs = object_value(root(vm, Root::Jobs).ptr());
     array_push(vm, jobs, &record)?;
@@ -846,6 +884,24 @@ pub(crate) fn enqueue_host(vm: &mut Vm, callback: Value) -> Result<()> {
         vm,
         [Value::from_i32(HOST), callback, Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED, Value::UNDEFINED],
     )
+}
+
+/// Whether `tag` marks one of the engine's own jobs -- a promise reaction
+/// or a `PromiseResolveThenableJob` -- rather than a job the host
+/// enqueued. The host's queue holds both in one order and has to tell
+/// them apart (`IsJSMicroTask`).
+pub(crate) fn is_engine_tag(tag: i32) -> bool {
+    tag != HOST
+}
+
+/// The promise a job will settle, from its tag and its value words
+/// (`record[1..1 + JOB_VALUES]`): the capability's promise for a reaction
+/// and for a thenable job, which is the first of them in both layouts.
+/// `None` for a host job, whose first word is the callback, and for a
+/// reaction with no capability -- an `await`'s, resumed through its
+/// coroutine and settling nothing of its own.
+pub(crate) fn job_promise(tag: i32, values: &[Value; JOB_VALUES]) -> Option<Value> {
+    (is_engine_tag(tag) && is_object(values[0])).then_some(values[0])
 }
 
 pub(crate) fn jobs_pending(vm: &Vm) -> bool {
@@ -1044,6 +1100,10 @@ fn perform_then(vm: &mut Vm, p: Obj, on_fulfilled: Value, on_rejected: Value, ca
 /// [`perform_then`] of handlers already checked (or a coroutine: see
 /// [`await_coroutine`]).
 fn perform_reaction(vm: &mut Vm, p: Obj, on_fulfilled: Value, on_rejected: Value, cap: &Cap) -> Result<()> {
+    // HostMakeJobCallback: the host is asked here, where `then` or
+    // `await` makes the reaction, whether the promise is settled already
+    // or not. It hands back a root it holds and so moves nothing.
+    let incumbent = incumbent(vm);
     let e = cells(p);
     match cell(e, STATE).as_i32_unchecked() {
         PENDING => {
@@ -1052,12 +1112,16 @@ fn perform_reaction(vm: &mut Vm, p: Obj, on_fulfilled: Value, on_rejected: Value
                 list = vm.mu().new_array().v();
                 put_cell(cells(p), REACTIONS, list);
             }
-            array_push(vm, list, &[cap.promise, cap.resolve, cap.reject, on_fulfilled, on_rejected])?;
+            array_push(vm, list, &[cap.promise, cap.resolve, cap.reject, on_fulfilled, on_rejected, incumbent])?;
         }
         state => {
             let handler = if state == FULFILLED { on_fulfilled } else { on_rejected };
             let result = cell(e, RESULT);
-            enqueue(vm, [Value::from_i32(state), cap.promise, cap.resolve, cap.reject, handler, result])?;
+            enqueue_with(
+                vm,
+                [Value::from_i32(state), cap.promise, cap.resolve, cap.reject, handler, result],
+                incumbent,
+            )?;
         }
     }
     Ok(())

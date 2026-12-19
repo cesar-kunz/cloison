@@ -6163,6 +6163,21 @@ mod tests {
             let spy = h.data::<Spy>().unwrap();
             spy.captured.set(Some(spy.target.local()));
         }
+        /// The address to compare after the collections, held as no
+        /// reference to that cell: every bit flipped, which lands far
+        /// outside the heap, where `Heap::contains` turns the word away.
+        /// A word anywhere inside a cell's extent is a conservative root
+        /// and pins it (`Heap::cell_containing` resolves interior
+        /// pointers, and the default `pin` pins what they point into),
+        /// so keeping the bare address across the collections below
+        /// would hold in place the very object this watches travel.
+        /// `black_box` keeps the comparison from being rewritten back
+        /// into one over the raw addresses. Whether the compiler leaves
+        /// a scanned frame holding such a word is its own business: here
+        /// it did on arm64 and not on x86-64, so only nightly caught it.
+        fn watched(bits: u64) -> u64 {
+            std::hint::black_box(!bits)
+        }
 
         let mut vm = Vm::new();
         if vm.heap.gc.stw || vm.heap.gc.always_full || !vm.heap.has_marker() {
@@ -6219,6 +6234,7 @@ mod tests {
             });
         }));
         assert!(rejected.is_err(), "Local captured in finalizer during two-pass collection must be rejected as stale");
+        let stolen_bits = watched(stolen.value().to_bits());
         // Confirm `target` actually evacuates across subsequent full collections
         // and `stolen` remains stale.
         vm.collect_garbage();
@@ -6226,7 +6242,7 @@ mod tests {
         if vm.heap.gc.no_native_roots != NoNative::Drop {
             assert_ne!(
                 target_g.local().value().to_bits(),
-                stolen.value().to_bits(),
+                watched(stolen_bits),
                 "target evacuated after finalizer captured Local"
             );
         }

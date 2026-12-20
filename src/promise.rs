@@ -864,6 +864,15 @@ pub(crate) fn incumbent(vm: &mut Vm) -> Value {
     match host.incumbent_global() {
         Some(g) => {
             assert!(g.is_of(asked.0), "JobHost::incumbent_global: a Global of another VM");
+            // A global is an object, and `job_incumbent` reports only an
+            // object: anything else would be dropped here and read back as
+            // `None`, which is what no incumbent at all says. The other
+            // way a host can break this hook panics, so say so in a debug
+            // build rather than letting the two answers look alike.
+            debug_assert!(
+                is_object(g.raw_value()),
+                "JobHost::incumbent_global: a Global of something that is not an object"
+            );
             g.raw_value()
         }
         None => Value::UNDEFINED,
@@ -892,7 +901,7 @@ fn enqueue_with(vm: &mut Vm, job: [Value; JOB - 2], incumbent: Value) -> Result<
     record[JOB - 2] = incumbent;
     record[JOB - 1] = Value::from_i32(realm as i32);
     // (The queue is the engine's own array: its words go in as one
-    // record, not one store at a time. See `Vm::push_words`.)
+    // record, not one store at a time. See `vm::push_words`.)
     let jobs = root(vm, Root::Jobs);
     crate::vm::push_words(vm, jobs, &record);
     Ok(())

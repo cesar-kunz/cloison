@@ -13643,12 +13643,14 @@ impl Local {
     /// `self[name]`, a name that spells a canonical array index (`"0"`,
     /// `"12"`) included: that is the element of the index, the answer
     /// `self[key]` gives for the same characters, and what JavaScript
-    /// reads `o["0"]` as. See [`Vm::index_key_of`].
+    /// reads `o["0"]` as: a leading zero, a sign, a space, an exponent or
+    /// 2^32 - 1 is a name and not an index, as it is for `o["01"]`.
     pub fn get(self, vm: &mut Vm, name: Atom) -> Result<Local> {
         let name = vm.host_atom(name, "Local::get");
-        // (The key before the receiver: making it may allocate and so
-        // collect, and no cell may move between a value being taken and
-        // the operation it was taken for.)
+        // (The key before the receiver, and `Vm::index_key_of` makes a
+        // number and nothing in the heap: so nothing collects between the
+        // receiver being taken and the operation it was taken for, which
+        // is the rule a take has to keep.)
         let key = vm.index_key_of(name);
         let o = vm.host_value(self, "Local::get");
         let v = match key {
@@ -14939,7 +14941,7 @@ out.join();"#;
     /// words exactly as a store of each word would. Nothing else in the
     /// tree notices if it does not -- these arrays are the engine's own,
     /// no compiled code reads their elements, and the verifier passes
-    /// either way -- so this is what holds `Vm::push_words` and
+    /// either way -- so this is what holds `vm::push_words` and
     /// `Vm::store_element` to the same shape.
     #[test]
     fn a_record_pushed_as_one_widens_the_elements_type() {

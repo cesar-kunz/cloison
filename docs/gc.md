@@ -536,7 +536,7 @@ which the JIT's types don't distinguish from cells, take the two tests.
 
 A few stores go in as a whole record of a fixed width, rather than one
 value at a time: the words of a queued job, or of a promise's reaction
-(`Vm::push_words`, for two arrays no script and no compiled code can
+(`vm::push_words`, for two arrays no script and no compiled code can
 reach). Those run `heap::barrier_range` instead, which asks nothing about
 the values and marks, when the host is old, the card of the first and the
 card of the last:

@@ -77,7 +77,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --features gc-check --test scripts --test handles
       # The two scripts whose words go into an array of the engine's own as
-      # one record (`Vm::push_words`), with the barrier checker on as well: each minor collection traces every old cell, and a card left
+      # one record (`vm::push_words`), with the barrier checker on as well:
+      # each minor collection then traces every old cell, and a card left
       # unmarked for a record is reported as an old cell referring to a
       # freed young one. Without it the queue's script passes with the
       # second of the record's two card marks dropped -- the case the
@@ -88,6 +89,14 @@ jobs:
         env:
           CLOISON_GC_CHECK_BARRIER: "1"
       - run: cargo test --release --features gc-check --test scripts -- --exact a_pending_promises_reactions_keep_what_they_hold
+        env:
+          CLOISON_GC_CHECK_BARRIER: "1"
+      # And the embedding test that drains the queue from the host and
+      # counts, which is where a lost job is observable at all: a job that
+      # throws only rejects the promise its `then` returned, so a script
+      # cannot check its own count. Without the checker this one catches a
+      # missing barrier but not a missing second card mark.
+      - run: cargo test --release --features gc-check --test handles -- --exact host_jobs::a_promoted_queue_keeps_every_job_and_reaction_it_holds
         env:
           CLOISON_GC_CHECK_BARRIER: "1"
 

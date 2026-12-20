@@ -3809,6 +3809,59 @@ mod host_jobs {
         assert_eq!(eval(&mut vm, "log"), "ABCD");
     }
 
+    /// The words of a job, and of a reaction, go into an array of the
+    /// engine's own as one record (`vm::push_words`), with one write
+    /// barrier for the cards the record falls on instead of one store's
+    /// each. Lose a card and a collection frees the young promise or
+    /// handler the record is the only holder of.
+    ///
+    /// The scripts for this in `tests/scripts/` catch that as a crash,
+    /// which is the likely outcome, but they cannot check a count: a job
+    /// that throws rejects the promise its `then` returned and nothing
+    /// reports it, so an assertion inside a job is not observable from
+    /// there (there is no rejection tracker yet). Draining from the host
+    /// does not change that -- `promise::run_job` turns a reaction
+    /// handler's throw into a rejection of the capability and returns
+    /// `Ok`, and only a host job's throw comes back as an error -- so what
+    /// does the checking here is the count, read afterwards from Rust,
+    /// where a handler that never ran cannot hide.
+    #[test]
+    fn a_promoted_queue_keeps_every_job_and_reaction_it_holds() {
+        let mut vm = Vm::new();
+        vm.set_job_policy(JobPolicy::HostControlled);
+
+        // The queue's own record, eight words: 2,000 jobs left sitting in
+        // the queue, which outlives the collections below and is promoted,
+        // while nothing but the queue refers to each promise.
+        eval(&mut vm, "var ran = 0; function tick() { ran += 1; }");
+        eval(&mut vm, "for (let i = 0; i < 2000; ++i) Promise.resolve(i).then(tick); $262.gc(); $262.gc()");
+        assert!(vm.jobs_pending(), "2,000 jobs queued under a host-controlled policy");
+        let mut drained = 0;
+        vm.with_handles(|s| {
+            while s.run_next_job().expect("draining the queue must not fail") {
+                drained += 1;
+            }
+        });
+        assert_eq!(drained, 2000, "every queued job runs");
+        assert_eq!(eval(&mut vm, "ran"), "2000", "every job's handler runs");
+
+        // A reaction's record, six words: the reactions of a promise that
+        // stays pending, so they sit on its own list across the
+        // collections, and become jobs only when it is resolved.
+        eval(&mut vm, "var got = 0; var settle; var pending = new Promise(function (r) { settle = r; })");
+        eval(&mut vm, "for (let i = 0; i < 2000; ++i) pending.then(function () { got += 1 }); $262.gc(); $262.gc()");
+        assert!(!vm.jobs_pending(), "a pending promise's reactions are not jobs yet");
+        eval(&mut vm, "settle(1)");
+        let mut settled = 0;
+        vm.with_handles(|s| {
+            while s.run_next_job().expect("draining the queue must not fail") {
+                settled += 1;
+            }
+        });
+        assert_eq!(settled, 2000, "every reaction becomes a job and runs");
+        assert_eq!(eval(&mut vm, "got"), "2000", "every reaction's handler runs");
+    }
+
     #[test]
     fn held_tokens_survive_collection_and_drop_cancels() {
         let mut vm = Vm::new();
@@ -3826,6 +3879,79 @@ mod host_jobs {
             vm.run_job(token).unwrap();
         }
         assert_eq!(eval(&mut vm, "total"), "4950");
+    }
+
+    /// A token belongs to one VM, and `run_job` refuses a foreign one with
+    /// an error (see below). The queries have no error channel, so they
+    /// assert instead -- which means the assertions are what stands
+    /// between a host's mistake and reading one VM's record through
+    /// another's heap. One test each, so that removing one is noticed.
+    fn a_foreign_token() -> (Vm, JobToken) {
+        let mut a = Vm::new();
+        a.set_job_policy(JobPolicy::HostControlled);
+        eval(&mut a, "Promise.resolve().then(() => 0)");
+        let t = a.dequeue_job().expect("a queued job");
+        // (`a` goes with the token: dropping it would free the record.)
+        (a, t)
+    }
+
+    #[test]
+    #[should_panic(expected = "Vm::job_promise: a job token of another VM")]
+    fn job_promise_of_a_foreign_token_panics() {
+        let (_a, t) = a_foreign_token();
+        let mut b = Vm::new();
+        let _ = b.job_promise(&t);
+    }
+
+    #[test]
+    #[should_panic(expected = "Vm::job_incumbent_global: a job token of another VM")]
+    fn job_incumbent_global_of_a_foreign_token_panics() {
+        let (_a, t) = a_foreign_token();
+        let mut b = Vm::new();
+        let _ = b.job_incumbent_global(&t);
+    }
+
+    #[test]
+    #[should_panic(expected = "HandleScope::job_realm: a job token of another VM")]
+    fn job_realm_of_a_foreign_token_panics() {
+        let (_a, t) = a_foreign_token();
+        let mut b = Vm::new();
+        b.with_handles(|s| {
+            let _ = s.job_realm(&t);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "HandleScope::job_global: a job token of another VM")]
+    fn job_global_of_a_foreign_token_panics() {
+        let (_a, t) = a_foreign_token();
+        let mut b = Vm::new();
+        b.with_handles(|s| {
+            let _ = s.job_global(&t);
+        });
+    }
+
+    /// The hook's own foreign answer: a `Global` of another VM is an
+    /// address in that VM's slice of the shared reservation, which this
+    /// VM's collector would trace out of its own heap.
+    #[test]
+    #[should_panic(expected = "JobHost::incumbent_global: a Global of another VM")]
+    fn a_global_of_another_vm_from_the_incumbent_hook_panics() {
+        struct Foreign(cloison::vm::Global);
+        impl cloison::vm::JobHost for Foreign {
+            fn incumbent_global(&self) -> Option<cloison::vm::Global> {
+                Some(self.0.clone())
+            }
+        }
+        let mut other = Vm::new();
+        let foreign = other.with_handles(|s| {
+            let g = s.run(&js("({})")).unwrap();
+            s.persist(g)
+        });
+        let mut vm = Vm::new();
+        vm.set_job_host(std::rc::Rc::new(Foreign(foreign)) as std::rc::Rc<dyn cloison::vm::JobHost>);
+        // Making any job asks the hook.
+        eval(&mut vm, "Promise.resolve().then(() => 0)");
     }
 
     #[test]

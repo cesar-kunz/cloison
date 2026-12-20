@@ -1,6 +1,6 @@
 // A `then` on a promise that has not settled yet puts a reaction on that
 // promise's own list, an array of the engine's own, and its six words go
-// in as one record rather than one store at a time (`Vm::push_words`). As
+// in as one record rather than one store at a time (`vm::push_words`). As
 // for the job queue, the cards the record falls on are marked for it,
 // where a store of each word would have marked them one by one. Take the
 // barrier away and this script reports a reference that is no cell, under
@@ -23,10 +23,8 @@ for (var i = 0; i < 4000; i++) {
   pending.then(function (v) { ran += v; });
 }
 resolve(1);
-// (This job is queued after the 4,000 the resolution queues, so a lost
-// reaction shows as a wrong count in a run that prints it, not only as a
-// crash.)
-Promise.resolve().then(function () {
-  if (ran !== 4000) throw new Error('reactions lost: ' + ran);
-});
+// (A job that throws rejects the promise its `then` returned and nothing
+// reports it, so a count checked inside a job would not be observable
+// here: what this script catches is the crash. The embedding suite checks
+// the count, draining the queue from the host and reading it afterwards.)
 4000;

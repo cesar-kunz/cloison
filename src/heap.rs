@@ -275,9 +275,16 @@ pub(crate) fn barrier_young<T>(host: *const u8, a: *const T) {
     }
 }
 
+/// The most values [`barrier_range`] can mark the cards of: a card's
+/// worth, since it marks two and a wider record would have a card between
+/// them that neither does. Named so that the guard and the test that pins
+/// it (`tests::a_records_two_cards_cover_it_up_to_a_cards_worth_of_values`)
+/// cannot drift apart.
+pub(crate) const RANGE_VALUES: usize = CARD / size_of::<Value>();
+
 /// The write barrier for a store of `N` values at `a` on, in the cell at
 /// `host`: the cards they fall on, for a caller that wrote them as one
-/// (`Vm::push_words`) instead of calling [`store`] for each.
+/// (`vm::push_words`) instead of calling [`store`] for each.
 ///
 /// A card is scanned whole, so marking the first value's and the last's
 /// covers every value between them: value slots are eight-aligned and a
@@ -305,7 +312,7 @@ pub(crate) fn barrier_young<T>(host: *const u8, a: *const T) {
 pub(crate) unsafe fn barrier_range<const N: usize>(host: *const u8, a: *const Value) {
     const {
         assert!(N > 0, "a range of no values");
-        assert!(N * size_of::<Value>() <= crate::layout::CARD, "a range past the cards it marks");
+        assert!(N <= RANGE_VALUES, "a range past the cards it marks");
     }
     barrier_young(host, a);
     barrier_young(host, unsafe { a.add(N - 1) });
@@ -1486,6 +1493,36 @@ const _: () = assert!(BLOCK.is_multiple_of(CARD) && GRANULES_PER_BLOCK == 2048);
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The arithmetic [`barrier_range`] rests on, and the width its
+    /// `const` block admits. A card is scanned whole, so marking the first
+    /// value's card and the last's covers the values between them exactly
+    /// while no third card can fall in the span. The guard is a
+    /// compile-time one, which no test can provoke; what this pins is the
+    /// boundary it encodes, so that widening it, or changing [`CARD`] or
+    /// the size of a [`Value`], has to come past here.
+    #[test]
+    fn a_records_two_cards_cover_it_up_to_a_cards_worth_of_values() {
+        let covered = |n: usize, off: usize| {
+            // Cards are a floor division of the address, and a value slot
+            // is eight-aligned: so the card of value `k` is the first's or
+            // the last's only while the span crosses at most one boundary.
+            let card = |a: usize| a / CARD;
+            let (first, last) = (card(off), card(off + 8 * (n - 1)));
+            (0..n).all(|k| [first, last].contains(&card(off + 8 * k)))
+        };
+        let widest = RANGE_VALUES;
+        assert_eq!(widest, 16, "a card holds sixteen values");
+        for n in 1..=widest {
+            for off in (0..CARD).step_by(size_of::<Value>()) {
+                assert!(covered(n, off), "a record of {n} values at offset {off} is not covered");
+            }
+        }
+        // And the first width that is not, so the bound is known to be a
+        // real edge and not merely a number that happens to work: a span
+        // of more than two cards' reach leaves one clean in the middle.
+        assert!(!covered(widest + 2, CARD - 8), "a record of {} values must not be covered", widest + 2);
+    }
 
     /// MiB limits too large for a `usize` of bytes mean no limit, not a
     /// wrapped one (#144).

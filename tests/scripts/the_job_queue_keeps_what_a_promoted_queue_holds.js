@@ -1,6 +1,6 @@
 // The queue a promise's job goes into is an array of the engine's own,
 // and a job's words go in as one record rather than one store at a time
-// (`Vm::push_words`). A record written that way is still a store into a
+// (`vm::push_words`). A record written that way is still a store into a
 // cell the collector may have promoted, so the cards it falls on are
 // marked for it, as a store of each word would have marked them one by
 // one. Without that, a minor collection frees the young promise a queued
@@ -18,9 +18,9 @@ function tick() { ran += 1; }
 for (var i = 0; i < 2000; i++) {
   Promise.resolve(i).then(tick);
 }
-// (And one that reads `ran`, so a lost job shows as a wrong count in a
-// run that prints it, not only as a crash.)
-Promise.resolve().then(function () {
-  if (ran !== 2000) throw new Error('jobs lost: ' + ran);
-});
+// (A job that throws rejects the promise its `then` returned, and nothing
+// reports that, so a count checked inside a job would not be observable
+// here: what this script catches is the crash. The count is checked where
+// it can be, in the embedding suite, where the host drains the queue
+// itself and reads `ran` afterwards.)
 i;

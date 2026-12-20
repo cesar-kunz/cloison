@@ -76,6 +76,20 @@ jobs:
       - run: rustup toolchain install || rustup show
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --features gc-check --test scripts --test handles
+      # The two scripts whose words go into an array of the engine's own as
+      # one record (`Vm::push_words`), with the barrier checker on as well: each minor collection traces every old cell, and a card left
+      # unmarked for a record is reported as an old cell referring to a
+      # freed young one. Without it the queue's script passes with the
+      # second of the record's two card marks dropped -- the case the
+      # record's barrier is for -- so the suite above does not cover it.
+      # The checker is far too slow for all 640 scripts under a collection
+      # at every safepoint; these two take seconds.
+      - run: cargo test --release --features gc-check --test scripts -- --exact the_job_queue_keeps_what_a_promoted_queue_holds
+        env:
+          CLOISON_GC_CHECK_BARRIER: "1"
+      - run: cargo test --release --features gc-check --test scripts -- --exact a_pending_promises_reactions_keep_what_they_hold
+        env:
+          CLOISON_GC_CHECK_BARRIER: "1"
 
   gc-hazards:
     name: GC hazards

@@ -534,6 +534,28 @@ known to be an int32 or a double have variants without the barrier
 (`set_own_n`, `set_keyed_nc_n`, …); booleans, `null` and `undefined`,
 which the JIT's types don't distinguish from cells, take the two tests.
 
+A few stores go in as a whole record of a fixed width, rather than one
+value at a time: the words of a queued job, or of a promise's reaction
+(`Vm::push_words`, for two arrays no script and no compiled code can
+reach). Those run `heap::barrier_range` instead, which asks nothing about
+the values and marks, when the host is old, the card of the first and the
+card of the last:
+
+```text
+if meta(host) != YOUNG:
+    card(address of the first value) = 1
+    card(address of the last value) = 1
+```
+
+A card is scanned whole and the values are eight-aligned, so for a record
+no wider than a card (sixteen values, checked where the width is a type
+parameter) those two cards are the same or adjacent and no card between
+them is missed. It marks more than `barrier` would -- for a number, for a
+cell already marked -- which costs the next minor collection the scan of a
+card and is the sound direction: the rule the collection relies on is that
+every store of a cell it has yet to mark into an old cell leaves that
+slot's card dirty, and marking a card that needed nothing breaks nothing.
+
 The barrier's first layout cost as much as its instructions: LLVM merges
 a stencil's tail calls into one `b cloison_continue` that every early exit
 branched to, so a store of an old value took two branches. `build.rs`

@@ -77,7 +77,12 @@ exotic-gc vm::Vm::define_accessor 1
 exotic-gc vm::array_push 1
 exotic-gc array::create 1
 # A collection's entries and the job queue are arrays no JS sees: never
-# given a property, so `array_push` onto them takes its fast path. The
+# given a property, so a push onto them takes a fast path. The job queue's
+# record goes in through `Vm::push_words`, which reaches no safepoint at
+# all: it stores the words itself, and the growth it may ask for only
+# allocates, which requests the next collection rather than running one
+# (`Heap::alloc`). That, and not the shape of the array, is what the job
+# queue's entry rests on. The
 # host's answer for a job's incumbent global hands back a `Global`, a root
 # slot it already holds, so asking runs no JavaScript and allocates
 # nothing (`JobHost::incumbent_global`).
@@ -115,7 +120,9 @@ no-gc vm::shrink_root
 # defines run no JS.
 no-gc props::<impl vm::Vm>::copy_plain_properties
 # A promise's reaction list is an array only it holds, never given a
-# property (array_push takes its fast path), or a job is enqueued.
+# property: a reaction's record goes in through `Vm::push_words`, which
+# stores the words itself and reaches no safepoint (allocating for the
+# growth only requests the next collection), or a job is enqueued.
 no-gc promise::perform_reaction
 # Realm setup's helper (only symbol::install calls it): a getter defined on
 # the new realm's own prototypes and constructors, which no JS has seen.

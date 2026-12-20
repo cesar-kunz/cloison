@@ -21,8 +21,10 @@
 //!   starts there and how old it is, without reading the cell: what a
 //!   conservative root is checked against, and what holes are found from.
 //! - **Cards**, one byte per [`CARD`] bytes, set by a store into an old
-//!   cell of a cell not marked with the current color ([`barrier`]): what
-//!   a minor collection scans old cells for young referents in.
+//!   cell of a cell not marked with the current color ([`barrier`]), or
+//!   by a store of a whole record into one ([`barrier_range`], which asks
+//!   nothing of the values and marks the cards they fall on): what a
+//!   minor collection scans old cells for young referents in.
 //!
 //! Every cell says how big it is from its first words ([`cell_size`]): an
 //! object starts with its shape's address (8-aligned), anything else with
@@ -273,30 +275,40 @@ pub(crate) fn barrier_young<T>(host: *const u8, a: *const T) {
     }
 }
 
-/// The write barrier for a store of `n` values at `a` on, in the cell at
+/// The write barrier for a store of `N` values at `a` on, in the cell at
 /// `host`: the cards they fall on, for a caller that wrote them as one
 /// (`Vm::push_words`) instead of calling [`store`] for each.
 ///
 /// A card is scanned whole, so marking the first value's and the last's
-/// covers every value between them. It marks where [`barrier`] would not
-/// have -- it does not ask whether each value is a cell the marker has
-/// yet to reach -- which costs the next minor collection the scan of a
-/// card and loses nothing: the barrier's own rule is that a card too
-/// many is sound and a card too few is not. A young host needs none, as
-/// in [`barrier_young`].
+/// covers every value between them: value slots are eight-aligned and a
+/// card is sixteen of them, so `N` of them end within 127 bytes of the
+/// first and the two cards are the same or next to each other, with none
+/// in between. It marks where [`barrier`] would not have -- it does not
+/// ask whether each value is a cell the marker has yet to reach -- which
+/// costs the next minor collection the scan of a card and loses nothing:
+/// the barrier's own rule is that a card too many is sound and a card too
+/// few is not. A young host needs none, as in [`barrier_young`].
+///
+/// The width is the type parameter so that it is this function's own
+/// guarantee and not its caller's: a range of no values or of more than a
+/// card's worth fails the `const` block below, which a `debug_assert!`
+/// here would have let through a release build -- and a card between the
+/// first and the last, left clean because neither marked it, is the
+/// unsound direction and would have had no diagnostic at all.
 ///
 /// # Safety
-/// `a` must be the first of `n` value slots of the cell at `host`, and
-/// `n` must be at least 1 and no more than a card's worth of values
-/// (`CARD / 8`, sixteen): for more than that, the first value's card and
-/// the last's do not cover the values between them, and a card left
-/// clean is the unsound direction. `Vm::push_words`, the caller, settles
-/// both from the length of the record's type.
-pub(crate) unsafe fn barrier_range(host: *const u8, a: *const Value, n: usize) {
-    debug_assert!(n > 0, "a range of no values");
-    debug_assert!(n * size_of::<Value>() <= crate::layout::CARD, "a range past the cards it marks");
+/// `a` must be the first of `N` value slots of the cell at `host`, which
+/// must be that cell's first granule (where its metadata byte says
+/// whether it is young), and the slots must be within the cell: a card
+/// marked for a slot past what the cell's header gives as its capacity is
+/// never scanned, because tracing stops there.
+pub(crate) unsafe fn barrier_range<const N: usize>(host: *const u8, a: *const Value) {
+    const {
+        assert!(N > 0, "a range of no values");
+        assert!(N * size_of::<Value>() <= crate::layout::CARD, "a range past the cards it marks");
+    }
     barrier_young(host, a);
-    barrier_young(host, unsafe { a.add(n - 1) });
+    barrier_young(host, unsafe { a.add(N - 1) });
 }
 
 /// Store `v` at `a`, in the cell at `host`, which may be old: a word the

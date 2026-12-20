@@ -12956,18 +12956,18 @@ pub(crate) fn array_push(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Val
 /// It skips the stencils' push cache, which is why this is only for an
 /// array compiled code cannot push onto: see `Shape::push_key`.
 pub(crate) fn push_words<const N: usize>(vm: &mut Vm, o: Obj, vals: &[Value; N]) {
-    // A record of no words is nothing to push, and one over a card's
-    // worth of them would leave a card between its first and its last
-    // unmarked, which `heap::barrier_range` may not have: both are
-    // settled here, where the length is the type.
-    const {
-        assert!(N > 0, "a record of no words");
-        assert!(N * size_of::<Value>() <= crate::layout::CARD, "a record wider than a card");
-    }
+    // (A record of no words, and one so wide that the barrier's two card
+    // marks would leave a card between them clean, fail the `const` block
+    // in `heap::barrier_range<N>` below: the width is that function's own
+    // guarantee, settled where `N` is the type.)
     // The array is one of the engine's own and dense: `array_push` sends
     // every other kind down a generic path, and this writes the elements
-    // directly. A far array keeps its store in the last of them
-    // (`far::store_slot`), which a write past the length would take.
+    // directly. A far array's `elems_len` counts only its dense prefix,
+    // so a push at that index would write over elements its far store
+    // holds (its own slot is out of reach, `Object::elems_cap` having
+    // already taken it off). A class whose elements are bytes would be
+    // worse: `elems_cap` would read a byte buffer's header as a count of
+    // values, and the record could land past the cell.
     debug_assert!(
         o.class() == Class::Array && o.flags() & !(crate::object::EXTERNAL | PROTOTYPE) == 0,
         "push_words onto an array with flags or another class"
@@ -12990,7 +12990,7 @@ pub(crate) fn push_words<const N: usize>(vm: &mut Vm, o: Obj, vals: &[Value; N])
         let at = o.elems().add(len);
         crate::layout::copy_words(vals.as_ptr(), at, vals.len());
         // The barrier for the record, in place of one store's each.
-        crate::heap::barrier_range(o.elems().cast::<u8>().sub(8), at, vals.len());
+        crate::heap::barrier_range::<N>(o.elems().cast::<u8>().sub(8), at);
         // SAFETY: within the capacity reserved above.
         o.set_elems_len((len + vals.len()) as u32);
     }

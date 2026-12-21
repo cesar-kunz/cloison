@@ -5123,3 +5123,140 @@ fn callable_host_object_wrapped_in_proxy_respects_is_array_in_to_string() {
         assert!(err.message().contains("is-array-boom"), "got: {}", err.message());
     });
 }
+
+// ---- A WindowProxy as a realm's global `this` ----
+
+/// `dynamic_prototype_forwarding_window_proxy_and_cycle_guard` above builds
+/// the forwarding class; this one puts it where a browser puts it, in front
+/// of the realm's global, so that `this` and `globalThis` are the proxy and
+/// the Window stays the storage the bindings live on. Navigating is swapping
+/// slot 0: the proxy's identity never changes, which is the whole reason a
+/// WindowProxy exists.
+#[test]
+fn a_window_proxy_is_the_realms_global_this_and_survives_navigation() {
+    struct Forwarder;
+
+    fn fwd_get(cx: &RawCx, target: Local, key: PropertyKey, _recv: Local) -> Result<Local> {
+        cx.scope(|s| {
+            let t = s.root(target);
+            let k = s.root_key(key);
+            let window = s.host_slot(t, 0);
+            let kv = s.key_to_value(k);
+            let v = s.get_keyed(window, kv).map_err(|e| s.rethrow(e))?;
+            Ok(s.unrooted(v))
+        })
+    }
+
+    fn fwd_set(cx: &RawCx, target: Local, key: PropertyKey, val: Local, _recv: Local) -> Result<bool> {
+        cx.scope(|s| {
+            let t = s.root(target);
+            let k = s.root_key(key);
+            let v = s.root(val);
+            let window = s.host_slot(t, 0);
+            let kv = s.key_to_value(k);
+            s.set_keyed(window, kv, v).map_err(|e| s.rethrow(e))?;
+            Ok(true)
+        })
+    }
+
+    fn fwd_has(cx: &RawCx, target: Local, key: PropertyKey) -> Result<bool> {
+        cx.scope(|s| {
+            let t = s.root(target);
+            let k = s.root_key(key);
+            let window = s.host_slot(t, 0);
+            let kv = s.key_to_value(k);
+            s.has_property(window, kv).map_err(|e| s.rethrow(e))
+        })
+    }
+
+    fn fwd_get_proto(cx: &RawCx, target: Local) -> Result<Local> {
+        cx.scope(|s| {
+            let t = s.root(target);
+            let window = s.host_slot(t, 0);
+            let p = s.get_prototype(window).map_err(|e| s.rethrow(e))?;
+            Ok(s.unrooted(p))
+        })
+    }
+
+    let mut vm = Vm::new();
+    vm.set_gc_evacuate_all();
+    vm.set_tier_back_edges(1);
+    vm.with_handles(|s| {
+        let cls = s.register_class(HostClassSpec {
+            name: "WindowProxy",
+            slots: 1,
+            proto: ProtoPolicy::Null,
+            finalize: None,
+            traps: HostTraps {
+                get: Some(fwd_get),
+                set: Some(fwd_set),
+                has: Some(fwd_has),
+                get_prototype: Some(fwd_get_proto),
+                ..HostTraps::default()
+            },
+            trap_order: TrapOrder::TrapsFirst,
+        });
+
+        let realm = s.create_realm();
+        s.with_realm(realm, |s| {
+            // The proxy forwards to this realm's global object, which stays
+            // the storage: no host root of the proxy's own outlives this
+            // scope, so only the realm's receiver field keeps it.
+            s.scope(|s, _| {
+                let window = s.global_object();
+                let proxy = s.new_host_object(&cls, Rc::new(Forwarder)).unwrap();
+                s.set_host_slot(proxy, 0, window);
+                s.set_global_this(realm, proxy).unwrap();
+                let k = s.intern("globalThis");
+                s.set(window, k, proxy).unwrap();
+            });
+
+            // `this`, `globalThis` and a sloppy call's receiver are all the
+            // proxy, in the interpreter and once compiled; a strict
+            // function's `this` is still undefined; `var`s reach the host
+            // through the trap and top-level lexicals stay off it.
+            let r = s
+                .run(&js(r#"
+                    $262.gc();
+                    var visibleBinding = 23;
+                    let hiddenBinding = 17;
+                    function sloppy() { return this; }
+                    function strict() { 'use strict'; return this; }
+                    let ok = this === globalThis && sloppy() === globalThis &&
+                        sloppy.call(null) === globalThis && strict() === undefined &&
+                        globalThis.visibleBinding === 23 &&
+                        globalThis.hiddenBinding === undefined &&
+                        hiddenBinding === 17 &&
+                        'visibleBinding' in globalThis;
+                    for (let i = 0; i < 3000; ++i) ok = ok && sloppy() === globalThis;
+                    ok && (0, eval)('this === globalThis')
+                "#))
+                .unwrap();
+            assert_eq!(s.display(r), "true");
+
+            // A write through the receiver lands on the Window, so a bare
+            // name reads it back.
+            let r = s.run(&js("globalThis.written = 7; written")).unwrap();
+            assert_eq!(s.display(r), "7");
+
+            // Navigate: the proxy keeps its identity while what it forwards
+            // to changes, and compiled code sees the new Window.
+            let proxy = s.run(&js("globalThis")).unwrap();
+            let other = s.run(&js("({ visibleBinding: 'navigated', sloppy() { return this; } })")).unwrap();
+            s.set_host_slot(proxy, 0, other);
+            let r = s
+                .run(&js(r#"
+                    $262.gc();
+                    let navigated = globalThis === this && globalThis.visibleBinding === 'navigated';
+                    for (let i = 0; i < 3000; ++i) navigated = navigated && globalThis.visibleBinding === 'navigated';
+                    navigated
+                "#))
+                .unwrap();
+            assert_eq!(s.display(r), "true");
+        });
+
+        // The realm that was current all along is untouched by any of it.
+        let outer = s.run(&js("this === globalThis && typeof visibleBinding === 'undefined'")).unwrap();
+        assert_eq!(s.display(outer), "true");
+    });
+}

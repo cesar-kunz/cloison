@@ -906,8 +906,16 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// from GetThisBinding, keep one receiver and change what it forwards
     /// to, as a WindowProxy does to navigate, rather than replacing it.
     ///
-    /// A forwarding proxy can be installed before running a document's
-    /// scripts. The global object remains the storage for global bindings:
+    /// A forwarding receiver is installed before running a document's
+    /// scripts. The global object remains the storage for global bindings,
+    /// so the top-level lexicals stay off the receiver while `var`s reach
+    /// it. A WindowProxy is a host class whose `get`, `set`, `has` and
+    /// `get_prototype` traps forward to the Window it names
+    /// ([`HandleScope::register_class`]), which is what lets the host
+    /// navigate without the receiver's identity changing; the example here
+    /// uses a JavaScript `Proxy` only because it is the shortest object
+    /// that forwards.
+    ///
     ///
     /// ```
     /// use cloison::vm::Vm;

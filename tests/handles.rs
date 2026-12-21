@@ -5010,11 +5010,8 @@ fn global_this_proxy_forwards_and_survives_without_host_roots() {
         let realm = s.create_realm();
         s.with_realm(realm, |s| {
             s.scope(|s, _| {
-                let global = s.global_object();
                 let proxy = s.run(&js("new Proxy(globalThis, { get(t, k, r) { if (k === 'forwarded') return 42; return Reflect.get(t, k, r); } })")).unwrap();
                 s.set_global_this(realm, proxy).unwrap();
-                let name = s.intern("globalThis");
-                s.set(global, name, proxy).unwrap();
             });
             let result = s.run(&js("$262.gc(); let hiddenBinding = 17; var visibleBinding = 23;\n                function sloppy() { return this; }\n                function strict() { 'use strict'; return this; }\n                let ok = this === globalThis && sloppy() === globalThis &&\n                    strict() === undefined && globalThis.forwarded === 42 &&\n                    globalThis.hiddenBinding === undefined && globalThis.visibleBinding === 23;\n                for (let i = 0; i < 3000; ++i) ok = ok && sloppy() === globalThis;\n                ok && (0, eval)('this === globalThis')")).unwrap();
             assert_eq!(s.display(result), "true");
@@ -5060,6 +5057,58 @@ fn cross_realm_sloppy_calls_use_the_callees_global_this() {
         s.set(global, name, function).unwrap();
         let result = s.run(&js("let ok = true; for (let i = 0; i < 3000; ++i) ok = ok && foreignReceiverFunction().tag === 'other'; ok && foreignReceiverFunction.call(globalThis) === globalThis")).unwrap();
         assert_eq!(s.display(result), "true");
+    });
+}
+
+/// `globalThis` is the realm's global this value, and the engine says so:
+/// ECMA-262 19.1.1, and sm, v8 and jsc all define the property themselves
+/// rather than leaving it to the embedder. Checked against those three
+/// (2026-12-21): in each it is a stored data property, writable,
+/// non-enumerable and configurable, and none of them re-derives it -- after
+/// `globalThis = 5` the identity is broken there as here. In SpiderMonkey's
+/// `newGlobal({useWindowProxy: true})` its value is the proxy, not the
+/// Window.
+#[test]
+fn global_this_is_defined_by_the_engine_and_never_rederived() {
+    let mut vm = Vm::new();
+    vm.with_handles(|s| {
+        let realm = s.create_realm();
+        s.with_realm(realm, |s| {
+            let receiver = s.run(&js("new Proxy(globalThis, {})")).unwrap();
+            s.set_global_this(realm, receiver).unwrap();
+
+            // The property, as the three engines have it, with no second call.
+            let r = s
+                .run(&js("let d = Object.getOwnPropertyDescriptor(globalThis, 'globalThis');\n\
+                     [d.value === globalThis, d.value === this, d.writable, d.enumerable, d.configurable].join(',')"))
+                .unwrap();
+            assert_eq!(s.display(r), "true,true,true,false,true");
+
+            // Stored, not derived: assigning over it breaks the identity, and
+            // `this` keeps the receiver. (sm, v8 and jsc all do this.)
+            let r = s.run(&js("globalThis = 5; [globalThis, this === globalThis, typeof this].join(',')")).unwrap();
+            assert_eq!(s.display(r), "5,false,object");
+        });
+    });
+}
+
+/// A receiver goes in before any script runs, as it does in the engines
+/// where the this value is fixed when the global is made. Set afterwards it
+/// can be refused, and then nothing moves: not the property, not the
+/// receiver.
+#[test]
+fn a_frozen_global_refuses_a_receiver_and_keeps_the_old_this() {
+    let mut vm = Vm::new();
+    vm.with_handles(|s| {
+        let realm = s.create_realm();
+        s.with_realm(realm, |s| {
+            s.run(&js("Object.freeze(globalThis)")).unwrap();
+            let receiver = s.run(&js("({ tag: 'refused' })")).unwrap();
+            let err = s.set_global_this(realm, receiver).unwrap_err();
+            assert!(err.message().contains("cannot be redefined"), "got: {}", err.message());
+            let r = s.run(&js("this === globalThis && this.tag === undefined")).unwrap();
+            assert_eq!(s.display(r), "true");
+        });
     });
 }
 
@@ -5111,6 +5160,41 @@ fn a_direct_eval_declares_vars_on_the_global_object_not_the_receiver() {
             assert!(d.is_some(), "the nested declaration did not reach the global object");
             let err = s.run(&js("let alsoClashing = 1; with ({}) { eval('var alsoClashing = 2') }")).unwrap_err();
             assert!(err.message().contains("already been declared"), "got: {}", err.message());
+        });
+    });
+}
+
+/// The realm's receiver field is a root of its own, and a slot the collector
+/// rewrites. Every other edge to the receiver is cut first: the host handle
+/// goes with its scope, the `globalThis` property the engine defined is
+/// assigned over, and the collection is driven from another realm, so no
+/// script of this one is running and its `this` is on no frame. Decisive
+/// under `CLOISON_GC_NO_NATIVE_ROOTS=drop`, which the precise-roots job runs
+/// this suite in: there a dead Rust stack word pins nothing, so the field is
+/// all that is left.
+#[test]
+fn the_receiver_field_alone_keeps_the_receiver_and_follows_its_move() {
+    let mut vm = Vm::new();
+    vm.set_gc_evacuate_all();
+    vm.with_handles(|s| {
+        let realm = s.create_realm();
+        s.scope(|s, _| {
+            let receiver = s.with_realm(realm, |s| s.run(&js("({ tag: 'kept' })")).unwrap());
+            s.set_global_this(realm, receiver).unwrap();
+        });
+        // The property the engine defined names it too: assign over it.
+        s.with_realm(realm, |s| {
+            s.run(&js("globalThis = undefined")).unwrap();
+            let gone = s.run(&js("globalThis === undefined && this !== globalThis")).unwrap();
+            assert_eq!(s.display(gone), "true");
+        });
+        let other = s.create_realm();
+        s.with_realm(other, |s| {
+            s.run(&js("$262.gc(); $262.gc()")).unwrap();
+        });
+        s.with_realm(realm, |s| {
+            let r = s.run(&js("this.tag")).unwrap();
+            assert_eq!(s.display(r), "kept");
         });
     });
 }

@@ -5200,15 +5200,17 @@ fn a_window_proxy_is_the_realms_global_this_and_survives_navigation() {
         let realm = s.create_realm();
         s.with_realm(realm, |s| {
             // The proxy forwards to this realm's global object, which stays
-            // the storage: no host root of the proxy's own outlives this
-            // scope, so only the realm's receiver field keeps it.
+            // the storage. No host root of the proxy's own outlives this
+            // scope; the realm's receiver field and the `globalThis` the
+            // engine defines on the Window keep it from here. The field on
+            // its own is `the_receiver_field_alone_keeps_the_receiver_and_\
+            // follows_its_move` in tests/handles.rs, which cuts the
+            // property too.
             s.scope(|s, _| {
                 let window = s.global_object();
                 let proxy = s.new_host_object(&cls, Rc::new(Forwarder)).unwrap();
                 s.set_host_slot(proxy, 0, window);
                 s.set_global_this(realm, proxy).unwrap();
-                let k = s.intern("globalThis");
-                s.set(window, k, proxy).unwrap();
             });
 
             // `this`, `globalThis` and a sloppy call's receiver are all the
@@ -5226,6 +5228,7 @@ fn a_window_proxy_is_the_realms_global_this_and_survives_navigation() {
                         sloppy.call(null) === globalThis && strict() === undefined &&
                         globalThis.visibleBinding === 23 &&
                         globalThis.hiddenBinding === undefined &&
+                        globalThis.globalThis === globalThis &&
                         hiddenBinding === 17 &&
                         'visibleBinding' in globalThis;
                     for (let i = 0; i < 3000; ++i) ok = ok && sloppy() === globalThis;
@@ -5258,5 +5261,50 @@ fn a_window_proxy_is_the_realms_global_this_and_survives_navigation() {
         // The realm that was current all along is untouched by any of it.
         let outer = s.run(&js("this === globalThis && typeof visibleBinding === 'undefined'")).unwrap();
         assert_eq!(s.display(outer), "true");
+    });
+}
+
+/// A receiver goes in before any script runs, which for a realm whose global
+/// is a host object means the define of `globalThis` reaches that object's
+/// own trap with no JavaScript on the stack. The host-aware door is the one
+/// that sets a frame up for it.
+#[test]
+fn a_receiver_can_be_installed_on_a_host_global_before_any_script_runs() {
+    struct Globals {
+        defines: Cell<u32>,
+    }
+
+    fn trap_define(cx: &RawCx, target: Local, key: PropertyKey, desc: &PropertyDescriptor) -> Result<bool> {
+        cx.scope(|s| {
+            let t = s.root(target);
+            let k = s.root_key(key);
+            let d = s.root_descriptor(*desc);
+            if let Some(st) = s.host_data::<Globals>(t) {
+                st.defines.set(st.defines.get() + 1);
+            }
+            s.define_own_property_ordinary(t, k, &d).map_err(|e| s.rethrow(e))
+        })
+    }
+
+    let mut vm = Vm::new();
+    let state = Rc::new(Globals { defines: Cell::new(0) });
+    vm.with_handles(|s| {
+        let cls = s.register_class(HostClassSpec {
+            name: "HostGlobal",
+            slots: 0,
+            proto: ProtoPolicy::ObjectPrototype,
+            finalize: None,
+            traps: HostTraps { define_own_property: Some(trap_define), ..HostTraps::default() },
+            trap_order: TrapOrder::TrapsFirst,
+        });
+        let realm = s.create_realm_with_host_global(&cls, Rc::clone(&state)).unwrap();
+        let receiver = s.with_realm(realm, |s| s.run(&js("({ tag: 'receiver' })")).unwrap());
+        let before = state.defines.get();
+        s.set_global_this(realm, receiver).unwrap();
+        assert!(state.defines.get() > before, "the global's define trap did not run");
+        s.with_realm(realm, |s| {
+            let r = s.run(&js("[this === globalThis, this.tag].join(',')")).unwrap();
+            assert_eq!(s.display(r), "true,receiver");
+        });
     });
 }

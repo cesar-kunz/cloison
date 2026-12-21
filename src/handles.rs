@@ -886,19 +886,37 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         self.root_value(g)
     }
 
-    /// Set the global environment's `this` value for realm `r`.
+    /// Set the global environment's `this` value for realm `r`: what
+    /// top-level `this`, a sloppy call with no receiver and an indirect
+    /// eval give, and `r`'s `globalThis`.
     ///
-    /// This affects top-level `this` and sloppy calls without a receiver.
-    /// The caller must separately configure the global object's `globalThis`
-    /// property and any forwarding behavior needed by the receiver.
-    /// Changing the value invalidates compiled code that embedded the old one,
-    /// but not a frame already running in the realm: that frame keeps the
-    /// receiver it entered with as its `this`, where ECMA-262 9.1.1.4.11
+    /// The realm's `globalThis` is redefined to `receiver`, because
+    /// ECMA-262 19.1.1 makes that property the realm's
+    /// `[[GlobalThisValue]]`, and because SpiderMonkey, V8 and
+    /// JavaScriptCore all have the engine, not the embedder, guarantee it:
+    /// in each, `globalThis` is a stored data property (writable,
+    /// non-enumerable, configurable) of the global object whose value is
+    /// the this-value, and in SpiderMonkey with a WindowProxy global it is
+    /// the proxy rather than the Window. None of the three re-derives it:
+    /// a script that assigns `globalThis = 5` leaves `this !== globalThis`
+    /// there as here, so this redefines the property once, at the moment
+    /// the this-value is set, and never again.
+    ///
+    /// Install a receiver before any script runs in the realm, as those
+    /// engines do -- there the this-value is fixed when the global is
+    /// made. Afterwards the redefinition can fail: a script may have made
+    /// the property non-configurable and non-writable (`Object.freeze` of
+    /// the global), and then this returns a `TypeError` and changes
+    /// nothing, the receiver included.
+    ///
+    /// Changing the value invalidates compiled code that embedded the old
+    /// one, but not a frame already running in the realm: that frame keeps
+    /// the receiver it entered with as its `this`, where ECMA-262 9.1.1.4.11
     /// GetThisBinding would read the new one. Its declarations are not
     /// affected -- a direct `eval` of such a frame still declares its `var`s
     /// on the global object, since the call site says that its declaration
-    /// environment is the global environment record rather than leaving it to
-    /// be recognised from the stale receiver (`js::ast::EVAL_GLOBAL_DECL`).
+    /// environment is the global environment record rather than leaving it
+    /// to be recognised from the stale receiver (`js::ast::EVAL_GLOBAL_DECL`).
     /// Nor does a value already taken from it change: besides a running
     /// frame's `this`, a top-level arrow of an earlier run captured that
     /// run's `this` into a binding of its own (`js::codegen`'s `%this`) and
@@ -906,16 +924,14 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// from GetThisBinding, keep one receiver and change what it forwards
     /// to, as a WindowProxy does to navigate, rather than replacing it.
     ///
-    /// A forwarding receiver is installed before running a document's
-    /// scripts. The global object remains the storage for global bindings,
-    /// so the top-level lexicals stay off the receiver while `var`s reach
-    /// it. A WindowProxy is a host class whose `get`, `set`, `has` and
+    /// The global object remains the storage for global bindings, so
+    /// the top-level lexicals stay off the receiver while `var`s reach it.
+    /// A WindowProxy is a host class whose `get`, `set`, `has` and
     /// `get_prototype` traps forward to the Window it names
     /// ([`HandleScope::register_class`]), which is what lets the host
     /// navigate without the receiver's identity changing; the example here
     /// uses a JavaScript `Proxy` only because it is the shortest object
     /// that forwards.
-    ///
     ///
     /// ```
     /// use cloison::vm::Vm;
@@ -923,11 +939,9 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// vm.with_handles(|s| {
     ///     let realm = s.create_realm();
     ///     s.with_realm(realm, |s| {
-    ///         let global = s.global_object();
     ///         let proxy = s.run(&cloison::js::compile("new Proxy(globalThis, {})").unwrap()).unwrap();
     ///         s.set_global_this(realm, proxy).unwrap();
-    ///         let name = s.intern("globalThis");
-    ///         s.set(global, name, proxy).unwrap();
+    ///         // `globalThis` is the receiver, with no second call:
     ///         let same = s.run(&cloison::js::compile("this === globalThis").unwrap()).unwrap();
     ///         assert_eq!(s.display(same), "true");
     ///     });
@@ -935,15 +949,42 @@ impl<'vm, 's> HandleScope<'vm, 's> {
     /// ```
     pub fn set_global_this(&mut self, r: Realm, receiver: ScopedLocal<'s>) -> ScopedResult<'s, ()> {
         let i = self.realm_index(r);
-        let value = self.value(receiver);
-        if !crate::props::is_object(value) {
+        if !crate::props::is_object(self.value(receiver)) {
             return Err(self.error(Error::type_error("global this value must be an object")));
         }
+        // Interning may allocate, so the receiver's address is taken after it.
+        let name = self.intern("globalThis");
+        // Through the host's door: `r`'s global may itself be a host object
+        // with a `define_own_property` trap, and a host installs a receiver
+        // with no JavaScript running, where a trap has no frame to be called
+        // from.
+        let defined = {
+            let value = self.value(receiver);
+            let vm = self.vm_mut();
+            let outer = crate::realm::enter(vm, i);
+            let g = crate::object::object_value(vm.global);
+            let d = crate::props::Desc::data(value, true, false, true);
+            let done = vm.host_define_property(g, crate::vm::Key::Name(name), &d, false);
+            crate::realm::enter(vm, outer);
+            done
+        };
+        match defined {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(self.error(Error::type_error(
+                    "global this value: the realm's globalThis property cannot be redefined",
+                )));
+            }
+            Err(e) => return Err(self.error(e)),
+        }
+        // The define ran a host operation, which takes a new stamp and may
+        // have collected: the receiver is read back from its handle.
+        let value = self.value(receiver);
         let vm = self.vm_mut();
-        let old = crate::realm::enter(vm, i);
+        let outer = crate::realm::enter(vm, i);
         vm.global_receiver.0 = value;
         vm.bump_code_epoch();
-        crate::realm::enter(vm, old);
+        crate::realm::enter(vm, outer);
         Ok(())
     }
 

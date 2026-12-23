@@ -861,6 +861,12 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         Some(self.root(p))
     }
 
+    /// The currently entered realm, including the VM's initial realm.
+    pub fn current_realm(&self) -> Realm {
+        let vm = self.vm();
+        Realm { vm: vm.serial, index: vm.realm }
+    }
+
     /// `r`'s index in this VM, or a panic if `r` is another VM's: a
     /// realm is an index, so a foreign one would name an unrelated realm
     /// of this VM or none, and `realm::enter` swaps the current realm
@@ -878,6 +884,59 @@ impl<'vm, 's> HandleScope<'vm, 's> {
         let i = self.realm_index(r);
         let g = crate::realm::intrinsic(self.vm_mut(), i, |vm| crate::object::object_value(vm.global));
         self.root_value(g)
+    }
+
+    /// Set the global environment's `this` value for realm `r`.
+    ///
+    /// This affects top-level `this` and sloppy calls without a receiver.
+    /// The caller must separately configure the global object's `globalThis`
+    /// property and any forwarding behavior needed by the receiver.
+    /// Changing the value invalidates compiled code that embedded the old one,
+    /// but not a frame already running in the realm: that frame keeps the
+    /// receiver it entered with as its `this`, where ECMA-262 9.1.1.4.11
+    /// GetThisBinding would read the new one. Its declarations are not
+    /// affected -- a direct `eval` of such a frame still declares its `var`s
+    /// on the global object, since the call site says that its declaration
+    /// environment is the global environment record rather than leaving it to
+    /// be recognised from the stale receiver (`js::ast::EVAL_GLOBAL_DECL`).
+    /// Nor does a value already taken from it change: besides a running
+    /// frame's `this`, a top-level arrow of an earlier run captured that
+    /// run's `this` into a binding of its own (`js::codegen`'s `%this`) and
+    /// answers with it when called later. Where the host must not diverge
+    /// from GetThisBinding, keep one receiver and change what it forwards
+    /// to, as a WindowProxy does to navigate, rather than replacing it.
+    ///
+    /// A forwarding proxy can be installed before running a document's
+    /// scripts. The global object remains the storage for global bindings:
+    ///
+    /// ```
+    /// use cloison::vm::Vm;
+    /// let mut vm = Vm::new();
+    /// vm.with_handles(|s| {
+    ///     let realm = s.create_realm();
+    ///     s.with_realm(realm, |s| {
+    ///         let global = s.global_object();
+    ///         let proxy = s.run(&cloison::js::compile("new Proxy(globalThis, {})").unwrap()).unwrap();
+    ///         s.set_global_this(realm, proxy).unwrap();
+    ///         let name = s.intern("globalThis");
+    ///         s.set(global, name, proxy).unwrap();
+    ///         let same = s.run(&cloison::js::compile("this === globalThis").unwrap()).unwrap();
+    ///         assert_eq!(s.display(same), "true");
+    ///     });
+    /// });
+    /// ```
+    pub fn set_global_this(&mut self, r: Realm, receiver: ScopedLocal<'s>) -> ScopedResult<'s, ()> {
+        let i = self.realm_index(r);
+        let value = self.value(receiver);
+        if !crate::props::is_object(value) {
+            return Err(self.error(Error::type_error("global this value must be an object")));
+        }
+        let vm = self.vm_mut();
+        let old = crate::realm::enter(vm, i);
+        vm.global_receiver.0 = value;
+        vm.bump_code_epoch();
+        crate::realm::enter(vm, old);
+        Ok(())
     }
 
     /// Runs `f` with `r` current, and leaves the realm that was current

@@ -1,6 +1,7 @@
 //! Handle scopes (#369): values the host holds rooted until the scope
 //! ends, across runs, operations and moving collections.
 
+use cloison::handles::ScopedPropertyKey;
 use cloison::vm::{Global, Local, Vm};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -4970,5 +4971,235 @@ fn host_jobs_thenable_records_remain_distinct_from_host_callbacks() {
         s.checkpoint().unwrap();
         let v = s.run(&js("thenableResult")).unwrap();
         assert_eq!(s.display(v), "42");
+    });
+}
+
+#[test]
+fn global_this_is_realm_local_and_replacing_it_invalidates_compiled_calls() {
+    let mut vm = Vm::new();
+    vm.set_tier_back_edges(1);
+    vm.with_handles(|s| {
+        let realm = s.create_realm();
+        let first = s.run(&js("({tag: 'first'})")).unwrap();
+        let second = s.run(&js("({tag: 'second'})")).unwrap();
+        s.set_global_this(realm, first).unwrap();
+        let bad = s.root(Local::from(1));
+        assert!(s.set_global_this(realm, bad).is_err());
+        s.with_realm(realm, |s| {
+            let result = s.run(&js("function receiverFn() { return this.tag; }\n                function receiverLoop() { let v; for (let i = 0; i < 3000; i++) v = receiverFn(); return v; }\n                receiverLoop()" )).unwrap();
+            assert_eq!(s.display(result), "first");
+        });
+        s.set_global_this(realm, second).unwrap();
+        s.with_realm(realm, |s| {
+            let result = s.run(&js("receiverLoop()" )).unwrap();
+            assert_eq!(s.display(result), "second");
+            let result = s.run(&js("this.tag" )).unwrap();
+            assert_eq!(s.display(result), "second");
+        });
+        let outer = s.run(&js("this === globalThis")).unwrap();
+        assert_eq!(s.display(outer), "true");
+    });
+}
+
+#[test]
+fn global_this_proxy_forwards_and_survives_without_host_roots() {
+    let mut vm = Vm::new();
+    vm.set_gc_evacuate_all();
+    vm.set_tier_back_edges(1);
+    vm.with_handles(|s| {
+        let realm = s.create_realm();
+        s.with_realm(realm, |s| {
+            s.scope(|s, _| {
+                let global = s.global_object();
+                let proxy = s.run(&js("new Proxy(globalThis, { get(t, k, r) { if (k === 'forwarded') return 42; return Reflect.get(t, k, r); } })")).unwrap();
+                s.set_global_this(realm, proxy).unwrap();
+                let name = s.intern("globalThis");
+                s.set(global, name, proxy).unwrap();
+            });
+            let result = s.run(&js("$262.gc(); let hiddenBinding = 17; var visibleBinding = 23;\n                function sloppy() { return this; }\n                function strict() { 'use strict'; return this; }\n                let ok = this === globalThis && sloppy() === globalThis &&\n                    strict() === undefined && globalThis.forwarded === 42 &&\n                    globalThis.hiddenBinding === undefined && globalThis.visibleBinding === 23;\n                for (let i = 0; i < 3000; ++i) ok = ok && sloppy() === globalThis;\n                ok && (0, eval)('this === globalThis')")).unwrap();
+            assert_eq!(s.display(result), "true");
+        });
+        let result = s.run(&js("this === globalThis")).unwrap();
+        assert_eq!(s.display(result), "true");
+    });
+}
+
+#[test]
+fn global_this_is_rooted_by_the_initial_realm() {
+    let mut vm = Vm::new();
+    vm.set_gc_evacuate_all();
+    vm.with_handles(|s| {
+        let realm = s.current_realm();
+        s.scope(|s, _| {
+            let receiver = s.run(&js("({tag: 123})")).unwrap();
+            s.set_global_this(realm, receiver).unwrap();
+        });
+        let result = s.run(&js("$262.gc(); this.tag")).unwrap();
+        assert_eq!(s.display(result), "123");
+        // Creating another realm swaps the initial realm's receiver out.
+        let other = s.create_realm();
+        s.with_realm(other, |s| {
+            s.run(&js("$262.gc()")).unwrap();
+        });
+        let result = s.run(&js("this.tag")).unwrap();
+        assert_eq!(s.display(result), "123");
+    });
+}
+
+#[test]
+fn cross_realm_sloppy_calls_use_the_callees_global_this() {
+    let mut vm = Vm::new();
+    vm.set_tier_back_edges(1);
+    vm.with_handles(|s| {
+        let realm = s.create_realm();
+        let receiver = s.run(&js("({tag: 'other'})")).unwrap();
+        s.set_global_this(realm, receiver).unwrap();
+        let function = s.with_realm(realm, |s| s.run(&js("(function () { return this; })")).unwrap());
+        let global = s.global_object();
+        let name = s.intern("foreignReceiverFunction");
+        s.set(global, name, function).unwrap();
+        let result = s.run(&js("let ok = true; for (let i = 0; i < 3000; ++i) ok = ok && foreignReceiverFunction().tag === 'other'; ok && foreignReceiverFunction.call(globalThis) === globalThis")).unwrap();
+        assert_eq!(s.display(result), "true");
+    });
+}
+
+/// A script's top-level direct eval declares into the global environment
+/// record, whose object is the global object -- not the this value. The two
+/// used to be the same object, and the bytecode passes register 0 (the
+/// script's `this`) as the declaration environment.
+#[test]
+fn a_direct_eval_declares_vars_on_the_global_object_not_the_receiver() {
+    let mut vm = Vm::new();
+    vm.with_handles(|s| {
+        let realm = s.create_realm();
+        s.with_realm(realm, |s| {
+            // A plain object: a receiver that forwards nothing, so a
+            // declaration landing on it instead of the global object shows.
+            let receiver = s.run(&js("({})")).unwrap();
+            s.set_global_this(realm, receiver).unwrap();
+            let r = s.run(&js("eval('var evalVar = 42'); evalVar")).unwrap();
+            assert_eq!(s.display(r), "42");
+            // A nested direct eval declares there too.
+            let r = s.run(&js("eval('eval(\"var nestedVar = 7\")'); nestedVar")).unwrap();
+            assert_eq!(s.display(r), "7");
+            // And the global lexicals are still in the way of a `var`.
+            let err = s.run(&js("let clashing = 1; eval('var clashing = 2')")).unwrap_err();
+            assert!(err.message().contains("already been declared"), "got: {}", err.message());
+
+            // Inside a `with`, where the call site passes the declaration
+            // environment rather than taking a specialised path: an
+            // uninitialised `var`, so this asks about declaration
+            // instantiation alone and not about an assignment.
+            let r = s
+                .run(&js("with ({}) { eval('var misplaced'); } \
+                          [Object.hasOwn(this, 'misplaced'), Object.getOwnPropertyNames(this).length].join(',')"))
+                .unwrap();
+            assert_eq!(s.display(r), "false,0");
+            let g = s.global_object();
+            let k = s.intern("misplaced");
+            let d = s.get_own_property_descriptor(g, ScopedPropertyKey::Name(k)).unwrap();
+            assert!(d.is_some(), "the declaration reached neither the receiver nor the global object");
+
+            // A nested one in a `with` too, and the lexical check still
+            // applies through the scope.
+            let r = s
+                .run(&js("with ({}) { eval('eval(\"var alsoMisplaced\")'); } Object.hasOwn(this, 'alsoMisplaced')"))
+                .unwrap();
+            assert_eq!(s.display(r), "false");
+            let k = s.intern("alsoMisplaced");
+            let d = s.get_own_property_descriptor(g, ScopedPropertyKey::Name(k)).unwrap();
+            assert!(d.is_some(), "the nested declaration did not reach the global object");
+            let err = s.run(&js("let alsoClashing = 1; with ({}) { eval('var alsoClashing = 2') }")).unwrap_err();
+            assert!(err.message().contains("already been declared"), "got: {}", err.message());
+        });
+    });
+}
+
+/// A top-level arrow captures the script's `this` into a binding of its
+/// own (`js::codegen`'s `%this`), so one made before the receiver is
+/// replaced keeps the receiver it was made with, where ECMA-262
+/// 9.1.1.4.11 GetThisBinding would read the realm's current this value at
+/// each call. Pinned here rather than put right: a live read wants a
+/// bytecode operation of its own, and the host a WindowProxy is for keeps
+/// one receiver and navigates behind it instead of replacing it.
+#[test]
+fn a_top_level_arrow_keeps_the_receiver_it_captured() {
+    let mut vm = Vm::new();
+    vm.with_handles(|s| {
+        let realm = s.create_realm();
+        s.with_realm(realm, |s| {
+            let first = s.run(&js("({tag: 'A'})")).unwrap();
+            s.set_global_this(realm, first).unwrap();
+            s.run(&js("var captured = () => this; var plain = function () { return this; };")).unwrap();
+            let second = s.run(&js("({tag: 'B'})")).unwrap();
+            s.set_global_this(realm, second).unwrap();
+            // The arrow of the earlier run answers with the receiver of
+            // that run; everything entered after the replacement, an arrow
+            // of its own included, answers with the new one.
+            let r = s
+                .run(&js("[captured().tag, this.tag, plain().tag, (() => this)().tag, \
+                          captured() === this].join(',')"))
+                .unwrap();
+            assert_eq!(s.display(r), "A,B,B,B,false");
+        });
+    });
+}
+
+/// A host callback that replaces the realm's global this value with a
+/// fresh plain object, and leaves it as the global `second`: a receiver
+/// swapped while a script of that realm is on the stack.
+fn swap_the_receiver(cx: &cloison::cx::RawCx, _call: &cloison::cx::HostCall<'_>) -> cloison::vm::Result<Local> {
+    cx.scope(|s| {
+        let r = s.current_realm();
+        let null = s.root(Local::NULL);
+        let other = s.object(null);
+        let g = s.global_object();
+        let k = s.intern("second");
+        if let Err(e) = s.set(g, k, other) {
+            return Err(s.owned_error(e));
+        }
+        match s.set_global_this(r, other) {
+            Ok(()) => Ok(Local::UNDEFINED),
+            Err(e) => Err(s.owned_error(e)),
+        }
+    })
+}
+
+/// A script's frame holds the receiver it entered with in register 0,
+/// which is also what its direct `eval`s pass as their declaration
+/// environment. A host that replaces the receiver while such a frame is
+/// live leaves the old receiver there, so nothing may recover "this is
+/// the global environment" by comparing that value against the realm's
+/// current global this value: the call site says so instead (the code
+/// generator's `EVAL_GLOBAL_DECL`).
+#[test]
+fn a_direct_eval_declares_globally_after_the_receiver_is_replaced() {
+    let mut vm = Vm::new();
+    vm.with_handles(|s| {
+        let realm = s.create_realm();
+        s.with_realm(realm, |s| {
+            // Plain objects, which forward nothing: a declaration landing
+            // on either receiver instead of the global object shows.
+            let first = s.run(&js("({})")).unwrap();
+            s.set_global_this(realm, first).unwrap();
+            let swap = s.host_function("swap", 0, swap_the_receiver);
+            let g = s.global_object();
+            let k = s.intern("swap");
+            s.set(g, k, swap).unwrap();
+            // The `with` is what makes the call site pass the declaration
+            // environment at all, and the `var` is left uninitialised, so
+            // this asks about declaration instantiation alone.
+            let r = s
+                .run(&js("swap(); with ({}) { eval('var misplaced'); } \
+                          [Object.hasOwn(this, 'misplaced'), Object.getOwnPropertyNames(this).length, \
+                           Object.getOwnPropertyNames(second).length].join(',')"))
+                .unwrap();
+            // `this` is still the frame's own receiver, the first one, and
+            // the declaration is on neither it nor the one installed over it.
+            assert_eq!(s.display(r), "false,0,0");
+            let k = s.intern("misplaced");
+            let d = s.get_own_property_descriptor(g, ScopedPropertyKey::Name(k)).unwrap();
+            assert!(d.is_some(), "the declaration reached neither receiver nor the global object");
+        });
     });
 }

@@ -17761,14 +17761,8 @@ impl Lowering<'_> {
             self.push(synth(Op::LdaUndefined, 0, frame, pc), Prop::None);
             return;
         }
-        let g = unsafe { (*self.state.vm).global };
-        let prop = Prop::Const {
-            value: crate::object::object_value(g).to_bits(),
-            at: 0,
-            expect: 0,
-            ft: FieldType::Any,
-            obj: 0,
-        };
+        let g = unsafe { (*self.state.vm).global_this() };
+        let prop = Prop::Const { value: g.to_bits(), at: 0, expect: 0, ft: FieldType::Any, obj: 0 };
         self.push(synth(Op::LdaConstant, 0, frame, pc), prop);
     }
 

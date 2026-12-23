@@ -1249,7 +1249,7 @@ fn global_eval_raw(vm: &mut Vm, source: &[u16], strict: bool) -> Result<Value> {
             let (code, globals) = (e.code, e.globals.clone().expect("a global eval's"));
             let annex_b_skipped = vm.global_declarations(&globals, true)?;
             vm.with_exotic_annex_b_skipped(annex_b_skipped, |vm| {
-                let g = object_value(vm.global);
+                let g = vm.global_this();
                 crate::interp::run_script_with(vm, code, g, true, std::ptr::null_mut())
             })
         }
@@ -1290,7 +1290,7 @@ fn global_eval_raw(vm: &mut Vm, source: &[u16], strict: bool) -> Result<Value> {
             };
             let kept = vm.keep_eval(hash, e);
             vm.with_exotic_annex_b_skipped(annex_b_skipped, |vm| {
-                let g = object_value(vm.global);
+                let g = vm.global_this();
                 crate::interp::run_script_with(vm, code, g, kept, std::ptr::null_mut())
             })
         }

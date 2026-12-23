@@ -1453,6 +1453,9 @@ pub struct Vm {
     pub(crate) condemned: Vec<Box<Code>>,
     // gc: realm
     pub(crate) global: *mut Object,
+    /// Global environment this-value, or EMPTY to use the global object.
+    // gc: realm
+    pub(crate) global_receiver: crate::realm::GlobalReceiver,
     /// The global scope's block-scoped bindings (scripts' top-level
     /// `let`s, `const`s and classes: see `codegen::global_lexical`), which
     /// global names find before the global object's properties: an object
@@ -2363,6 +2366,7 @@ impl Vm {
             condemned: Vec::new(),
             jit_caches: Default::default(),
             global: std::ptr::null_mut(),
+            global_receiver: crate::realm::GlobalReceiver(Value::EMPTY),
             global_lexicals: std::ptr::null_mut(),
             object_prototype: std::ptr::null_mut(),
             function_prototype: std::ptr::null_mut(),
@@ -4150,8 +4154,13 @@ impl Vm {
         unsafe { Obj::from_ptr(self.callee) }
     }
 
-    /// [`Vm::global`], the global object, as an [`Obj`] (made by
-    /// `Vm::new`, never null after).
+    /// The current realm's global environment this-value.
+    #[inline]
+    pub(crate) fn global_this(&self) -> Value {
+        if self.global_receiver.0 == Value::EMPTY { object_value(self.global) } else { self.global_receiver.0 }
+    }
+
+    /// [`Vm::global`], the global object, as an [`Obj`].
     #[inline(always)]
     pub(crate) fn global_obj(&self) -> Obj {
         // SAFETY: the global object, which the VM keeps.

@@ -7,8 +7,8 @@
 use crate::brand::{Args, Fresh, Scope};
 use crate::interp::to_string_units;
 use crate::js::ast::{
-    EVAL_ARGS, EVAL_BLOCK_SCOPED, EVAL_BOXED, EVAL_CATCH, EVAL_CONST, EVAL_FIELD, EVAL_HOME, EVAL_IMPORT,
-    EVAL_LIVE_THIS, EVAL_NAME, EVAL_NEW_TARGET, EVAL_PRIVATE, EVAL_STRICT, EVAL_THIS,
+    EVAL_ARGS, EVAL_BLOCK_SCOPED, EVAL_BOXED, EVAL_CATCH, EVAL_CONST, EVAL_FIELD, EVAL_GLOBAL_DECL, EVAL_HOME,
+    EVAL_IMPORT, EVAL_LIVE_THIS, EVAL_NAME, EVAL_NEW_TARGET, EVAL_PRIVATE, EVAL_STRICT, EVAL_THIS,
 };
 use crate::object::{Class, Obj, as_object, object_value};
 use crate::props::Desc;
@@ -1225,6 +1225,28 @@ fn object_rest_of_raw(vm: &mut Vm, src: Obj, keys: Value) -> Result<Value> {
 /// with the caller's `this`. The code is kept to run again for the same
 /// source in the same kind of place (see `Vm::eval_cache`): only its
 /// declarations are made at each run.
+/// The object a direct `eval`'s declarations go to: the scope object its
+/// call site passed (`a[6]`), or the global object where the site says
+/// the declaration environment is the global environment record
+/// (`EVAL_GLOBAL_DECL`).
+///
+/// A script's top-level `var`s belong to the global object: ECMA-262
+/// 19.2.1.1 PerformEval takes varEnv from the running context's
+/// VariableEnvironment, which for a script is the global environment
+/// record, whose `[[ObjectRecord]]` is the global object and whose
+/// `[[GlobalThisValue]]` is a separate field. The site passes register 0
+/// there (see `js::codegen`), which holds that `[[GlobalThisValue]]`:
+/// the global object itself until a host sets a receiver
+/// (`HandleScope::set_global_this`), and then the receiver. So the
+/// register cannot stand for the global object, and the flag says what
+/// the register is, rather than this guessing it from the value: a
+/// receiver the host replaces while the script's frame is live leaves
+/// the old one in the register, which no comparison against the realm's
+/// current `this` value would recognise.
+fn eval_decl(vm: &Vm, a: &[Value], flags: u16) -> Value {
+    if flags & EVAL_GLOBAL_DECL != 0 { object_value(vm.global) } else { a[6] }
+}
+
 fn direct_eval(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     let chain = eval_shape(a[2])?;
     direct_eval_in(vm, a, chain)
@@ -1233,7 +1255,7 @@ fn direct_eval(vm: &mut Vm, a: &[Value]) -> Result<Value> {
 /// [`direct_eval`] in the scopes `chain` (`a[2]` not read).
 fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Result<Value> {
     let this = a[3];
-    let flags = a[4].as_number().unwrap_or(0.0) as u8;
+    let flags = a[4].as_number().unwrap_or(0.0) as u16;
     let (strict, new_target, home) = (flags & EVAL_STRICT != 0, flags & EVAL_NEW_TARGET != 0, flags & EVAL_HOME != 0);
     let live_this = flags & EVAL_LIVE_THIS != 0;
     let field = flags & EVAL_FIELD != 0;
@@ -1250,7 +1272,7 @@ fn direct_eval_in(vm: &mut Vm, a: &[Value], chain: crate::vm::EvalChain) -> Resu
     // (A script's: the global object its function's scope object, whose
     // properties its code finds as globals, after the global scope's
     // block-scoped bindings, not as a `with`'s: see `parse_pass`.)
-    let decl = a[6];
+    let decl = eval_decl(vm, a, flags);
     let global = decl == object_value(vm.global);
     let place = crate::vm::EvalPlace::Direct { strict, new_target, chain, global, home, live_this, field };
     // (Not kept with private names, which the place doesn't tell.)
@@ -1472,7 +1494,7 @@ fn inner_scopes(chain: crate::vm::EvalChain, scopes: &[Value]) -> Vec<Value> {
 /// identifier.
 fn eval_privates(
     vm: &mut Vm,
-    flags: u8,
+    flags: u16,
     chain: crate::vm::EvalChain,
     scopes: &[Value],
     bound: &[(crate::js::ast::Name, u8, crate::js::ast::Name, usize)],
@@ -1516,7 +1538,7 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     let (carrier, site, number) = (a[a.len() - 3], a[a.len() - 2], a[a.len() - 1]);
     let a = &a[..a.len() - 3];
     let this = a[3];
-    let flags = a[4].as_number().unwrap_or(0.0) as u8;
+    let flags = a[4].as_number().unwrap_or(0.0) as u16;
     let (strict, new_target, home) = (flags & EVAL_STRICT != 0, flags & EVAL_NEW_TARGET != 0, flags & EVAL_HOME != 0);
     let live_this = flags & EVAL_LIVE_THIS != 0;
     let field = flags & EVAL_FIELD != 0;
@@ -1618,7 +1640,7 @@ fn direct_eval_bound(vm: &mut Vm, a: &[Value]) -> Result<Value> {
     };
     // (Strict code's own scope object: sloppy code's has none, see
     // `parse::parse_pass`.)
-    let decl = a[6];
+    let decl = eval_decl(vm, a, flags);
     let local = if own_strict || !crate::props::is_object(decl) {
         vm.mu().new_plain(Value::NULL).v()
     } else {
@@ -1682,7 +1704,7 @@ fn eval_through_scope(vm: &mut Vm, a: &[Value], carrier: Value, site: Value) -> 
 fn eval_through_scope_in(vm: &mut Vm, a: &[Value], carrier: Value, site: Value) -> Result<Value> {
     // (A scope object of the bindings at each place among the scopes,
     // before the scope there.)
-    let flags = a[4].as_number().unwrap_or(0.0) as u8;
+    let flags = a[4].as_number().unwrap_or(0.0) as u16;
     let chain = eval_shape(a[2])?;
     let scopes = a.get(eval_withs(flags)..).unwrap_or(&[]);
     let bindings = site_bindings(site).2;
@@ -1708,15 +1730,16 @@ fn eval_through_scope_in(vm: &mut Vm, a: &[Value], carrier: Value, site: Value) 
     // (`r` held across the flushes' setters: rooted.)
     vm.handles.push(r);
     let keys: Vec<Key> = bindings.iter().map(|b| Key::Name(vm.intern_name(&b.0))).collect();
+    let decl = eval_decl(vm, a, flags);
     for s in made {
-        flush_scope(vm, s, a[6], &keys)?;
+        flush_scope(vm, s, decl, &keys)?;
     }
     Ok(r)
 }
 
 /// Where a direct `eval`'s with objects start in its arguments: past
 /// the receiver, if any.
-fn eval_withs(flags: u8) -> usize {
+fn eval_withs(flags: u16) -> usize {
     7 + (flags & EVAL_THIS != 0) as usize
 }
 
@@ -1724,7 +1747,7 @@ fn eval_withs(flags: u8) -> usize {
 /// the arguments in that array); or, its callee `a[0]` not the builtin
 /// `eval`, what an ordinary call of it with the arguments returns, of the
 /// receiver with `EVAL_THIS` (`a[7]`), else undefined.
-fn eval_source(vm: &mut Vm, a: &[Value], flags: u8) -> Result<ControlFlow<Value, Value>> {
+fn eval_source(vm: &mut Vm, a: &[Value], flags: u16) -> Result<ControlFlow<Value, Value>> {
     let (f, src) = (a[0], a[1]);
     let builtin = f.is_cell() && as_object(f) == vm.eval_function;
     // take: the elements stay in `src`, the frame's.
@@ -1740,7 +1763,7 @@ fn eval_source(vm: &mut Vm, a: &[Value], flags: u8) -> Result<ControlFlow<Value,
 /// flags]` (`EVAL_ARGS`). As the builtin `eval`'s (indirect) of strict
 /// code.
 fn strict_eval(vm: &mut Vm, a: &[Value]) -> Result<Value> {
-    let flags = a[2].as_number().unwrap_or(0.0) as u8 & EVAL_ARGS;
+    let flags = a[2].as_number().unwrap_or(0.0) as u16 & EVAL_ARGS;
     let src = match eval_source(vm, a, flags)? {
         ControlFlow::Break(r) => return Ok(r),
         ControlFlow::Continue(src) => src,

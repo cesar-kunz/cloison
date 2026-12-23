@@ -5458,7 +5458,7 @@ pub(crate) fn fits(p: *const Value, n: usize, end: *const Value) -> bool {
 }
 
 pub(crate) fn run_script_at(vm: &mut Vm, code: *const Code) -> crate::vm::Result<Value> {
-    let g = object_value(vm.global);
+    let g = vm.global_this();
     run_script_with(vm, code, g, false, std::ptr::null_mut())
 }
 
@@ -5767,7 +5767,7 @@ pub(crate) unsafe fn sloppy_this(vm: *mut Vm, this: Value, realm: u32) -> Value 
 pub(crate) unsafe fn sloppy_global(vm: *mut Vm, realm: u32) -> Value {
     unsafe {
         if realm == (*vm).realm {
-            return object_value((*vm).global);
+            return (*vm).global_this();
         }
         box_this(vm, Value::UNDEFINED, realm)
     }
@@ -5783,11 +5783,8 @@ unsafe fn box_this(vm: *mut Vm, this: Value, realm: u32) -> Value {
         // (Nothing to enter and nothing to put back with one realm, where
         // `realm` is the one running or `realm::NONE`.)
         let old = crate::realm::enter(&mut *vm, realm);
-        let v = if this == Value::UNDEFINED || this == Value::NULL {
-            object_value((*vm).global)
-        } else {
-            (*vm).new_wrapper(this)
-        };
+        let v =
+            if this == Value::UNDEFINED || this == Value::NULL { (*vm).global_this() } else { (*vm).new_wrapper(this) };
         crate::realm::enter(&mut *vm, old);
         v
     }
@@ -6273,7 +6270,7 @@ pub unsafe fn run_script(vm: &mut Vm, code: *const Code) -> Result<Value, Error>
         *regs.sub(FLAGS) = Value::from_bits(0);
         // (No function: see `calling_function`.)
         set_header(regs, FUNC, std::ptr::null::<Object>());
-        *regs = crate::object::object_value(vm.global);
+        *regs = vm.global_this();
         for i in 1..n {
             *regs.add(i) = Value::UNDEFINED;
         }

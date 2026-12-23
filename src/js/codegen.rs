@@ -7004,6 +7004,12 @@ impl<'a> Gen<'a> {
             let new_target =
                 if k == 0 { self.p.direct_eval && self.p.eval_new_target } else { !self.p.functions[k].module };
             let strict = self.alloc(pos)?;
+            // Whether the scope for the declarations, below, is the
+            // global environment record (`EVAL_GLOBAL_DECL`): a script's
+            // top level, which `!top` leaves of the code at index 0 (an
+            // `eval`'s code's own scope object is `%e2`), less a module's,
+            // whose `var`s are its own environment's.
+            let global_decl = !top && self.index == 0 && !self.f.module;
             let flags = if self.f.strict { EVAL_STRICT } else { 0 }
                 | if new_target { EVAL_NEW_TARGET } else { 0 }
                 | packed
@@ -7021,7 +7027,8 @@ impl<'a> Gen<'a> {
                     EVAL_PRIVATE
                 } else {
                     0
-                };
+                }
+                | if global_decl { EVAL_GLOBAL_DECL } else { 0 };
             self.emit(Op::LdaSmi, &[Arg::Imm(flags as i32)]);
             self.star(strict);
             let params = self.alloc(pos)?;
@@ -7053,8 +7060,16 @@ impl<'a> Gen<'a> {
                 // scope object's, as the `eval`'s: see
                 // `intrinsics::direct_eval`.)
                 self.load_raw("%e2", pos)?;
+            } else if global_decl {
+                // (A script's: its `var`s are the global object's. The
+                // register holds `this`, for the scope chain; which object
+                // the declarations go to is `EVAL_GLOBAL_DECL`, not this
+                // value, which is the receiver where the host installed
+                // one.)
+                self.ldar(0);
             } else if self.index == 0 {
-                // (A script's: its `var`s are the global object's, `this`.)
+                // (A module's top level: register 0 is `undefined` there,
+                // and its `var`s are its own environment's.)
                 self.ldar(0);
             } else {
                 self.ldar(self.locals[if body { BODY_ENV } else { ENV }]);

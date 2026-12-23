@@ -383,29 +383,40 @@ pub const EVAL_DATA: i32 = -2;
 /// strict code, and code with a `new.target` (a function's, not an arrow
 /// of a script's or a module's top level, whose `eval`'s code may not
 /// have one).
-pub const EVAL_STRICT: u8 = 1;
-pub const EVAL_NEW_TARGET: u8 = 2;
+pub const EVAL_STRICT: u16 = 1;
+pub const EVAL_NEW_TARGET: u16 = 2;
 /// (And the call's arguments in an array, for a spread or other than one:
 /// the source its first.)
-pub const EVAL_ARGS: u8 = 4;
+pub const EVAL_ARGS: u16 = 4;
 /// (And, in a `with`, the object the name `eval` was found on after the
 /// declarations' scope, the `this` of an `eval` not the builtin.)
-pub const EVAL_THIS: u8 = 8;
+pub const EVAL_THIS: u16 = 8;
 /// (And the caller is a method, or an arrow in one: its code may use
 /// `super.x`, of the home object it sees as [`EVAL_HOME_BINDING`].)
-pub const EVAL_HOME: u8 = 16;
+pub const EVAL_HOME: u16 = 16;
 /// (And the caller is a derived class's constructor, or an arrow in one,
 /// or such code: its `this` may be bound after the call, by `super()`, so
 /// the `eval`'s code reads the binding, `%this`, among those it sees,
 /// not the value it had at the call: its arrows see it bound later.)
-pub const EVAL_LIVE_THIS: u8 = 32;
+pub const EVAL_LIVE_THIS: u16 = 32;
 /// (And the caller is a class field's initializer, or an arrow in one, or
 /// such code: no `arguments` in its code, PerformEval step 11.h.)
-pub const EVAL_FIELD: u8 = 64;
+pub const EVAL_FIELD: u16 = 64;
 /// (And the caller sees private names, a class's: its scope objects have
 /// a property for each, by its name `#x`, holding its symbol, the names
 /// the code may use, PerformEval's privateIdentifiers.)
-pub const EVAL_PRIVATE: u8 = 128;
+pub const EVAL_PRIVATE: u16 = 128;
+/// (And the scope for the `eval`'s declarations, its argument 6, is the
+/// global environment record: the caller is a script's top level, where
+/// a `var` the `eval` declares belongs to the global object, ECMA-262
+/// 9.1.1.4.17 CreateGlobalVarBinding. Passed
+/// rather than recognised from that argument, which holds the caller's
+/// `this` there: that is the global environment's `[[GlobalThisValue]]`,
+/// a host receiver where one is installed
+/// (`handles::HandleScope::set_global_this`), and a receiver the host
+/// replaces while the caller's frame is live would leave the old one
+/// there, to be taken for an ordinary scope object.)
+pub const EVAL_GLOBAL_DECL: u16 = 256;
 /// The binding a direct `eval` in a method sees the method's home object
 /// by (see `Parser::super_expr`).
 pub const EVAL_HOME_BINDING: &str = "%home";

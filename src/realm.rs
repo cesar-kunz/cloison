@@ -74,6 +74,19 @@ impl Field for Obj {
     }
 }
 
+/// A host receiver is rooted like a value but is not an intrinsic that
+/// can be substituted with another realm's counterpart.
+pub(crate) struct GlobalReceiver(pub(crate) Value);
+
+impl Field for GlobalReceiver {
+    fn trace(&self, out: &mut Vec<Value>) {
+        Field::trace(&self.0, out);
+    }
+    fn slots(&mut self, f: &mut dyn FnMut(crate::gc::Root)) {
+        Field::slots(&mut self.0, f);
+    }
+}
+
 impl Field for Value {
     fn slots(&mut self, f: &mut dyn FnMut(crate::gc::Root)) {
         f(crate::gc::Root::Value(self))
@@ -230,6 +243,7 @@ const NO_CODE: *const Code = std::ptr::null();
 
 realm_fields! {
     global: *mut Object = NULL => global;
+    global_receiver: GlobalReceiver = GlobalReceiver(Value::EMPTY) => global_receiver;
     global_lexicals: *mut Object = NULL => global_lexicals;
     object_prototype: *mut Object = NULL => object_prototype;
     function_prototype: *mut Object = NULL => function_prototype;
@@ -523,6 +537,24 @@ pub(crate) fn is_object_prototype(vm: &Vm, o: *mut crate::object::Object) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_receiver_follows_the_realm_and_script_entry() {
+        let mut vm = Vm::new();
+        let first = object_value(vm.global);
+        let second_realm = create(&mut vm);
+        let old = enter(&mut vm, second_realm);
+        let receiver = vm.run(&crate::js::compile("({})").unwrap()).unwrap().value();
+        vm.global_receiver.0 = receiver;
+        let script = crate::js::compile("this").unwrap();
+        assert_eq!(vm.run(&script).unwrap().value(), receiver);
+        let sloppy = crate::js::compile("function f() { return this; } f()").unwrap();
+        assert_eq!(vm.run(&sloppy).unwrap().value(), receiver);
+        enter(&mut vm, old);
+        assert_eq!(vm.global_this(), first);
+        enter(&mut vm, second_realm);
+        assert_eq!(vm.global_this(), receiver);
+    }
 
     /// Every intrinsic of the current realm is a root of every collection.
     #[test]

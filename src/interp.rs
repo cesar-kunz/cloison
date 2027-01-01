@@ -1761,44 +1761,67 @@ handlers! {
 
     fn op_bit_and(pc, acc, regs, tag) {
         let a = *reg(pc, 1, regs);
+        if tag.both_int32(a, acc) {
+            let (l, r) = (a.as_i32_unchecked(), acc.as_i32_unchecked());
+            next_int!(Op::BitAnd.size(), l & r)
+        }
         if a.is_cell() || acc.is_cell() {
             tail!(slow_numeric, acc)
         }
-        next_int!(Op::BitAnd.size(), int32_of(a) & int32_of(acc))
+        let (l, r) = (int32_of(a), int32_of(acc));
+        next_int!(Op::BitAnd.size(), l & r)
     }
 
     fn op_bit_or(pc, acc, regs, tag) {
         let a = *reg(pc, 1, regs);
+        if tag.both_int32(a, acc) {
+            let (l, r) = (a.as_i32_unchecked(), acc.as_i32_unchecked());
+            next_int!(Op::BitOr.size(), l | r)
+        }
         if a.is_cell() || acc.is_cell() {
             tail!(slow_numeric, acc)
         }
-        next_int!(Op::BitOr.size(), int32_of(a) | int32_of(acc))
+        let (l, r) = (int32_of(a), int32_of(acc));
+        next_int!(Op::BitOr.size(), l | r)
     }
 
     fn op_bit_xor(pc, acc, regs, tag) {
         let a = *reg(pc, 1, regs);
+        if tag.both_int32(a, acc) {
+            let (l, r) = (a.as_i32_unchecked(), acc.as_i32_unchecked());
+            next_int!(Op::BitXor.size(), l ^ r)
+        }
         if a.is_cell() || acc.is_cell() {
             tail!(slow_numeric, acc)
         }
-        next_int!(Op::BitXor.size(), int32_of(a) ^ int32_of(acc))
+        let (l, r) = (int32_of(a), int32_of(acc));
+        next_int!(Op::BitXor.size(), l ^ r)
     }
 
     fn op_shift_left(pc, acc, regs, tag) {
         let a = *reg(pc, 1, regs);
+        if tag.both_int32(a, acc) {
+            let (l, r) = (a.as_i32_unchecked(), acc.as_i32_unchecked());
+            next_int!(Op::ShiftLeft.size(), l.wrapping_shl(r as u32))
+        }
         if a.is_cell() || acc.is_cell() {
             tail!(slow_numeric, acc)
         }
-        let (l, n) = (int32_of(a), int32_of(acc) as u32 & 31);
-        next_int!(Op::ShiftLeft.size(), l.wrapping_shl(n))
+        let (l, r) = (int32_of(a), int32_of(acc));
+        next_int!(Op::ShiftLeft.size(), l.wrapping_shl(r as u32))
     }
 
     fn op_shift_right(pc, acc, regs, tag) {
         let a = *reg(pc, 1, regs);
+        if tag.both_int32(a, acc) {
+            let (l, r) = (a.as_i32_unchecked(), acc.as_i32_unchecked());
+            next_int!(Op::ShiftRight.size(), l.wrapping_shr(r as u32))
+        }
         if a.is_cell() || acc.is_cell() {
             tail!(slow_numeric, acc)
         }
-        let (l, n) = (int32_of(a), int32_of(acc) as u32 & 31);
-        next_int!(Op::ShiftRight.size(), l >> n)
+        let (l, r) = (int32_of(a), int32_of(acc));
+        next_int!(Op::ShiftRight.size(), l.wrapping_shr(r as u32))
     }
 
     fn op_shift_right_logical(pc, acc, regs, tag) {
@@ -2409,12 +2432,30 @@ handlers! {
     #[cold]
     #[inline(never)]
     fn slow_bit_and_smi(pc, acc, regs, tag) {
+        if tag.is_double(acc) {
+            next_int!(Op::BitAndSmi.size(), to_int32(acc.as_f64_unchecked()) & imm32(pc, 1))
+        }
+        tail!(convert_bit_and_smi, acc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn convert_bit_and_smi(pc, acc, regs, tag) {
         next_int!(Op::BitAndSmi.size(), to_int32(conv_if!((acc), to_number(acc))) & imm32(pc, 1))
     }
 
     #[cold]
     #[inline(never)]
     fn slow_bit_or_smi(pc, acc, regs, tag) {
+        if tag.is_double(acc) {
+            next_int!(Op::BitOrSmi.size(), to_int32(acc.as_f64_unchecked()) | imm32(pc, 1))
+        }
+        tail!(convert_bit_or_smi, acc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn convert_bit_or_smi(pc, acc, regs, tag) {
         next_int!(Op::BitOrSmi.size(), to_int32(conv_if!((acc), to_number(acc))) | imm32(pc, 1))
     }
 
@@ -3341,7 +3382,7 @@ arith_smi!(DivSmi, op_div_smi, i32_div_smi, slow_div_smi, int_div);
 
 /// A shift by a constant: on the int32 (after ToInt32), by `imm & 31`.
 macro_rules! shift_smi {
-    ($op:ident, $any:ident, $i32:ident, $slow:ident, |$a:ident, $k:ident| $int:expr) => {
+    ($op:ident, $any:ident, $i32:ident, $slow:ident, $convert:ident, |$a:ident, $k:ident| $int:expr) => {
         handlers! {
             fn $any(pc, acc, regs, tag) {
                 if tag.is_int32(acc) {
@@ -3364,21 +3405,38 @@ macro_rules! shift_smi {
             #[cold]
             #[inline(never)]
             fn $slow(pc, acc, regs, tag) {
-                let ($a, $k) = (to_int32(conv_if!((acc), to_number(acc))), imm32(pc, 1) as u32 & 31);
-                let v = match $int {
-                    Some(v) => Value::from_i32(v),
+                // (`i32_…` comes here with an int32 too, whose `>>>` isn't one.)
+                if acc.is_number() {
+                    let d = if tag.is_int32(acc) { acc.as_i32_unchecked() } else { to_int32(acc.as_f64_unchecked()) };
+                    let ($a, $k) = (d, imm32(pc, 1) as u32 & 31);
+                    if let Some(v) = $int {
+                        next_int!(Op::$op.size(), v)
+                    }
                     // Only `>>>` leaves int32: a uint32 above 2^31 - 1.
-                    None => Value::from_f64_arith(($a as u32 >> $k) as f64),
-                };
-                next!(any, Op::$op.size(), v)
+                    next!(any, Op::$op.size(), Value::from_f64_arith(($a as u32 >> $k) as f64))
+                }
+                tail!($convert, acc)
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn $convert(pc, acc, regs, tag) {
+                let ($a, $k) = (to_int32(conv_if!((acc), to_number(acc))), imm32(pc, 1) as u32 & 31);
+                if let Some(v) = $int {
+                    next_int!(Op::$op.size(), v)
+                }
+                // Only `>>>` leaves int32: a uint32 above 2^31 - 1.
+                next!(any, Op::$op.size(), Value::from_f64_arith(($a as u32 >> $k) as f64))
             }
         }
     };
 }
 
-shift_smi!(ShiftLeftSmi, op_shl_smi, i32_shl_smi, slow_shl_smi, |a, k| Some(a << k));
-shift_smi!(ShiftRightSmi, op_sar_smi, i32_sar_smi, slow_sar_smi, |a, k| Some(a >> k));
-shift_smi!(ShiftRightLogicalSmi, op_shr_smi, i32_shr_smi, slow_shr_smi, |a, k| { i32::try_from(a as u32 >> k).ok() });
+shift_smi!(ShiftLeftSmi, op_shl_smi, i32_shl_smi, slow_shl_smi, convert_shl_smi, |a, k| Some(a << k));
+shift_smi!(ShiftRightSmi, op_sar_smi, i32_sar_smi, slow_sar_smi, convert_sar_smi, |a, k| Some(a >> k));
+shift_smi!(ShiftRightLogicalSmi, op_shr_smi, i32_shr_smi, slow_shr_smi, convert_shr_smi, |a, k| {
+    i32::try_from(a as u32 >> k).ok()
+});
 
 // ---- `bytecode::PAIRS` ----
 
@@ -4447,18 +4505,27 @@ pub(crate) fn remainder(n: f64, d: f64) -> Value {
     whole_remainder(n, d).unwrap_or_else(|| Value::number(n % d))
 }
 
-/// ECMAScript ToInt32 of a number.
 /// ToInt32 of any value (ToNumber first).
 #[inline]
 fn int32_of(v: Value) -> i32 {
     if v.is_int32() { v.as_i32_unchecked() } else { to_int32(to_number(v)) }
 }
 
+/// ECMAScript ToInt32 of a number.
+#[inline]
 pub(crate) fn to_int32(d: f64) -> i32 {
     // Below 2^63 in magnitude, the truncation's low 32 bits (`cvttsd2si`).
     if d.abs() < 9223372036854775808.0 {
-        return d as i64 as i32;
+        // SAFETY: in range, and not NaN.
+        return unsafe { d.to_int_unchecked::<i64>() } as i32;
     }
+    huge_to_int32(d)
+}
+
+/// [`to_int32`] of a number of 2^63 or more in magnitude, or NaN.
+#[cold]
+#[inline(never)]
+fn huge_to_int32(d: f64) -> i32 {
     if !d.is_finite() {
         return 0;
     }

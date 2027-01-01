@@ -1024,7 +1024,9 @@ pub(crate) fn tag_of(vm: &mut Vm, o: Value) -> Result<Option<Vec<u16>>> {
 fn is_native(vm: &Vm, f: Value, n: NativeFn) -> bool {
     f.is_cell() && Obj::of(f).class() == Class::Native && {
         let c = Obj::of(f).code();
-        !c.is_null() && c.live().native.is_some_and(|g| g as usize == n as usize) && c.live().realm == vm.realm
+        !c.is_null()
+            && c.live().native.is_some_and(|g| g as usize == n as usize)
+            && crate::realm::of_function(Obj::of(f)) == vm.realm
     }
 }
 

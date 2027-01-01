@@ -110,7 +110,7 @@ pub(crate) fn install(vm: &mut Vm) {
     let apply = vm.define_native(fp, "apply", function_apply, 2, any, false);
     vm.define_native(fp, "bind", function_bind, 1, any, false);
     vm.define_native(fp, "toString", function_to_string, 0, any, false);
-    vm.function_apply = apply.code();
+    vm.function_apply_fn = apply.ptr();
 
     // `Number`, a conversion, and its constants.
     let number = vm.define_native(g, "Number", number_fn, 1, any, true);
@@ -1481,7 +1481,8 @@ fn function_bind(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value> {
         let o = unsafe { Obj::from_ptr(vm.heap.alloc_object(full.live())) };
         unsafe {
             crate::object::set_shape(o.ptr(), own);
-            (*o.ptr()).code.init((*vm.bound_fns[ctor as usize]).code.get());
+            let template = Obj::from_ptr(vm.bound_fns[ctor as usize]);
+            crate::realm::init_native(o.ptr(), template.code(), crate::realm::of_function(template));
             // (`this` and `a` are where a collection updates them: read
             // after the allocations.)
             crate::promise::set_slot(o, BOUND_OWN, this);

@@ -5730,7 +5730,7 @@ pub(crate) unsafe fn forwarded_args(vm: &mut Vm, regs: *mut Value, spread: &mut 
 pub(crate) unsafe fn unwrap_apply(vm: *const Vm, f: Value, this: Value) -> Option<Obj> {
     unsafe {
         let is = |v: Value, c: Class| v.is_cell() && Obj::of(v).class() == c;
-        (is(f, Class::Native) && Obj::of(f).code() == (*vm).function_apply && is(this, Class::Function))
+        (is(f, Class::Native) && crate::object::object_value((*vm).function_apply_fn) == f && is(this, Class::Function))
             .then(|| Obj::from_ptr(as_object(this)))
     }
 }
@@ -5796,7 +5796,7 @@ unsafe fn box_this(vm: *mut Vm, this: Value, realm: u32) -> Value {
 pub(crate) unsafe fn unwrap_call(vm: *const Vm, f: Value, this: Value) -> Option<Obj> {
     unsafe {
         let is = |v: Value, c: Class| v.is_cell() && Obj::of(v).class() == c;
-        (is(f, Class::Native) && Obj::of(f).code() == (*vm).function_call && is(this, Class::Function))
+        (is(f, Class::Native) && crate::object::object_value((*vm).function_call_fn) == f && is(this, Class::Function))
             .then(|| Obj::from_ptr(as_object(this)))
     }
 }
@@ -5907,7 +5907,7 @@ unsafe fn leaf_call(regs: *mut Value, f: Value, this: Value, args: *const Value,
             return None;
         }
         let vm = &mut *frame_vm(regs);
-        if !vm.realms.is_empty() && code.live().realm != vm.realm {
+        if !vm.realms.is_empty() && crate::realm::of_function(Obj::from_ptr(o)) != vm.realm {
             return None;
         }
         vm.constructing = false;
@@ -6792,7 +6792,7 @@ pub(crate) unsafe fn call_native_from_jit(
         let rooted = crate::brand::Args::rooted(std::slice::from_raw_parts(args, argc));
         let o = Obj::of(fv);
         let code = o.code().live();
-        let r = if !vm.realms.is_empty() && code.realm != vm.realm {
+        let r = if !vm.realms.is_empty() && crate::realm::of_function(o) != vm.realm {
             vm.call_own(fv, this, rooted)
         } else if let Err(e) = check_native_stack(vm) {
             Err(e)

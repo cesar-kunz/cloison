@@ -1447,6 +1447,14 @@ pub struct Vm {
     /// The addresses of `codes`, to find them among a stack's words.
     // gc: pruned condemn_codes
     pub(crate) code_set: crate::jit::HashSet<usize>,
+    /// The codes of the natives [`Vm::init_realm`] makes, in the order it
+    /// makes them: the next realm's functions run the same ones (see
+    /// [`Vm::native_code`]).
+    // gc: pinned codes
+    builtin_codes: Vec<*const Code>,
+    /// While a realm's builtins are made: how many of `builtin_codes`
+    /// it has.
+    installing: Option<usize>,
     /// Codes found dead, freed once the sweep that frees their closures
     /// (which `heap::cell_size` reads them for) is done.
     // gc: pruned collect_from
@@ -1790,16 +1798,13 @@ pub struct Vm {
     pub(crate) array_shape: *const Shape,
     // gc: realm
     pub(crate) proto_object_shape: *const Shape,
-    /// `Function.prototype.call`'s code: a call through it is a call of its
+    /// `Function.prototype.call`: a call through it is a call of its
     /// receiver (see `interp::unwrap_call`).
     // gc: realm
-    pub(crate) function_call: *const Code,
-    /// `Function.prototype.call` itself.
-    // gc: realm
     pub(crate) function_call_fn: *mut Object,
-    /// `Function.prototype.apply`'s code (see `interp::unwrap_apply`).
+    /// `Function.prototype.apply` (see `interp::unwrap_apply`).
     // gc: realm
-    pub(crate) function_apply: *const Code,
+    pub(crate) function_apply_fn: *mut Object,
     /// The arguments of a call the runtime makes from compiled code, for
     /// the callee's `CreateArguments` (its frame has no call instruction to
     /// find them by).
@@ -2363,6 +2368,8 @@ impl Vm {
             codes: Vec::new(),
             int_fields: Vec::new(),
             code_set: Default::default(),
+            builtin_codes: Vec::new(),
+            installing: None,
             condemned: Vec::new(),
             jit_caches: Default::default(),
             global: std::ptr::null_mut(),
@@ -2462,9 +2469,8 @@ impl Vm {
             async_generator_function_shape: std::ptr::null(),
             array_shape: std::ptr::null(),
             proto_object_shape: std::ptr::null(),
-            function_call: std::ptr::null(),
             function_call_fn: std::ptr::null_mut(),
-            function_apply: std::ptr::null(),
+            function_apply_fn: std::ptr::null_mut(),
             pending_args: (std::ptr::null(), 0),
             held_args: Vec::new(),
             native_top: std::ptr::null_mut(),
@@ -2643,11 +2649,13 @@ impl Vm {
         host_global: Option<(std::rc::Rc<crate::cx::HostClassInner>, std::rc::Rc<dyn std::any::Any>)>,
     ) {
         let vm = self;
+        vm.installing = Some(0);
         vm.object_prototype = vm.new_object_with(Class::Plain, Value::NULL, 4).ptr();
         let op = object_value(vm.object_prototype);
         // `Function.prototype` is itself a function (returning `undefined`).
         let fp = vm.new_object_with(Class::Native, op, 0);
-        unsafe { (*fp.ptr()).code.init(vm.native_code("", function_prototype_fn, 0, crate::jit::Ty::Any, false)) };
+        let code = vm.native_code("", function_prototype_fn, 0, crate::jit::Ty::Any, false);
+        unsafe { crate::realm::init_native(fp.ptr(), code, vm.realm) };
         vm.function_prototype = fp.ptr();
         vm.array_prototype = vm.new_object_with(Class::Array, op, 4).ptr();
         // `String.prototype` is a string object (of `""`, set below) and
@@ -2712,7 +2720,6 @@ impl Vm {
         vm.get_named_via_fn = vm.native_function("get", get_named_via, 1, crate::jit::Ty::Any, false).ptr();
         let fp = vm.function_prototype_obj();
         let call = vm.define_native(fp, "call", function_call, 1, crate::jit::Ty::Any, false);
-        vm.function_call = call.code();
         vm.function_call_fn = call.ptr();
         // The constructors, with `prototype` and `constructor` links.
         let g = vm.global_obj();
@@ -2793,6 +2800,7 @@ impl Vm {
             vm.add_property_with(unsafe { Obj::from_ptr(proto) }, a_c, object_value(c.ptr()), DONT_ENUM);
         }
         crate::builtins::install(vm);
+        vm.installing = None;
         // Activate exotic / resolve flags on a host global after standard
         // intrinsics have been installed so bootstrapping does not trigger
         // resolve or define traps.
@@ -9690,11 +9698,15 @@ impl Vm {
     pub(crate) fn native_object(&mut self, code: *const Code) -> Obj {
         let fp = object_value(self.function_prototype);
         let fo = self.new_object_with(Class::Native, fp, 0);
-        unsafe { (*fo.ptr()).code.init(code) };
+        unsafe { crate::realm::init_native(fo.ptr(), code, self.realm) };
         fo
     }
 
-    /// A native function's code.
+    /// A native function's code. A realm's builtins' is every realm's
+    /// (`realm::SHARED`): nothing in it is the realm's own nor seen from
+    /// JavaScript, whose functions are objects of each realm's. Every
+    /// realm makes the same natives in the same order (but for one only
+    /// some have), so the next one's is the next of `builtin_codes`.
     fn native_code(
         &mut self,
         name: &str,
@@ -9703,7 +9715,25 @@ impl Vm {
         ret: crate::jit::Ty,
         constructs: bool,
     ) -> *const Code {
-        self.native_code_with(name, f, nparams, ret, constructs, false, None, None, self.realm)
+        let Some(at) = self.installing else {
+            return self.native_code_with(name, f, nparams, ret, constructs, false, None, None, self.realm);
+        };
+        let same = |c: &&*const Code| {
+            let c = c.live();
+            c.native.is_some_and(|g| std::ptr::fn_addr_eq(g, f))
+                && c.nparams == nparams
+                && c.constructs == constructs
+                && c.ret_hint.get() == ret
+                && c.name == name
+        };
+        if let Some(k) = self.builtin_codes[at..].iter().position(|c| same(&c)) {
+            self.installing = Some(at + k + 1);
+            return self.builtin_codes[at + k];
+        }
+        let code = self.native_code_with(name, f, nparams, ret, constructs, false, None, None, crate::realm::SHARED);
+        self.builtin_codes.insert(at, code);
+        self.installing = Some(at + 1);
+        code
     }
 
     /// A native function's code, [`Code::html_dda`] as `html_dda` says
@@ -10147,8 +10177,8 @@ impl Vm {
                 // or a proxy's of proxies do, recurses natively alone.)
                 crate::interp::check_native_stack(self)?;
                 let native = o.code().live().native.unwrap();
-                if !self.realms.is_empty() && o.code().live().realm != self.realm {
-                    return self.call_in_realm(o.code().live().realm, o.ptr(), native, this, args, false);
+                if !self.realms.is_empty() && crate::realm::of_function(o) != self.realm {
+                    return self.call_in_realm(crate::realm::of_function(o), o.ptr(), native, this, args, false);
                 }
                 self.constructing = false;
                 self.callee = o.ptr();
@@ -10234,8 +10264,15 @@ impl Vm {
             if o.class() == Class::Native && o.code().live().constructs {
                 crate::interp::check_native_stack(self)?;
                 let native = o.code().live().native.unwrap();
-                if !self.realms.is_empty() && o.code().live().realm != self.realm {
-                    return self.call_in_realm(o.code().live().realm, o.ptr(), native, Value::UNDEFINED, args, true);
+                if !self.realms.is_empty() && crate::realm::of_function(o) != self.realm {
+                    return self.call_in_realm(
+                        crate::realm::of_function(o),
+                        o.ptr(),
+                        native,
+                        Value::UNDEFINED,
+                        args,
+                        true,
+                    );
                 }
                 self.constructing = true;
                 self.callee = o.ptr();
@@ -11566,6 +11603,7 @@ impl Vm {
             self.string_prototype,
             self.missing_holder,
             self.function_call_fn,
+            self.function_apply_fn,
             self.array_fn,
             self.date_prototype,
             self.number_prototype,
@@ -11636,6 +11674,7 @@ impl Vm {
             &mut self.string_prototype,
             &mut self.missing_holder,
             &mut self.function_call_fn,
+            &mut self.function_apply_fn,
             &mut self.array_fn,
             &mut self.date_prototype,
             &mut self.number_prototype,

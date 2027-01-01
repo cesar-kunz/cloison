@@ -32,7 +32,8 @@ the class, then its in-object slots.
 16  props       *mut Value       out-of-line slots
 24  elems       *mut Value       elements (a string's units, a typed array's bytes)
 32  code        not in plain objects and arrays: a function's code, …
-40  aux         buffers, views, collection iterators, BigInts
+40  aux         buffers, views, collection iterators, BigInts, native functions
+                             (their realm)
 32, 40 or 48    in-object slots …
 ```
 

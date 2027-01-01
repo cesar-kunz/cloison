@@ -281,7 +281,10 @@ object and on functions (constructors' statics, DeltaBlue's
 `Direction.FORWARD`), compiled code takes a constant field's value as a
 constant without a check (`jit::fold_constant_loads`). A store that
 changes it makes it mutable and drops that code; inline caches cache
-stores to such fields only once they are mutable.
+stores to such fields only once they are mutable. So do a hundred stores
+of what the field holds, if no compiled code took its value
+(`FieldCell::kept`), for them to be cached. Stores to a prototype are
+never cached, the global object's neither once an object is made from it.
 
 ## Elements
 
@@ -423,9 +426,10 @@ that name since), the out-of-line room checked when the store runs. An
 int32 stored into a field that holds doubles is converted and stored, out
 of the hot path, as the runtime would. Each entry has two ways: a new
 entry moves the one in its place to its neighbour (`mega_pair`).
-`mega_store_note` takes plain objects and typed arrays' named properties
-only, no prototypes, global object, constant fields or dictionaries, and
-nothing once a proxy has been made a prototype.
+`mega_store_note` takes plain objects, functions' own properties (not a
+new one) and typed arrays' named properties only, no prototypes, global
+object, constant fields or dictionaries, and nothing once a proxy has been
+made a prototype.
 
 The caches are the JIT's **type feedback**: the types of values at a
 function's entry say nothing of the shapes its loops will see, but the

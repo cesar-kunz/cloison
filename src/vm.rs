@@ -4367,18 +4367,49 @@ impl Vm {
     }
 
     /// Whether an inline cache may cache stores to slot `slot` of `o`'s
-    /// shape: not while the field is constant on the global object or a
-    /// function, whose constant fields compiled code folds; on other
-    /// objects, once the field is made mutable (see `FieldCell`).
+    /// shape, asked after one on a slow path: not while the field is
+    /// constant on the global object or a function, whose constant fields
+    /// compiled code folds, until such stores have been many and none did
+    /// (`FieldCell::kept`); on other objects, and then, once the field is
+    /// made mutable (see `FieldCell`).
     fn may_cache_store(&mut self, o: Obj, slot: u32) -> bool {
         let cell = o.shape().live().field_cell(slot);
         if !cell.is_constant() {
             return true;
         }
-        if o == self.global_obj() || o == self.global_lexicals_obj() || o.class() == Class::Function {
+        if (o == self.global_obj() || o == self.global_lexicals_obj() || o.class() == Class::Function) && !cell.kept() {
             return false;
         }
         self.field_made_mutable(cell);
+        true
+    }
+
+    /// Whether `o.name = value` stores what a constant own field of `o`, the
+    /// global object or a function, holds, bit for bit, and so is done: a
+    /// writable data property's store has no other effect (OrdinarySet,
+    /// 10.1.9.2, finds it on `o` itself; an exotic object is left to the
+    /// full path, as are an accessor and a read-only property). Such stores
+    /// are counted (`FieldCell::kept`): the one that makes the field mutable
+    /// is left to the full path too, which caches it.
+    fn keeps_constant(&mut self, o: Obj, name: Atom, value: Value) -> bool {
+        // (A prototype's stores are never cached: nothing to count for.)
+        if o.flags() & PROTOTYPE != 0 {
+            return false;
+        }
+        let shape = o.shape().live();
+        let Some(slot) = shape.lookup(name) else { return false };
+        let cell = shape.field_cell(slot);
+        if !cell.is_constant()
+            || shape.exotic.get() != 0
+            || shape.attrs()[slot as usize] & (crate::object::READ_ONLY | crate::object::ACCESSOR) != 0
+            || o.slot_value(shape.location(slot)).to_bits() != value.to_bits()
+        {
+            return false;
+        }
+        if cell.kept() {
+            self.field_made_mutable(cell);
+            return false;
+        }
         true
     }
 
@@ -4918,11 +4949,11 @@ impl Vm {
     /// shape `old` before: as `set_named_miss` would cache it, for a plain
     /// object or a typed array's named property (not a prototype, nor the
     /// global object), in place or by a transition `old` made the new
-    /// shape by.
+    /// shape by; for a function, in place.
     pub(crate) fn mega_store_note(&mut self, o: Value, old: *const Shape, name: Atom) {
         // (Keyed by a shape, which implies its realm: see `mega_note`. Only
-        // plain objects and typed arrays are noted below, no primitive
-        // cell among them. The global object left out below is the current
+        // plain objects, functions and typed arrays are noted below, no
+        // primitive cell among them. The global object left out below is the current
         // realm's alone, and another realm's is let in: what that
         // exclusion is for -- a store to a field a compiled load folded --
         // the in-place branch's own `is_constant` test covers, whichever
@@ -4931,7 +4962,7 @@ impl Vm {
             return;
         }
         let o = Obj::of(o);
-        if !(o.class() == Class::Plain || self.typed_named(o, name))
+        if !(matches!(o.class(), Class::Plain | Class::Function) || self.typed_named(o, name))
             || o.flags() & PROTOTYPE != 0
             || o == self.global_obj()
             || o.shape().live().dictionary
@@ -4955,7 +4986,10 @@ impl Vm {
                 ..MegaStore::EMPTY
             }
         } else {
-            if old.live().unique
+            // (A function's new field may be constant, which a store by the
+            // transition would not know: see `FieldCell`.)
+            if o.class() == Class::Function
+                || old.live().unique
                 || new.live().unique
                 || new.live().parent != old
                 || old.live().exotic.get() & crate::object::SHAPE_EXOTIC_MOP != 0
@@ -6422,6 +6456,9 @@ impl Vm {
             return self.set_primitive(obj, name, value);
         }
         let o = Obj::of(obj);
+        if o.class() == Class::Function && self.keeps_constant(o, name, value) {
+            return Ok(());
+        }
         // An object literal's property past a proxy: defined, not the
         // trap's [[Set]]. Any other chain the cached path below walks is
         // the one [[Set]] walks, inherited setters and read-only
@@ -6951,6 +6988,9 @@ impl Vm {
         }
         let (ic, name) = code.ic(ic);
         let g = self.global_obj();
+        if self.keeps_constant(g, name, value) {
+            return Ok(());
+        }
         // Exotic or lazy-resolve global (or exotic prototype on its chain):
         // TrapsFirst, dynamic-prototype, exotic-prototype, and PrototypeFirst
         // with a `define_own_property` trap always go through generic dispatch
@@ -7912,6 +7952,9 @@ impl Vm {
         }
         if self.accessor(o, name).is_some() {
             return None;
+        }
+        if o.class() == Class::Function && self.keeps_constant(o, name, value) {
+            return Some(());
         }
         self.set(obj, name, value).ok()
     }

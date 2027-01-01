@@ -583,9 +583,19 @@ impl Object {
 /// through `Vm::store_field`: inline caches cache stores to the global
 /// object's and functions' constant fields only once they are mutable, and
 /// caching any other store makes the field mutable first.
+///
+/// So a store of what the field holds (a flag set again, a counter stuck at
+/// `NaN`) takes the slow path for as long as the field is constant, some
+/// 500 instructions: after [`KEEPS`] of them the field is made mutable, for
+/// the stores to be cached, and later loads check the slot. Not one
+/// compiled code took the value of, which stays constant: making it mutable
+/// drops all compiled code (Mandreel's hot functions ran out of
+/// compilations, +7% instructions).
 pub(crate) struct FieldCell {
     ty: Cell<FieldType>,
-    mutable: Cell<bool>,
+    /// The stores counted that kept the field constant ([`KEEPS`] at most),
+    /// or [`MUTABLE`].
+    keeps: Cell<u8>,
     folded: Cell<bool>,
     /// Compiled code took the field's type (`Shape::field_type_relied`):
     /// the functions whose code did are in `Vm::field_deps`, keyed by the
@@ -605,11 +615,18 @@ thread_local! {
     pub static COMPILING: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Stores that keep a field constant before it is made mutable (see
+/// [`FieldCell`]). (A program's setup, run again and again by a benchmark,
+/// stores its functions' methods and the globals a few times each.)
+const KEEPS: u8 = 100;
+/// [`FieldCell::keeps`] of a mutable field.
+const MUTABLE: u8 = u8::MAX;
+
 impl FieldCell {
     pub fn new() -> FieldCell {
         FieldCell {
             ty: Cell::new(FieldType::None),
-            mutable: Cell::new(false),
+            keeps: Cell::new(0),
             folded: Cell::new(false),
             relied: Cell::new(false),
             ints: Cell::new(false),
@@ -645,7 +662,17 @@ impl FieldCell {
     }
 
     pub fn is_constant(&self) -> bool {
-        !self.mutable.get()
+        self.keeps.get() != MUTABLE
+    }
+
+    /// Count a store on a slow path that left the constant field so; whether
+    /// it had its share of them, and should be made mutable: never if
+    /// compiled code folded it.
+    pub fn kept(&self) -> bool {
+        debug_assert!(self.is_constant());
+        let n = self.keeps.get();
+        self.keeps.set((n + 1).min(KEEPS));
+        n + 1 >= KEEPS && !self.folded.get()
     }
 
     /// Compiled code takes the field's value as a constant.
@@ -660,7 +687,7 @@ impl FieldCell {
 
     /// Make the field mutable; whether compiled code had folded it.
     pub fn make_mutable(&self) -> bool {
-        self.mutable.set(true);
+        self.keeps.set(MUTABLE);
         self.folded.replace(false)
     }
 }

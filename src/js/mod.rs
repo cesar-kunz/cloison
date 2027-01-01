@@ -9,6 +9,7 @@
 pub mod ast;
 pub mod codegen;
 pub mod lex;
+mod names;
 pub mod parse;
 
 use crate::asm::{Checked, LazyFn, Module};

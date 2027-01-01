@@ -16,6 +16,7 @@
 //! opcode for: such programs are rejected with an error naming the
 //! construct.
 
+use super::names::Names;
 use crate::jit::{HashMap, HashSet};
 
 use super::Error;
@@ -417,7 +418,7 @@ fn generate_with<'p>(
         Some((text_source.clone(), text_at(a), text_at(b)))
     };
 
-    let mut decls: Vec<Vec<&str>> = (0..p.functions.len()).map(|i| declarations(p, i)).collect();
+    let mut decls: Vec<Vec<&str>> = (0..p.functions.len()).map(|i| declarations(p, i).into_vec()).collect();
     let used = nested_references(p);
     let mut boxed = boxed_lexicals(p, &decls, &used);
     // A loop's block-scoped variables in a scope object of the loop's, a
@@ -425,7 +426,7 @@ fn generate_with<'p>(
     let mut loop_boxes: Vec<LoopBoxes> = (0..p.functions.len()).map(|_| LoopBoxes::default()).collect();
     // A function with more variables than registers keeps the last ones
     // in a scope object (`%env`, a register; see `Gen::function`).
-    let mut overflow: Vec<Vec<&str>> = vec![Vec::new(); p.functions.len()];
+    let mut overflow: Vec<Names> = vec![Names::default(); p.functions.len()];
     // Its variables in another's register (see below), with that one.
     let mut shared: Vec<Vec<(&str, &str)>> = vec![Vec::new(); p.functions.len()];
     // (The script's own variables, its block-scoped ones, in registers:
@@ -564,7 +565,8 @@ fn generate_with<'p>(
             d.extend(decls[i][params..].iter().copied().filter(apart));
             // (A few of them in registers past the others', not to put
             // out of theirs the variables declared last.)
-            overflow[i] = d.split_off((LOCAL_REGS + (lb.regs + slots.len()).min(LOOP_REGS)).max(kept).min(d.len()));
+            overflow[i] =
+                d.split_off((LOCAL_REGS + (lb.regs + slots.len()).min(LOOP_REGS)).max(kept).min(d.len())).into();
             d.extend(overflow[i].iter().copied());
             decls[i] = d;
         }
@@ -585,7 +587,7 @@ fn generate_with<'p>(
     if let Some((_, _, _, ups)) = lazy
         && root != 0
     {
-        let ups: Vec<&str> = ups.iter().map(|n| &**n).collect();
+        let ups: Names = ups.iter().map(|n| &**n).collect();
         assert!(
             scopes.upvalues[root].iter().all(|n| ups.contains(n)),
             "a lazily compiled function's upvalues among its stub's"
@@ -791,13 +793,9 @@ fn generate_with<'p>(
     // (Annex B's `var`s alone: see `Module::annex_b`.)
     let annex_b = if root == 0 && !p.eval_locals {
         let plain = declarations_with(p, 0, false);
-        let mut out = Vec::new();
-        for n in &declared {
-            if !plain.contains(&n.as_str()) && !out.contains(n) {
-                out.push(n.clone());
-            }
-        }
-        out
+        let mut out = Names::default();
+        declared.iter().filter(|n| !plain.contains(&n.as_str())).for_each(|n| out.add(n));
+        out.iter().map(|n| n.to_string()).collect()
     } else {
         Vec::new()
     };
@@ -822,7 +820,7 @@ fn generate_with<'p>(
         function_names,
         eval_upvalues: p.eval_upvalues.len(),
     };
-    Ok((module, std::mem::take(&mut scopes.upvalues[root])))
+    Ok((module, std::mem::take(&mut scopes.upvalues[root]).into_vec()))
 }
 
 type R<T> = Result<T, Error>;
@@ -835,6 +833,10 @@ type R<T> = Result<T, Error>;
 /// the name (ECMA-262 FunctionDeclarationInstantiation), as in
 /// `Gen::locals`. `shared`: variables not in the list, each found where
 /// the one whose register it shares is (see [`generate_from`]).
+///
+/// Not a [`Names`], which finds every name at its first place: it would
+/// bind a repeated parameter to the wrong argument, and has no name that
+/// isn't in its list, as `shared`'s are not.
 struct Decls<'a> {
     list: Vec<&'a str>,
     params: usize,
@@ -1019,12 +1021,12 @@ fn depth(p: &Program, i: usize) -> usize {
 /// object whose property of its name is the variable: a new one for each
 /// binding (see [`Gen::fresh_binding`]), which closures capture as they
 /// would the variable (see [`Gen::resolve`]).
-fn boxed_lexicals<'a>(p: &'a Program, decls: &[Vec<&'a str>], used: &[Nested<'a>]) -> Vec<Vec<&'a str>> {
+fn boxed_lexicals<'a>(p: &'a Program, decls: &[Vec<&'a str>], used: &[Nested<'a>]) -> Vec<Names<'a>> {
     (0..p.functions.len())
         .map(|i| {
             let f = &p.functions[i];
             if i == 0 || !(f.generator || f.is_async) {
-                return Vec::new();
+                return Names::default();
             }
             // (Not a module's own: its scope object's, which other modules
             // import from.)
@@ -1079,7 +1081,7 @@ fn in_held_params(p: &Program, i: usize) -> bool {
 
 /// Whether one of function `i`'s upvalues is an enclosing function's boxed
 /// variable (see [`boxed_lexicals`]): it can't compile on its own, lazily.
-fn boxed_upvalue(p: &Program, boxed: &[Vec<&str>], i: usize, upvalues: &[&str]) -> bool {
+fn boxed_upvalue(p: &Program, boxed: &[Names], i: usize, upvalues: &[&str]) -> bool {
     let mut j = p.functions[i].parent;
     while let Some(k) = j {
         if upvalues.iter().any(|n| boxed[k].contains(n)) {
@@ -1178,7 +1180,7 @@ fn upvalue_sources(p: &Program, decls: &[Decls], scopes: &Scopes, i: usize) -> R
                 Err(_) => unsupported(pos, "more variables than registers"),
             },
             _ => {
-                let k = scopes.upvalues[parent].iter().position(|&d| d == n);
+                let k = scopes.upvalues[parent].position(n);
                 Ok((false, upvalue(k.expect("passed down by the parent"))))
             }
         })
@@ -1290,6 +1292,7 @@ fn in_param_list(p: &Program, child: usize, j: usize) -> bool {
 /// `Program::body_vars`).
 fn eval_outer_names<'a>(p: &'a Program, decls: &[Decls<'a>], i: usize) -> Vec<(&'a str, &'a str)> {
     let mut out: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut names: HashSet<&str> = HashSet::default();
     let mut j = p.functions[i].parent;
     // (Through arrows only: the function's `arguments` and `new.target`
     // are an arrow's too.)
@@ -1304,15 +1307,17 @@ fn eval_outer_names<'a>(p: &'a Program, decls: &[Decls<'a>], i: usize) -> Vec<(&
                 continue;
             }
             let n = p.body_vars.get(v).map_or(v, |n| &**n);
-            let seen = out.iter().any(|&(o, _)| o == n);
+            let seen = names.contains(n);
             let own = matches!(n, "arguments" | "%newtarget");
             if own && arrows && !decls[i].contains(&n) && !seen {
+                names.insert(n);
                 out.push((n, v));
                 continue;
             }
             if n.contains('%') || n == "arguments" || p.lexicals.contains_key(n) || decls[i].contains(&n) || seen {
                 continue;
             }
+            names.insert(n);
             out.push((n, v));
         }
         arrows &= p.functions[k].arrow;
@@ -1363,13 +1368,13 @@ fn deep(pos: Pos) -> R<()> {
 /// that nested functions use (captured). The script's are globals: never
 /// upvalues.
 struct Scopes<'a> {
-    upvalues: Vec<Vec<&'a str>>,
-    captured: Vec<Vec<&'a str>>,
+    upvalues: Vec<Names<'a>>,
+    captured: Vec<Names<'a>>,
 }
 
-fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Vec<&'a str>]) -> Scopes<'a> {
+fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Names<'a>]) -> Scopes<'a> {
     let n = p.functions.len();
-    let (mut upvalues, mut captured) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    let (mut upvalues, mut captured) = (vec![Names::default(); n], vec![Names::default(); n]);
     for i in 1..n {
         let mut refs = references(&p.functions[i]);
         // (What a direct `eval` in it sees of the enclosing functions'.)
@@ -1397,14 +1402,10 @@ fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Vec<&'a str>]) 
                 }
                 let mut j = Some(i);
                 while let Some(m) = j.filter(|&m| m != e) {
-                    if !upvalues[m].contains(&name) {
-                        upvalues[m].push(name);
-                    }
+                    upvalues[m].add(name);
                     j = p.functions[m].parent;
                 }
-                if !captured[e].contains(&own) {
-                    captured[e].push(own);
-                }
+                captured[e].add(own);
             }
         }
         // (Not one in an `eval`'s code reading its caller's `this` binding:
@@ -1457,13 +1458,9 @@ fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Vec<&'a str>]) 
                     name
                 };
                 for c in chain {
-                    if !upvalues[c].contains(&env) {
-                        upvalues[c].push(env);
-                    }
+                    upvalues[c].add(env);
                 }
-                if !captured[k].contains(&name) {
-                    captured[k].push(name);
-                }
+                captured[k].add(name);
                 continue;
             }
             if decls[i].contains(&name) {
@@ -1486,20 +1483,14 @@ fn upvalues<'a>(p: &'a Program, decls: &[Decls<'a>], overflow: &[Vec<&'a str>]) 
             };
             if let Some(k) = owner {
                 for c in chain {
-                    if !upvalues[c].contains(&name) {
-                        upvalues[c].push(name);
-                    }
+                    upvalues[c].add(name);
                 }
-                if !captured[k].contains(&name) {
-                    captured[k].push(name);
-                }
+                captured[k].add(name);
             } else if bound_kind(p, name).is_some() {
                 // (A direct `eval`'s site's binding: an upvalue of its code's
                 // top level, passed down.)
                 for c in chain {
-                    if !upvalues[c].contains(&name) {
-                        upvalues[c].push(name);
-                    }
+                    upvalues[c].add(name);
                 }
             }
         }
@@ -1779,7 +1770,7 @@ fn names<'a>(f: &'a Function<'_>, forwarded: bool) -> Vec<&'a str> {
 
 /// Every name a function declares: parameters, `var`s and function
 /// declarations, in order of declaration.
-fn declarations<'a>(p: &'a Program<'_>, f: usize) -> Vec<&'a str> {
+fn declarations<'a>(p: &'a Program<'_>, f: usize) -> Names<'a> {
     let mut out = explicit_declarations(p, f);
     out.extend(p.functions[f].hidden.iter().map(|n| &**n));
     if p.functions[f].uses_new_target {
@@ -1805,36 +1796,34 @@ fn declarations<'a>(p: &'a Program<'_>, f: usize) -> Vec<&'a str> {
         return out;
     }
     // `arguments`: a variable `CreateArguments` sets.
-    if arguments_object(p, f) && !out.contains(&"arguments") {
-        out.push("arguments");
+    if arguments_object(p, f) {
+        out.add("arguments");
     }
     out.extend(this);
     // A named function expression's own name, if used: a variable set to
     // the function (`LdaCallee`).
-    if let Some(n) = own_name(p, f)
-        && !out.contains(&n)
-    {
-        out.push(n);
+    if let Some(n) = own_name(p, f) {
+        out.add(n);
     }
     out
 }
 
 /// The parameters and the variables and functions a function declares.
-fn explicit_declarations<'a>(p: &'a Program<'_>, f: usize) -> Vec<&'a str> {
+fn explicit_declarations<'a>(p: &'a Program<'_>, f: usize) -> Names<'a> {
     declarations_with(p, f, true)
 }
 
 /// `explicit_declarations`, the `var`s of Annex B's functions in blocks
 /// among them if `annex_b`.
-fn declarations_with<'a>(p: &'a Program<'_>, f: usize, annex_b: bool) -> Vec<&'a str> {
+fn declarations_with<'a>(p: &'a Program<'_>, f: usize, annex_b: bool) -> Names<'a> {
     declarations_with_opts(p, f, annex_b, true)
 }
 
 /// Like [`declarations_with`], optionally preserving duplicate occurrences
 /// (`dedup = false`) for spec-order declaration validation.
-fn declarations_with_opts<'a>(p: &'a Program<'_>, f: usize, annex_b: bool, dedup: bool) -> Vec<&'a str> {
+fn declarations_with_opts<'a>(p: &'a Program<'_>, f: usize, annex_b: bool, dedup: bool) -> Names<'a> {
     let f = &p.functions[f];
-    let mut out: Vec<&str> = f.params.iter().map(|p| &**p).collect();
+    let mut out: Names = f.params.iter().map(|p| &**p).collect();
     for s in &f.body {
         declared_in(s, p, annex_b, dedup, &mut out);
     }
@@ -1842,12 +1831,8 @@ fn declarations_with_opts<'a>(p: &'a Program<'_>, f: usize, annex_b: bool, dedup
 }
 
 /// What statement `s` declares, the statements in it too, added to `out`.
-fn declared_in<'a>(s: &'a Stmt, p: &'a Program, annex_b: bool, dedup: bool, out: &mut Vec<&'a str>) {
-    let add = |n: &'a str, out: &mut Vec<&'a str>| {
-        if !dedup || !out.contains(&n) {
-            out.push(n)
-        }
-    };
+fn declared_in<'a>(s: &'a Stmt, p: &'a Program, annex_b: bool, dedup: bool, out: &mut Names<'a>) {
+    let add = |n: &'a str, out: &mut Names<'a>| if dedup { out.add(n) } else { out.push(n) };
     match &s.kind {
         StmtKind::Var(ds)
         | StmtKind::Lexical(_, ds)
@@ -1858,7 +1843,7 @@ fn declared_in<'a>(s: &'a Stmt, p: &'a Program, annex_b: bool, dedup: bool, out:
             let mut ns = Vec::new();
             pat.names(&mut ns);
             for n in ns {
-                if !dedup || !out.iter().any(|o| *o == &*n) {
+                if !dedup || !out.contains(&&*n) {
                     // (The names live in the tree: find this one's.)
                     if let Some(n) = pattern_name(pat, &n) {
                         out.push(n);
@@ -1922,17 +1907,15 @@ fn loop_lexicals<'a>(p: &'a Program<'_>, f: usize, captured: bool) -> Vec<(&'a S
             | StmtKind::ForOf { .. }
             | StmtKind::While(..)
             | StmtKind::DoWhile(..) => {
-                let mut ns = Vec::new();
+                let mut ns = Names::default();
                 declared_in(s, p, false, true, &mut ns);
                 ns.retain(|n| p.lexicals.contains_key(*n));
                 let hidden = p.functions[f].hidden.iter().filter(|n| p.loop_hidden.get(*n).map(|l| l.0) == Some(s.pos));
                 for n in hidden.map(|n| &**n) {
-                    if !ns.contains(&n) {
-                        ns.push(n);
-                    }
+                    ns.add(n);
                 }
                 if !ns.is_empty() {
-                    out.push((s, ns));
+                    out.push((s, ns.into_vec()));
                 }
             }
             StmtKind::If(_, a, b) => {
@@ -2052,13 +2035,13 @@ impl<'a> LoopBoxes<'a> {
         let mut parts: Vec<Vec<&str>> = Vec::new();
         let mut own: Vec<&str> = names.to_vec();
         for l in &inner {
-            let mut declared = Vec::new();
+            let mut declared = Names::default();
             declared_in(l, p, false, true, &mut declared);
             let mut all = Vec::new();
             loops_in(l, true, &mut all);
             let hidden = |n: &str| p.loop_hidden.get(n).is_some_and(|h| all.iter().any(|l| l.pos == h.1));
-            let part: Vec<&str> = own.iter().copied().filter(|n| declared.contains(n) || hidden(n)).collect();
-            own.retain(|n| !part.contains(n));
+            let (part, rest) = own.into_iter().partition(|n| declared.contains(n) || hidden(n));
+            own = rest;
             parts.push(part);
         }
         let below = if own.is_empty() {
@@ -2922,11 +2905,11 @@ struct Gen<'a> {
     /// The indexes of `closures`, by module function index.
     closure_ids: HashMap<usize, u32>,
     /// Variables in the scope object (see [`generate`]).
-    overflow: &'a [&'a str],
+    overflow: &'a Names<'a>,
     /// Every function's.
-    overflows: &'a [Vec<&'a str>],
+    overflows: &'a [Names<'a>],
     /// Every function's variables in boxes (see [`boxed_lexicals`]).
-    boxed: &'a [Vec<&'a str>],
+    boxed: &'a [Names<'a>],
     /// The function's loops with a scope object (see [`LoopBoxes`]).
     loop_boxes: &'a LoopBoxes<'a>,
     /// The next free temporary.
@@ -3017,9 +3000,9 @@ impl<'a> Gen<'a> {
     fn new(
         p: &'a Program<'a>,
         decls: &'a [Decls<'a>],
-        overflow: &'a [&'a str],
-        overflows: &'a [Vec<&'a str>],
-        boxed: &'a [Vec<&'a str>],
+        overflow: &'a Names<'a>,
+        overflows: &'a [Names<'a>],
+        boxed: &'a [Names<'a>],
         loop_boxes: &'a LoopBoxes<'a>,
         scopes: &'a Scopes<'a>,
         names: &'a std::cell::RefCell<HashSet<Name>>,
@@ -3286,7 +3269,7 @@ impl<'a> Gen<'a> {
                     self.scope_var(env, "%newtarget")?;
                 }
             }
-            for &n in self.overflow {
+            for &n in self.overflow.iter() {
                 // A parameter's value is in its register (the last's of
                 // its name: see `Decls`).
                 match self.f.params.iter().rposition(|p| &**p == n) {
@@ -3412,7 +3395,7 @@ impl<'a> Gen<'a> {
             dedup.reverse();
             fns = dedup;
         }
-        let plain_global_decls = if global_decl { declarations_with(self.p, 0, false) } else { Vec::new() };
+        let plain_global_decls = if global_decl { declarations_with(self.p, 0, false) } else { Names::default() };
         if self.index == 0 {
             // Capture per-declaration Annex B skip flags (computed during
             // declaration instantiation before lexical bindings are installed
@@ -3474,7 +3457,7 @@ impl<'a> Gen<'a> {
             // non-function global `var`s, emitted in declaration order AFTER
             // global function bindings.
             if global_decl {
-                for name in &plain_global_decls {
+                for name in plain_global_decls.iter() {
                     if !self.p.lexicals.contains_key(*name) && !global_fn_names.contains(original(name)) {
                         self.global_flag(Op::CreateGlobalVarBinding, name, configurable);
                     }
@@ -4705,14 +4688,13 @@ impl<'a> Gen<'a> {
                     let body = in_body_env(self.p, k, name);
                     let outer = outer_name(depth(self.p, k), body);
                     let env = if body { BODY_ENV } else { ENV };
-                    if let Some(u) = ups.iter().position(|&n| n == outer).or_else(|| ups.iter().position(|&n| n == env))
-                    {
+                    if let Some(u) = ups.position(outer).or_else(|| ups.position(env)) {
                         return Ok(Var::ScopeUpvalue(upvalue(u)));
                     }
                 }
                 // (In its box, the upvalue.)
                 if self.boxed[k].contains(&name)
-                    && let Some(u) = self.scopes.upvalues[self.index].iter().position(|&n| n == name)
+                    && let Some(u) = self.scopes.upvalues[self.index].position(name)
                 {
                     return Ok(Var::ScopeUpvalue(upvalue(u)));
                 }
@@ -4720,7 +4702,7 @@ impl<'a> Gen<'a> {
             }
             f = self.p.functions[k].parent;
         }
-        if let Some(k) = self.scopes.upvalues[self.index].iter().position(|&n| n == name) {
+        if let Some(k) = self.scopes.upvalues[self.index].position(name) {
             let k = upvalue(k);
             if let Some(kind) = bound_kind(self.p, name) {
                 return Ok(if kind & EVAL_BOXED != 0 { Var::BoundBox(k) } else { Var::Bound(k) });
@@ -6848,7 +6830,7 @@ impl<'a> Gen<'a> {
             for (i, b) in bindings.into_iter().enumerate() {
                 let var = self.resolve(b.1, pos)?;
                 if !matches!(var, Var::Global) {
-                    let mut up = carrier.and_then(|f| self.scopes.upvalues[f].iter().position(|&u| u == b.1));
+                    let mut up = carrier.and_then(|f| self.scopes.upvalues[f].position(b.1));
                     // (One in a box: see `boxed_lexicals`.)
                     let mut k = Some(self.index);
                     while let Some(j) = k.filter(|&j| !self.decls[j].contains(&b.1)) {
@@ -6880,7 +6862,7 @@ impl<'a> Gen<'a> {
                             _ => None,
                         };
                         if let Some(env) = env {
-                            up = carrier.and_then(|f| self.scopes.upvalues[f].iter().position(|&u| u == env));
+                            up = carrier.and_then(|f| self.scopes.upvalues[f].position(env));
                             boxed = true;
                         }
                     }

@@ -56,20 +56,35 @@ pub fn parse_with<'a>(
     arena: &'a Arenas<'a>,
     skim: bool,
 ) -> Result<Program<'a>, Error> {
+    parse_tokens(src, toks, arena, skim, None, None)
+}
+
+/// Direct `eval`'s code's shape (see [`parse_source_code_as`]).
+type EvalShape<'e> = (bool, &'e str, bool, bool, bool, bool, bool, bool);
+
+/// [`parse_with`], of direct `eval`'s code or a module's too.
+fn parse_tokens<'a>(
+    src: &Source,
+    toks: &mut [Token],
+    arena: &'a Arenas<'a>,
+    skim: bool,
+    eval: Option<EvalShape>,
+    module: Option<i32>,
+) -> Result<Program<'a>, Error> {
     // A first pass finds each scope's block-scoped declarations; if there
     // are any, a second renames them apart (see `Parser::reference`).
     let lexical = has_lexical(toks);
-    let (first, table) = parse_pass(src, toks, arena, skim && !lexical, true, None, None, None, None)?;
+    let (first, table) = parse_pass(src, toks, arena, skim && !lexical, None, None, eval, module)?;
     if table.trivial() {
         return Ok(first);
     }
-    parse_pass(src, toks, arena, skim, false, Some(table), Some(&first), None, None).map(|(p, _)| p)
+    super::lex::restore_texts(src, toks);
+    parse_pass(src, toks, arena, skim, Some(table), Some(&first), eval, module).map(|(p, _)| p)
 }
 
-/// [`parse_with`] of a script's text `text`, lexed again for a second pass
-/// (the first takes the strings out of its tokens). Its offsets (the
-/// nodes', the functions' text's, an error's) are the text's, as
-/// `codegen::generate` takes them.
+/// [`parse_with`] of a script's text `text`. Its offsets (the nodes', the
+/// functions' text's, an error's) are the text's, as `codegen::generate`
+/// takes them.
 pub fn parse_source<'a>(text: &str, arena: &'a Arenas<'a>, skim: bool) -> Result<Program<'a>, Error> {
     parse_source_as(text, arena, skim, None)
 }
@@ -79,7 +94,7 @@ pub fn parse_source_as<'a>(
     text: &str,
     arena: &'a Arenas<'a>,
     skim: bool,
-    eval: Option<(bool, &str, bool, bool, bool, bool, bool, bool)>,
+    eval: Option<EvalShape>,
 ) -> Result<Program<'a>, Error> {
     parse_source_code_as(&Source::from_text(text), arena, skim, eval)
 }
@@ -114,16 +129,10 @@ pub fn parse_source_code_as<'a>(
     src: &Source,
     arena: &'a Arenas<'a>,
     skim: bool,
-    eval: Option<(bool, &str, bool, bool, bool, bool, bool, bool)>,
+    eval: Option<EvalShape>,
 ) -> Result<Program<'a>, Error> {
     let mut toks = super::lex::lex_source(src, false)?;
-    let lexical = has_lexical(&toks);
-    let (first, table) = parse_pass(src, &mut toks, arena, skim && !lexical, false, None, None, eval, None)?;
-    if table.trivial() {
-        return Ok(first);
-    }
-    let mut toks = super::lex::lex_source(src, false)?;
-    parse_pass(src, &mut toks, arena, skim, false, Some(table), Some(&first), eval, None).map(|(p, _)| p)
+    parse_tokens(src, &mut toks, arena, skim, eval, None)
 }
 
 /// Module source code `src`: a script of one function expression, the module's (see
@@ -132,12 +141,7 @@ pub fn parse_source_code_as<'a>(
 /// `import()`s and `import.meta` name.
 pub fn parse_module_source<'a>(src: &Source, arena: &'a Arenas<'a>, id: i32) -> Result<Program<'a>, Error> {
     let mut toks = super::lex::lex_source(src, true)?;
-    let (first, table) = parse_pass(src, &mut toks, arena, false, false, None, None, None, Some(id))?;
-    if table.trivial() {
-        return Ok(first);
-    }
-    let mut toks = super::lex::lex_source(src, true)?;
-    parse_pass(src, &mut toks, arena, false, false, Some(table), Some(&first), None, Some(id)).map(|(p, _)| p)
+    parse_tokens(src, &mut toks, arena, false, None, Some(id))
 }
 
 /// Whether `toks` has `let`, `const` or `class` (then a first pass parses
@@ -154,10 +158,9 @@ fn parse_pass<'a>(
     toks: &mut [Token],
     arena: &'a Arenas<'a>,
     skim: bool,
-    keep: bool,
     table: Option<Table>,
     prev: Option<&Program<'a>>,
-    eval: Option<(bool, &str, bool, bool, bool, bool, bool, bool)>,
+    eval: Option<EvalShape>,
     module: Option<i32>,
 ) -> Result<(Program<'a>, Table), Error> {
     let first = table.is_none();
@@ -198,7 +201,6 @@ fn parse_pass<'a>(
         param_names: Vec::new(),
         home_uses: 0,
         pending_home: None,
-        keep,
         prev,
         table: table.unwrap_or_default(),
         collect: first,
@@ -530,8 +532,6 @@ struct Parser<'t, 'a, 'p> {
     /// The home object variables for the method about to be parsed (see
     /// `Function::home`).
     pending_home: Option<(Option<Name>, Option<Name>, u8)>,
-    /// Leave string tokens' text (a first pass: another follows).
-    keep: bool,
     /// Scopes' declarations: being collected (the first pass), or the
     /// first pass's.
     table: Table,
@@ -637,12 +637,13 @@ impl<'a> Parser<'_, 'a, '_> {
 
     /// The current token, and on to the next. A string's or a regular
     /// expression's text moves out: no token is read again, but for its
-    /// kind in an error message.
+    /// kind in an error message, or by a second pass, once it has its text
+    /// back (see `lex::restore_texts`).
     fn bump(&mut self) -> Tok {
         self.check_legacy();
         let t = match &mut self.toks[self.i].tok {
-            Tok::Str(s) if !self.keep => Tok::Str(std::mem::take(s)),
-            Tok::RegExp(r) if !self.keep => Tok::RegExp(std::mem::take(r)),
+            Tok::Str(s) => Tok::Str(std::mem::take(s)),
+            Tok::RegExp(r) => Tok::RegExp(std::mem::take(r)),
             t => t.clone(),
         };
         if self.i + 1 < self.toks.len() {

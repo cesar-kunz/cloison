@@ -1455,6 +1455,11 @@ pub struct Vm {
     /// While a realm's builtins are made: how many of `builtin_codes`
     /// it has.
     installing: Option<usize>,
+    /// While a realm's builtins are made, their shapes that one object
+    /// has, which no transition leads to: its next property is added to
+    /// the shape in place, not by a shape each.
+    // gc: shapes of the objects being made
+    own_builtin_shapes: crate::jit::HashSet<usize>,
     /// Codes found dead, freed once the sweep that frees their closures
     /// (which `heap::cell_size` reads them for) is done.
     // gc: pruned collect_from
@@ -2370,6 +2375,7 @@ impl Vm {
             code_set: Default::default(),
             builtin_codes: Vec::new(),
             installing: None,
+            own_builtin_shapes: Default::default(),
             condemned: Vec::new(),
             jit_caches: Default::default(),
             global: std::ptr::null_mut(),
@@ -2801,6 +2807,7 @@ impl Vm {
         }
         crate::builtins::install(vm);
         vm.installing = None;
+        vm.own_builtin_shapes = Default::default();
         // Activate exotic / resolve flags on a host global after standard
         // intrinsics have been installed so bootstrapping does not trigger
         // resolve or define traps.
@@ -3857,15 +3864,7 @@ impl Vm {
         {
             return t;
         }
-        if name == self.a_sym_to_primitive {
-            self.to_primitive_defined = true;
-        }
-        if name == self.a_sym_has_instance {
-            self.has_instance_defined = true;
-        }
-        if name == self.a_length && s.class == Class::TypedArray {
-            self.typed_length_unusual();
-        }
+        self.note_property(s, name);
         // A dictionary shape gets the property in place.
         if s.dictionary {
             let cell = self.dictionary_cell();
@@ -3878,7 +3877,20 @@ impl Vm {
         let cell = self.new_field_cell();
         let slots = s.slots.with(name, attrs, cell);
         self.unique_left(s);
-        let t = self.add_shape(Shape {
+        let t = self.add_shape(Self::successor(s, slots));
+        if !s.unique {
+            self.shape_left_stable(s);
+            if !s.fixed {
+                self.add_transition(s, name, attrs, t);
+            }
+        }
+        t
+    }
+
+    /// The shape an object of shape `s` moves to with one property more,
+    /// `slots` those of `s` and that one's.
+    fn successor(s: &Shape, slots: Slots) -> Shape {
+        Shape {
             class: s.class,
             proto: s.proto,
             capacity: Cell::new(s.capacity.get()),
@@ -3908,13 +3920,57 @@ impl Vm {
                 !p.is_null() && p.live().from_delete
             },
             exotic: Cell::new(s.exotic.get()),
-        });
-        if !s.unique {
-            self.shape_left_stable(s);
-            if !s.fixed {
-                self.add_transition(s, name, attrs, t);
-            }
         }
+    }
+
+    /// An object of shape `s` gets property `name`: what the VM assumes of
+    /// objects without it.
+    #[inline(always)]
+    fn note_property(&mut self, s: &Shape, name: Atom) {
+        if name == self.a_sym_to_primitive {
+            self.to_primitive_defined = true;
+        }
+        if name == self.a_sym_has_instance {
+            self.has_instance_defined = true;
+        }
+        if name == self.a_length && s.class == Class::TypedArray {
+            self.typed_length_unusual();
+        }
+    }
+
+    /// The shape of builtin `o`, being made, with property `name` too
+    /// (see [`Vm::add_property_with`]): its own, changed in place (see
+    /// [`Vm::own_builtin_shapes`]). An object's first property makes the
+    /// shared transition (the constructors' `prototype` is often their
+    /// only one), its second a shape of its own.
+    fn builtin_shape(&mut self, o: Obj, name: Atom, attrs: u8) -> *const Shape {
+        let shape = o.shape();
+        let s = shape.live();
+        if self.own_builtin_shapes.contains(&(shape as usize)) {
+            self.note_property(s, name);
+            let cell = self.new_field_cell();
+            let slots = s.slots.with(name, attrs, cell);
+            // SAFETY: a builtin's own shape, and no reference into its
+            // slots is used past here.
+            unsafe { s.slots.set(slots) };
+            // (A lookup cached since may have found no such property.)
+            self.proto_epoch = self.proto_epoch.wrapping_add(1);
+            return shape;
+        }
+        if s.keys().is_empty() || s.unique || s.fixed || s.dictionary {
+            let t = self.transition_with(shape, name, attrs);
+            // (A unique shape's successor is a new one, `o`'s alone.)
+            if s.unique && !s.dictionary {
+                self.own_builtin_shapes.insert(t as usize);
+            }
+            return t;
+        }
+        self.note_property(s, name);
+        let cell = self.new_field_cell();
+        let slots = s.slots.with(name, attrs, cell);
+        self.shape_extended_apart(s);
+        let t = self.add_shape(Self::successor(s, slots));
+        self.own_builtin_shapes.insert(t as usize);
         t
     }
 
@@ -4238,7 +4294,11 @@ impl Vm {
 
     /// `add_property` with attributes `attrs`.
     pub(crate) fn add_property_with(&mut self, o: Obj, name: Atom, value: Value, attrs: u8) -> u32 {
-        let new = self.transition_with(o.shape(), name, attrs);
+        let new = if self.installing.is_some() {
+            self.builtin_shape(o, name, attrs)
+        } else {
+            self.transition_with(o.shape(), name, attrs)
+        };
         self.add_property_shaped(o, new, value)
     }
 
@@ -9830,6 +9890,12 @@ impl Vm {
     /// through one new shape (no transition leads to it; startup made one
     /// shape per builtin, and copied its keys each time).
     pub(crate) fn add_properties(&mut self, o: Obj, names: &[Atom], values: &[Value], attrs: u8) {
+        if self.installing.is_some() {
+            for (&name, &v) in names.iter().zip(values) {
+                self.add_property_with(o, name, v, attrs);
+            }
+            return;
+        }
         self.leave_dictionary(o);
         unsafe {
             let s = o.shape().live();

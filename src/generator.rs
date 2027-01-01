@@ -15,7 +15,7 @@
 
 use crate::brand::{Args, Fresh, Scope};
 use crate::interp::{native_stack_low, write_frame_header};
-use crate::object::{Class, DONT_DELETE, DONT_ENUM, Obj, object_value};
+use crate::object::{Class, DONT_DELETE, DONT_ENUM, Obj, READ_ONLY, object_value};
 use crate::raw::{Live, ObjectPtr};
 use crate::value::Value;
 use crate::vm::{Code, Error, Result, Vm};
@@ -669,11 +669,7 @@ pub(crate) fn install(vm: &mut Vm) {
             ("throw", async_generator_throw, 1),
         ],
     );
-    let u: Vec<u16> = "AsyncGenerator".encode_utf16().collect();
-    let s = vm.string_constant(&u);
-    let a = vm.a_sym_to_string_tag;
-    let d = crate::props::Desc::data(s, false, false, true);
-    let _ = vm.define_own_property(agp.obj(), crate::vm::Key::Name(a), &d);
+    crate::symbol::to_string_tag(vm, agp.obj(), "AsyncGenerator");
     vm.define_natives(
         gp.obj(),
         &[
@@ -682,11 +678,8 @@ pub(crate) fn install(vm: &mut Vm) {
             ("throw", generator_throw, 1),
         ],
     );
-    let u: Vec<u16> = "Generator".encode_utf16().collect();
-    let s = vm.string_constant(&u);
     let a = vm.a_sym_to_string_tag;
-    let d = crate::props::Desc::data(s, false, false, true);
-    let _ = vm.define_own_property(gp.obj(), crate::vm::Key::Name(a), &d);
+    crate::symbol::to_string_tag(vm, gp.obj(), "Generator");
 
     // `%GeneratorFunction%` and `%AsyncFunction%`: constructors (not
     // globals) inheriting `Function`, their prototypes `Function.
@@ -709,20 +702,19 @@ pub(crate) fn install(vm: &mut Vm) {
         let c = vm.native_function(name, ctor, 1, crate::jit::Ty::Any, true);
         vm.symbol_roots.push(c);
         vm.set_prototype_of(c, function);
-        let d = crate::props::Desc::data(object_value(proto.obj().ptr()), false, false, false);
-        let _ = vm.define_own_property(c, crate::vm::Key::Name(a_p), &d);
-        let d = crate::props::Desc::data(object_value(c.ptr()), false, false, true);
-        let _ = vm.define_own_property(proto.obj(), crate::vm::Key::Name(a_c), &d);
+        vm.define_builtin(c, a_p, object_value(proto.obj().ptr()), READ_ONLY | DONT_ENUM | DONT_DELETE);
+        vm.define_builtin(proto.obj(), a_c, object_value(c.ptr()), READ_ONLY | DONT_ENUM);
         if generator {
-            let d = crate::props::Desc::data(object_value(instances), false, false, true);
-            let _ = vm.define_own_property(proto.obj(), crate::vm::Key::Name(a_p), &d);
-            let d = crate::props::Desc::data(object_value(proto.obj().ptr()), false, false, true);
-            let _ = vm.define_own_property(unsafe { Obj::from_ptr(instances) }, crate::vm::Key::Name(a_c), &d);
+            vm.define_builtin(proto.obj(), a_p, object_value(instances), READ_ONLY | DONT_ENUM);
+            vm.define_builtin(
+                unsafe { Obj::from_ptr(instances) },
+                a_c,
+                object_value(proto.obj().ptr()),
+                READ_ONLY | DONT_ENUM,
+            );
         }
-        let u: Vec<u16> = name.encode_utf16().collect();
-        let s = vm.string_constant(&u);
-        let d = crate::props::Desc::data(s, false, false, true);
-        let _ = vm.define_own_property(proto.obj(), crate::vm::Key::Name(a), &d);
+        let s = vm.builtin_string(name);
+        vm.define_builtin(proto.obj(), a, s, READ_ONLY | DONT_ENUM);
         // (The same capacity as `function_shape`'s: upvalues where
         // compiled code reads them.)
         let root = vm.root_shape(

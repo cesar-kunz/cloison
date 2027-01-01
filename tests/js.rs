@@ -13666,3 +13666,22 @@ mod host_module_loader {
         assert_eq!(run_module(&dir, "main.mjs"), Ok("3".into()));
     }
 }
+
+/// The builtins' shapes, grown in place while the realm is made, are left
+/// for the first full collection to sweep, however few shapes the program
+/// made: a shape only a dead object had goes, and its prototype with it.
+#[test]
+fn a_dead_objects_prototype_is_freed_in_a_program_of_few_shapes() {
+    let mut vm = cloison::vm::Vm::new();
+    let mut run = |src: &str| {
+        let r = vm.run(&cloison::js::compile(src).unwrap()).map_err(|e| e.to_string()).unwrap();
+        cloison::vm::display(r, &vm)
+    };
+    run("function make() { var p = { big: 1 }; var o = { __proto__: p, x: 1 }; o.y = 1; return new WeakRef(p); }
+         var ref = make();
+         (function () { for (var i = 0; i < 5; i++) { var q = {}; Object.create(q).z = 1; } })();");
+    for _ in 0..3 {
+        run("$262.gc();");
+    }
+    assert_eq!(run("ref.deref() === undefined"), "true");
+}

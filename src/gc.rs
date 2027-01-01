@@ -61,7 +61,9 @@ const GROWTH: usize = 50;
 /// A full marking collects shapes (`Vm::sweep_shapes`) once this many have
 /// been made since the last that did, and an eighth of the shapes there
 /// are: marking them costs every object traced a check (Splay, which makes
-/// few, spent 1.5% of its cycles on it in every marking).
+/// few, spent 1.5% of its cycles on it in every marking). The first one
+/// after a realm is made does too: a prototype a script dropped early is
+/// kept by its objects' shape until then.
 const SHAPE_SWEEP_MIN: usize = 256;
 /// A full collection also runs once the shapes made since the last that
 /// collected them are as many as the shapes it left, and at least this
@@ -2778,7 +2780,9 @@ impl Vm {
             // Compiled code may give an object a shape a cache holds now,
             // and the cache drop it before the final pause: they are live.
             let made = self.shapes_made();
-            self.heap.gc.shape_cycle = made >= (self.shape_count() / 8).max(SHAPE_SWEEP_MIN) || self.shapes_full();
+            self.heap.gc.shape_cycle = made >= (self.shape_count() / 8).max(SHAPE_SWEEP_MIN)
+                || self.builtins.shapes_unswept
+                || self.shapes_full();
             if kind == Collection::Start && self.heap.gc.shape_cycle {
                 self.mark_cached_shapes();
             }

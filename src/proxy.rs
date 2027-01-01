@@ -34,7 +34,7 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.define_native(c, "revocable", proxy_revocable, 2, any, false);
     // (A proxy's call runs in its caller's realm: see `realm`.)
     vm.proxy_codes = [(trampoline as NativeFn, false), (trampoline, true), (revoke, false)]
-        .map(|(f, constructs)| vm.native_code_with("", f, 0, any, constructs, false, None, None, crate::realm::NONE));
+        .map(|(f, constructs)| vm.builtin_code("", "", f, 0, any, constructs, crate::realm::NONE));
 }
 
 /// Whether `o` is a proxy.

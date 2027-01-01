@@ -4338,6 +4338,16 @@ impl Vm {
         }
     }
 
+    /// An object of shape `s` moves to one made from it, with more
+    /// properties, that no transition of `s` leads to: `s` is no longer
+    /// stable, now or later, as its transitions don't tell (an object known
+    /// to have at least `s` may have those properties: see
+    /// `Shape::is_stable`).
+    pub(crate) fn shape_extended_apart(&mut self, s: &Shape) {
+        self.shape_left_stable(s);
+        self.prototype_made_from(s);
+    }
+
     /// An object of shape `s` moves to one without some of its slots (or
     /// another prototype): `s` and the shapes it was made from are no longer
     /// stable, now or later, and compiled code that took an object of at
@@ -9798,7 +9808,7 @@ impl Vm {
             for _ in names {
                 fields.push(self.new_field_cell());
             }
-            self.shape_left_stable(s);
+            self.shape_extended_apart(s);
             let new = self.add_shape(Shape {
                 class: s.class,
                 proto: s.proto,

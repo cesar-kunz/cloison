@@ -932,6 +932,8 @@ pub(crate) struct Shape {
     /// object typed as having at least this shape (`Ty::Ext`) may be a
     /// prototype, whose slots compiled code may fold, so stores to one go
     /// through the runtime (`Vm::store_field`), which drops that code.
+    /// Set too where an object left this shape for one that no transition
+    /// leads to (`Vm::shape_extended_apart`), for `Shape::is_stable`.
     pub(crate) proto_lineage: Cell<bool>,
     /// Compiled code stores to an object typed as having at least this
     /// shape straight into its slot, as no prototype has it

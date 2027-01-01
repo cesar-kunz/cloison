@@ -1614,9 +1614,13 @@ impl Slots {
     }
 }
 
-/// The [`Slots`] of a shape: read as they are, and a dictionary shape's
-/// ([`Shape::dictionary`]) changed in place, through the shape's shared
-/// references as its `Cell`s are.
+/// The [`Slots`] of a shape: read as they are, and changed in place in the
+/// two shapes of a single object that may be, through the shape's shared
+/// references as its `Cell`s are:
+///
+/// - a dictionary shape's ([`Shape::dictionary`]), at any time;
+/// - that of a builtin being made (`Vm::builtin_shape`), before any
+///   cache or compiled code has seen it.
 ///
 /// Only the thread of the VM does, which only it reads them on: the marker
 /// reads a shape's `mark`, `proto` and `parent` (`gc::mark_object_shape`).
@@ -1628,8 +1632,8 @@ impl ShapeSlots {
     /// Put `slots` in their place.
     ///
     /// # Safety
-    /// They must be a dictionary shape's, and nothing hold a reference into
-    /// them.
+    /// They must be one of the two shapes' above, and nothing hold a
+    /// reference into them.
     pub(crate) unsafe fn set(&self, slots: Slots) {
         unsafe { *self.0.get() = slots };
     }

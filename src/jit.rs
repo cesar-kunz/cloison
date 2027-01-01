@@ -16752,7 +16752,7 @@ impl Lowering<'_> {
                     let g = self.loaded_value(frame, i.reg2);
                     let is_apply = apply.is_some_and(|v| {
                         crate::builtins::is_class(v, crate::object::Class::Native)
-                            && unsafe { Obj::of(v).code() == (*vm).function_apply }
+                            && unsafe { v == crate::object::object_value((*vm).function_apply_fn) }
                     });
                     let (a, n) = f.args;
                     let w = base + f.code.live().nregs as usize;
@@ -17455,7 +17455,12 @@ impl Lowering<'_> {
                 && matches!(i.op, Op::Call | Op::CallUndefined)
                 && !i.forward
                 && !i.superc
-                && unsafe { site.cached != (*vm).function_call && site.cached != (*vm).function_apply };
+                && unsafe {
+                    // (By code: another realm's `call` too.)
+                    ![(*vm).function_call_fn, (*vm).function_apply_fn]
+                        .iter()
+                        .any(|&f| Obj::from_ptr(f).code() == site.cached)
+                };
             return false;
         }
         let callee = unsafe { Obj::from_ptr(fo) }.code();
@@ -21703,7 +21708,7 @@ fn leaf_native(f: *mut crate::object::Object, realm: u32) -> bool {
         return false;
     }
     let code = o.code().live();
-    code.leaf && code.native.is_some() && code.realm == realm
+    code.leaf && code.native.is_some() && crate::realm::of_function(o) == realm
 }
 
 /// Leaf native `f` (a function object `leaf_native` took) called with `x`
@@ -21744,7 +21749,7 @@ fn leaf_this_native(f: *mut crate::object::Object, realm: u32) -> bool {
         return false;
     }
     let code = o.code().live();
-    code.leaf_this != 0 && code.native.is_some() && code.realm == realm
+    code.leaf_this != 0 && code.native.is_some() && crate::realm::of_function(o) == realm
 }
 
 /// Whether native function object `f` (a `leaf_native`'s) is `native`'s.
@@ -21815,7 +21820,10 @@ fn alloc_this_native(f: *mut crate::object::Object, realm: u32, argc: i32) -> bo
     }
     let code = o.code().live();
     let kind = code.alloc_this;
-    kind != 0 && (argc == 1 || kind != crate::vm::ALLOC_THIS_ARG) && code.native.is_some() && code.realm == realm
+    kind != 0
+        && (argc == 1 || kind != crate::vm::ALLOC_THIS_ARG)
+        && code.native.is_some()
+        && crate::realm::of_function(o) == realm
 }
 
 /// Native `vm.callee` (stored there by `call_alloc_this` stencils, its

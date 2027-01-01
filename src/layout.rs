@@ -326,8 +326,8 @@ pub const HEADER_WORDS: usize = HEADER_BYTES / 8;
 /// Words between an object's header and its in-object slots, by class:
 /// none for plain objects and arrays (most objects), else `code` (see
 /// [`Class`]), and an `aux` word too for buffers, views, collection
-/// iterators, BigInts (`object::Object::aux`) and the host's objects
-/// (`object::Object::host_slots`). Indexed by the class's byte.
+/// iterators, BigInts, native functions (`object::Object::aux`) and the
+/// host's objects (`object::Object::host_slots`). Indexed by the class's byte.
 pub const EXTRA_WORDS: [u8; 32] = {
     let mut t = [1u8; 32];
     t[Class::Plain as usize] = 0;
@@ -339,6 +339,7 @@ pub const EXTRA_WORDS: [u8; 32] = {
     t[Class::CollectionIterator as usize] = 2;
     t[Class::BigInt as usize] = 2;
     t[Class::Host as usize] = 2;
+    t[Class::Native as usize] = 2;
     t
 };
 const _: () = assert!((Class::Host as usize) < 32);

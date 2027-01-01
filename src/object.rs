@@ -8,7 +8,7 @@
 //! 16  props       *mut Value       out-of-line slots beyond the inline ones
 //! 24  elems       *mut Value       indexed elements (arrays, mostly)
 //! 32  code        *const Code      not in plain objects and arrays
-//! 40  aux u32                      in buffers, views, a few more
+//! 40  aux u32                      in buffers, views, natives, a few more
 //! 32, 40 or 48  inline slots …
 //! ```
 //!
@@ -451,7 +451,7 @@ impl Object {
     /// The `aux` word of a class with one (`layout::extra_words` 2), after
     /// `code`: a buffer's maximum byte length, a view's length (or
     /// `typed::TRACKING`), a collection iterator's `IterMode` and stride, a
-    /// BigInt's sign.
+    /// BigInt's sign, a native function's realm (`realm::init_native`).
     ///
     /// # Safety
     /// `this` must be an object of such a class.

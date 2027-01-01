@@ -4,9 +4,10 @@
 //! object, the builtins' prototypes, the shapes made from them, …), which
 //! the runtime and the interpreter read as they always do. Every other
 //! realm's are kept in a [`Realm`], and a call of a function made in
-//! another realm (its `Code::realm`) swaps them in for the call and back
-//! after: so what a function makes, throws or looks up is its own
-//! realm's.
+//! another realm (its `Code::realm`, or a builtin's object's, its code
+//! being every realm's: see [`of_function`]) swaps them in for the call
+//! and back after: so what a function makes, throws or looks up is its
+//! own realm's.
 //!
 //! Until a second realm is made (`$262.createRealm`, a `ShadowRealm`)
 //! every such comparison holds, the only realm being the current one.
@@ -32,6 +33,43 @@ use crate::vm::{Code, Error, Result, Vm};
 
 /// The realm of code that runs in its caller's (a proxy's trampoline).
 pub(crate) const NONE: u32 = u32::MAX;
+
+/// The realm of a native's code that every realm's function object of it
+/// has (`Vm::native_code`): no realm's number, so that a comparison of a
+/// code's realm made where the object's ([`of_function`]) should be takes
+/// the function for another realm's, which is slow and never wrong.
+pub(crate) const SHARED: u32 = u32::MAX - 1;
+
+/// Function object `o`'s realm: its code's, or where the code is every
+/// realm's its own. [`NONE`] for one that runs in its caller's.
+#[inline(always)]
+pub(crate) fn of_function(o: Obj) -> u32 {
+    let r = o.code().live().realm;
+    if r == SHARED { native_realm(o) } else { r }
+}
+
+/// The realm native function object `o` was given.
+#[inline(always)]
+fn native_realm(o: Obj) -> u32 {
+    debug_assert!(o.class() == Class::Native);
+    // SAFETY: a native function's cell has the word (`layout::EXTRA_WORDS`).
+    let w = unsafe { *Object::aux(o.ptr()) };
+    debug_assert!(w != 0, "a native function with no realm");
+    w.wrapping_sub(1)
+}
+
+/// Give native function object `o`, just made, code `code` and realm
+/// `realm` (kept plus one: 0 is an object not given any).
+///
+/// # Safety
+/// `o` must be a new `Class::Native` object, its code not set yet.
+#[inline(always)]
+pub(crate) unsafe fn init_native(o: *mut Object, code: *const Code, realm: u32) {
+    unsafe {
+        *Object::aux(o) = realm.wrapping_add(1);
+        (*o).code.init(code);
+    }
+}
 
 /// A realm field: what it roots, and how it pairs with another realm's
 /// (for [`counterpart`]).
@@ -239,7 +277,6 @@ macro_rules! realm_fields {
 
 const NULL: *mut Object = std::ptr::null_mut();
 const NO_SHAPE: *const Shape = std::ptr::null();
-const NO_CODE: *const Code = std::ptr::null();
 
 realm_fields! {
     global: *mut Object = NULL => global;
@@ -262,6 +299,7 @@ realm_fields! {
     has_instance_fn: *mut Object = NULL => has_instance_fn;
     shared_atomics: *mut Object = NULL => shared_atomics;
     function_call_fn: *mut Object = NULL => function_call_fn;
+    function_apply_fn: *mut Object = NULL => function_apply_fn;
     array_push_fn: *mut Object = NULL => array_push_fn;
     typed_array_prototype: *mut Object = NULL => typed_array_prototype;
     array_pop_fn: *mut Object = NULL => array_pop_fn;
@@ -316,8 +354,6 @@ realm_fields! {
     regexp_species_getter: Value = Value::UNDEFINED => regexp_species_getter;
     regexp_shapes: (*const Shape, *const Shape) = (NO_SHAPE, NO_SHAPE) => regexp_shapes;
     match_shapes: Vec<MatchShape> = Vec::new() => match_shapes;
-    function_call: *const Code = NO_CODE => function_call;
-    function_apply: *const Code = NO_CODE => function_apply;
     declared: crate::jit::HashSet<Atom> = Default::default() => declared;
     lexical_declared: crate::jit::HashSet<Atom> = Default::default() => lexical_declared;
     script_declared: crate::jit::HashSet<Atom> = Default::default() => script_declared;
@@ -467,7 +503,7 @@ pub(crate) fn function_realm(vm: &mut Vm, f: Value) -> Result<u32> {
                 } else if let Some(t) = vm.bound_target(f) {
                     f = t;
                 } else {
-                    let r = o.code().live().realm;
+                    let r = of_function(o);
                     return Ok(if r == NONE { vm.realm } else { r });
                 }
             }

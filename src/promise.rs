@@ -471,7 +471,7 @@ pub(crate) fn native_closure(vm: &mut Vm, template: Obj, data: &[Value]) -> Valu
     let o = vm.heap.alloc_object(full.live());
     unsafe {
         crate::object::set_shape(o, bare);
-        (*o).code.init(template.code());
+        crate::realm::init_native(o, template.code(), crate::realm::of_function(template));
         for (i, &v) in data.iter().enumerate() {
             set_slot(Obj::from_ptr(o), i, v);
         }

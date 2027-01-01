@@ -6996,7 +6996,10 @@ impl Vm {
                 }
                 Some(slot) => {
                     self.store_field(g, slot, value);
-                    if !self.may_cache_store(g, slot) {
+                    // (A prototype's stay on this path, as in
+                    // `set_named_miss`: compiled code may hold the slot's
+                    // value for a load through an object made from it.)
+                    if g.flags() & PROTOTYPE != 0 || !self.may_cache_store(g, slot) {
                         return Ok(());
                     }
                     *ic = Ic {

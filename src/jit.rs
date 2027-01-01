@@ -7348,20 +7348,29 @@ fn select_cached(insn: &Insn, i: usize, st: &TypeState, spec: &Spec) -> Sel {
                 shape.lookup(fb.name(insn)).filter(|&k| shape.attrs()[k as usize] & crate::object::ACCESSOR == 0)
             {
                 // A store to a read-only property does nothing: left to
-                // the interpreter. One to a prototype's (a unique shape's)
-                // must bump the epoch, and one to a function's constant
-                // field may have to make it mutable (see `Vm::store_field`):
-                // through the runtime, which leaves where an epoch moves
-                // (Box2D stored the `NaN` a function's field held at every
-                // call, and exited there). (The global object isn't a
-                // register's.) Other objects' fields stores make mutable, as
-                // caching them does.
+                // the interpreter. One to a prototype's must bump the
+                // epoch, and one to a constant field of a function's or
+                // of the global object (a shape of its own) may have to
+                // make it mutable (see `Vm::store_field`): through the
+                // runtime, which leaves where an epoch moves (Box2D stored
+                // the `NaN` a function's field held at every call, and
+                // exited there). Other objects' fields stores make mutable,
+                // as caching them does.
+                // (An object's own shape, `unique`, is a prototype's if so
+                // marked, `own`; another's, a class's say, goes when its
+                // object becomes one (`Vm::make_prototype`), like any shape
+                // an object has exactly.)
                 let cell = shape.field_cell(slot);
-                let function = shape.class == crate::object::Class::Function;
+                let own = shape.unique
+                    && (shape.proto_lineage.get()
+                        || shape.dictionary
+                        || shape.exotic.get() != 0
+                        || !matches!(shape.class, crate::object::Class::Plain | crate::object::Class::Function));
+                let folds = shape.unique || shape.class == crate::object::Class::Function;
                 if !load && shape.attrs()[slot as usize] & crate::object::READ_ONLY != 0 {
                     return bail(out);
                 }
-                if !load && (shape.unique || function && cell.is_constant() || !ext_store_ok(reg, shape)) {
+                if !load && (own || folds && cell.is_constant() || !ext_store_ok(reg, shape)) {
                     return named_rt_store(out, reg, st.acc, fb.name(insn));
                 }
                 if !load && cell.is_constant() {

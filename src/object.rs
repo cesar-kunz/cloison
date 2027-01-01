@@ -931,9 +931,12 @@ pub(crate) struct Shape {
     /// (`Vm::make_prototype`), with a copy of its shape of its own: an
     /// object typed as having at least this shape (`Ty::Ext`) may be a
     /// prototype, whose slots compiled code may fold, so stores to one go
-    /// through the runtime (`Vm::store_field`), which drops that code.
-    /// Set too where an object left this shape for one that no transition
-    /// leads to (`Vm::shape_extended_apart`), for `Shape::is_stable`.
+    /// through the runtime (`Vm::store_field`), which drops that code. Set
+    /// too where an object left this shape for one that no transition
+    /// leads to (`Vm::shape_extended_apart`), for [`Shape::is_stable`]; and
+    /// on every shape a prototype is given ([`set_shape`]), which tells it
+    /// from another object's own (`unique`: a class, whose `prototype` is
+    /// read-only).
     pub(crate) proto_lineage: Cell<bool>,
     /// Compiled code stores to an object typed as having at least this
     /// shape straight into its slot, as no prototype has it
@@ -1289,6 +1292,9 @@ fn prototype_moves(old: *const Shape, new: *const Shape) {
     // would take inline caches' and compiled code's transitions, which
     // skip the prototype epoch, and carry the mark to other objects.)
     debug_assert!(new.unique, "a prototype given a shared shape");
+    // (Compiled code may fold its slots: no store of its goes straight to
+    // an object of this shape, see `Shape::proto_lineage`.)
+    new.proto_lineage.set(true);
     // (The latest mark: an earlier epoch's is void.)
     let (o, n) = (old.proto_relied.get(), new.proto_relied.get());
     if o != 0 && (n == 0 || (o.wrapping_sub(n) as i32) > 0) {

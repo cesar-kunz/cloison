@@ -1288,7 +1288,13 @@ extern "C" fn cloison_rt_mod(a: Value, b: Value) -> u64 {
 }
 
 fn rt_mod(a: Value, b: Value) -> u64 {
-    let f = || Value::number(crate::interp::to_number(a) % crate::interp::to_number(b)).to_bits();
+    if let (Some(n), Some(d)) = (a.as_number(), b.as_number()) {
+        return crate::interp::remainder(n, d).to_bits();
+    }
+    let f = || {
+        let n = crate::interp::to_number(a);
+        crate::interp::remainder(n, crate::interp::to_number(b)).to_bits()
+    };
     if a.is_cell() || b.is_cell() { converting(f) } else { f() }
 }
 

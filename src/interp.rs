@@ -1743,14 +1743,20 @@ handlers! {
     // generic forms: the `…Smi` ones take a constant).
     fn op_mod(pc, acc, regs, tag) {
         let (a, b) = (*reg(pc, 1, regs), acc);
-        let r = if tag.both_int32(a, b) && b.as_i32_unchecked() > 0 && a.as_i32_unchecked() >= 0 {
-            Value::from_i32(a.as_i32_unchecked() % b.as_i32_unchecked())
-        } else if a.is_cell() || b.is_cell() {
+        if tag.both_int32(a, b) && b.as_i32_unchecked() > 0 && a.as_i32_unchecked() >= 0 {
+            next!(any, Op::Mod.size(), Value::from_i32(a.as_i32_unchecked() % b.as_i32_unchecked()))
+        }
+        tail!(slow_mod, acc)
+    }
+
+    #[inline(never)]
+    fn slow_mod(pc, acc, regs, tag) {
+        let a = *reg(pc, 1, regs);
+        if a.is_cell() || acc.is_cell() {
             tail!(slow_numeric, acc)
-        } else {
-            Value::from_f64_arith(to_number(a) % to_number(b))
-        };
-        next!(any, Op::Mod.size(), r)
+        }
+        let (n, d) = (to_number(a), to_number(acc));
+        next!(any, Op::Mod.size(), whole_remainder(n, d).unwrap_or_else(|| Value::from_f64_arith(n % d)))
     }
 
     fn op_bit_and(pc, acc, regs, tag) {
@@ -2388,12 +2394,16 @@ handlers! {
     #[cold]
     #[inline(never)]
     fn slow_mod_smi(pc, acc, regs, tag) {
-        let d = imm32(pc, 1) as f64;
-        let r = match acc.as_number() {
-            Some(a) => Value::number(a % d),
-            None => Value::number(conv_if!((acc), to_number(acc)) % d),
-        };
-        next!(any, Op::ModSmi.size(), r)
+        if acc.is_cell() {
+            tail!(convert_mod_smi, acc)
+        }
+        next!(any, Op::ModSmi.size(), remainder(to_number(acc), imm32(pc, 1) as f64))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn convert_mod_smi(pc, acc, regs, tag) {
+        next!(any, Op::ModSmi.size(), remainder(conv!(to_number(acc)), imm32(pc, 1) as f64))
     }
 
     #[cold]
@@ -3084,7 +3094,7 @@ pub(crate) fn generic_bitwise(op: Op, a: Value, b: Value) -> Value {
     let (x, y) = (p.to_number(), q.to_number());
     let (l, n) = (to_int32(x), to_int32(y));
     match op {
-        Op::Mod => Value::from_f64_arith(x % y),
+        Op::Mod => remainder(x, y),
         Op::BitAnd => Value::from_i32(l & n),
         Op::BitOr => Value::from_i32(l | n),
         Op::BitXor => Value::from_i32(l ^ n),
@@ -4400,6 +4410,41 @@ pub(crate) fn to_boolean(v: Value) -> bool {
         Class::Native => !crate::props::native_is_html_dda(o),
         _ => true,
     }
+}
+
+/// `n % d` (ECMA-262 6.1.6.1.6, Number::remainder) where both are whole and
+/// below 2^53 in magnitude: an integer remainder, exact as Rust's `%` is
+/// (C's `fmod`, a call), an int32 where it is one. `None` for the others,
+/// and a zero divisor: `%`'s.
+#[inline(always)]
+pub(crate) fn whole_remainder(n: f64, d: f64) -> Option<Value> {
+    let whole = |x: f64| {
+        // (False for NaN.)
+        if x.abs() < 9007199254740992.0 {
+            // SAFETY: in range, and not NaN.
+            let i = unsafe { x.to_int_unchecked::<i64>() };
+            (i as f64 == x).then_some(i)
+        } else {
+            None
+        }
+    };
+    let (a, b) = (whole(n)?, whole(d)?);
+    if b == 0 {
+        return None;
+    }
+    let r = a.wrapping_rem(b);
+    // (A zero has the dividend's sign.)
+    if r == 0 && n.is_sign_negative() {
+        return Some(Value::from_f64(-0.0));
+    }
+    let i = r as i32;
+    Some(if i as i64 == r { Value::from_i32(i) } else { Value::from_f64_arith(r as f64) })
+}
+
+/// `n % d` of any two numbers, an int32 where it is one.
+#[inline]
+pub(crate) fn remainder(n: f64, d: f64) -> Value {
+    whole_remainder(n, d).unwrap_or_else(|| Value::number(n % d))
 }
 
 /// ECMAScript ToInt32 of a number.
@@ -7007,6 +7052,46 @@ unsafe fn dispatch_at(pc: *const u8, acc: Value, regs: *mut Value) -> Value {
 #[cfg(test)]
 mod tests {
     use crate::value::Value;
+
+    /// `remainder` gives `fmod`'s result to the bit, its zeros' signs too,
+    /// for every pair of the edges (zeros, infinities, NaN, subnormals, the
+    /// ends of int32, 2^53 and 2^63 and their neighbors) and of many random
+    /// numbers, whole and not, of every magnitude.
+    #[test]
+    fn remainder_is_fmods() {
+        let same = |n: f64, d: f64| {
+            let (v, want) = (super::remainder(n, d), std::hint::black_box(n) % std::hint::black_box(d));
+            let r = v.to_number();
+            assert!(v == Value::number(want), "{n:?} % {d:?}: {v:?} isn't normal");
+            assert!(r.to_bits() == want.to_bits() || r.is_nan() && want.is_nan(), "{n:?} % {d:?}: {r:?}, not {want:?}");
+        };
+        let mut edges = vec![0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 7.0, 1e6, 1e21, 1e300, f64::MIN_POSITIVE, f64::MAX];
+        edges.extend([f64::INFINITY, f64::NAN, f64::from_bits(1), f64::from_bits(0xF_FFFF_FFFF_FFFF)]);
+        for e in [31, 32, 52, 53, 54, 62, 63, 64] {
+            let p = 2f64.powi(e);
+            edges.extend([p.next_down(), p - 1.0, p, p + 1.0, p.next_up()]);
+        }
+        edges.extend(edges.clone().iter().map(|d| -d));
+        for &n in &edges {
+            for &d in &edges {
+                same(n, d);
+            }
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..1_000_000 {
+            let (a, b, k) = (next(), next(), next());
+            let whole = |v: u64, k: u64| (v as i64 >> (k & 63)) as f64;
+            same(whole(a, k), whole(b, k >> 6));
+            same(whole(a, k) / 8.0, whole(b, k >> 6));
+            same(f64::from_bits(a), f64::from_bits(b));
+        }
+    }
 
     /// The natives the built-ins' own conversions run (each prototype's
     /// `toString`, `valueOf`, `join` and `Symbol.toPrimitive`, the RegExp

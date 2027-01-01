@@ -6417,6 +6417,35 @@ fn not_compiled(code: &Code) {
     code.calls_left.set(left);
 }
 
+/// A call to `code` whose countdown ran out, its loops having hardly
+/// turned over all its calls so far: counts down again instead of
+/// compiling, a few times (see `vm::COLD_LOOP_TURNS`). Not once the
+/// function has compiled code (a loop's, or a compiled caller's binding
+/// it): what remains is to enter it.
+#[cold]
+#[inline(never)]
+fn loops_cold(vm: &Vm, code: &Code) -> bool {
+    let looks = code.cold_looks.get();
+    if looks == 0 {
+        return false;
+    }
+    // (The turns not used yet, which each frame gives back as it returns.
+    // Not one a throw leaves, and a recursion's outer frame gives back its
+    // own over the inner ones': those count as fewer turns than were made,
+    // and compile some calls later, `COLD_LOOP_LOOKS` bounding how many:
+    // the calls, not the work under each, which small functions that wait
+    // for a compiled caller do interpreted meanwhile.)
+    let left = code.loop_budget.get() + code.osr_remaining.get().max(0);
+    if vm.frame_budget - left >= crate::vm::COLD_LOOP_TURNS || code.jit.try_borrow().map_or(true, |f| f.is_some()) {
+        code.cold_looks.set(0);
+        return false;
+    }
+    code.cold_looks.set(looks - 1);
+    // (This call is the first of the next ten.)
+    code.calls_left.set(crate::vm::TIER_CALLS - 1);
+    true
+}
+
 /// A call whose countdown ran out: a start refused for good compiles once
 /// more (see `not_compiled`).
 fn regrant(code: &Code) {
@@ -6461,6 +6490,9 @@ fn enter_compiled(regs: *mut Value) -> Entered {
             vm.held_args.truncate(held);
             vm.pending_args = outer;
             return if v == Value::EMPTY { done(ENTER_ERROR, v) } else { done(ENTER_RETURNED, v) };
+        }
+        if loops_cold(vm, code) {
+            return done(ENTER_INTERPRET, Value::UNDEFINED);
         }
         regrant(code);
         match crate::jit::vm_run(vm, code, regs, 0, Value::UNDEFINED) {
@@ -6869,17 +6901,18 @@ unsafe fn run_own_frame(vm: &mut Vm, callee: &Code, new: *mut Value, flags: u64,
         // generator's resumed in the middle of its body is entered by its
         // loops alone, see `jit::vm_run`.)
         let fresh = start.pc == callee.live().bytecode.as_ptr();
-        if fresh && left < 0 {
+        let hot = fresh && left < 0 && !loops_cold(vm, callee.live());
+        if hot {
             regrant(callee.live());
         }
-        if fresh && (left < 0 || !callee.live().calls_interpret.get() && runtime_call_hot(vm, callee.live())) {
+        if fresh && (hot || !callee.live().calls_interpret.get() && runtime_call_hot(vm, callee.live())) {
             match crate::jit::vm_start(vm, callee.live(), new) {
                 // Entered for its runtime countdown, not refused for good:
                 // the next call from the runtime tries again on its own
                 // (`runtime_call_hot`), and the interpreter's calls go on
                 // running it interpreted.
                 VmRun::NotCompiled
-                    if left >= 0
+                    if !hot
                         && callee.live().runtime_calls_left.get() != i32::MAX
                         && !callee.live().calls_interpret.get() => {}
                 VmRun::NotCompiled => not_compiled(callee.live()),

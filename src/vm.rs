@@ -881,6 +881,9 @@ pub struct Code {
     /// Remaining OSR/tiering back edges beyond the current `loop_budget`
     /// interrupt-polling slice (see [`POLL_BACK_EDGES`]).
     pub(crate) osr_remaining: Cell<i64>,
+    /// Times left that `calls_left` running out may start it again for
+    /// loops that hardly turned (see [`COLD_LOOP_TURNS`]).
+    pub(crate) cold_looks: Cell<u8>,
     /// What calls to the function are predicted to give, by its latest
     /// compilation, or the one in progress: a direct call to it from a
     /// function compiled meanwhile (mutual recursion) has no version of it
@@ -1195,6 +1198,26 @@ pub(crate) const MANY_SHAPES: *const Shape = std::ptr::dangling::<Shape>();
 /// calls enter compiled code (as `jit::Tiering::default`).
 pub(crate) const TIER_BACK_EDGES: i64 = 1000;
 pub(crate) const TIER_CALLS: i32 = 10;
+/// Turns a function's loops must have made by [`TIER_CALLS`] calls for the
+/// next to enter compiled code. One whose loops turned less is looked at
+/// again every `TIER_CALLS` calls, [`COLD_LOOP_LOOKS`] times at most, then
+/// compiled whatever they did (see `interp::loops_cold`).
+///
+/// A page's scripts call many functions some ten to a hundred times, with
+/// loops over a few elements: compiled at the tenth call, they never paid
+/// it back. Measured 2027-01-01 (instructions, `CLOISON_GC_STW=1`) over 375
+/// web-platform-tests pages with a DOM in JavaScript: the JIT cost 14%
+/// more than none, and 4.6% so. Octane and the microbenchmarks stayed
+/// within their noise, as did most web applications: Sass runs up to 0.9%
+/// more, MathJax 0.3 to 0.4%. More calls for every function
+/// with a loop gave the pages as much, but the microbenchmarks whose
+/// functions run long loops a few hundred times (61, 66, 80, 82) lost 6 to
+/// 14% at 20 calls and 12 to 28% at 30. Any number of turns from 50 to
+/// 1,000 did the same for the pages; from 200, microbenchmark 63 lost 3%
+/// and more. Nine looks gave the pages 3.0%, and Sass +3.3%.
+pub(crate) const COLD_LOOP_TURNS: i64 = 100;
+/// See [`COLD_LOOP_TURNS`].
+pub(crate) const COLD_LOOP_LOOKS: u8 = 2;
 pub const MAX_INLINE_CAPACITY: u32 = 64;
 
 /// The global object's room for properties in itself (the builtins take
@@ -9837,6 +9860,7 @@ impl Vm {
             osr_enabled: false,
             loop_budget: Cell::new(POLL_BACK_EDGES),
             osr_remaining: Cell::new(0),
+            cold_looks: Cell::new(0),
             ret_hint: Cell::new(ret),
             mark: Default::default(),
             // (A host function's is not: one is made per function the
@@ -10879,6 +10903,16 @@ impl Vm {
                 let osr_enabled = osr && !huge && self.frame_budget != i64::MAX;
                 let loop_budget = if osr_enabled { self.frame_budget.min(POLL_BACK_EDGES) } else { POLL_BACK_EDGES };
                 let osr_remaining = if osr_enabled { self.frame_budget.saturating_sub(POLL_BACK_EDGES) } else { 0 };
+                // (Not with fewer calls or turns asked for, a test's.)
+                let cold_looks = if osr_enabled
+                    && calls_left == TIER_CALLS
+                    && self.tier_calls == TIER_CALLS
+                    && self.frame_budget > COLD_LOOP_TURNS
+                {
+                    COLD_LOOP_LOOKS
+                } else {
+                    0
+                };
                 if let Some(into) = into.filter(|_| i == 0) {
                     // The stub's runtime state stays (its constructor's
                     // slack tracking, its liveness): it has never run.
@@ -10917,6 +10951,7 @@ impl Vm {
                         (*c).osr_enabled = osr_enabled;
                         c.live().loop_budget.set(loop_budget);
                         c.live().osr_remaining.set(osr_remaining);
+                        c.live().cold_looks.set(cold_looks);
                         (*c).lazy = None;
                         crate::gc::code_bytes(c.live().footprint().saturating_sub(before));
                     }
@@ -10976,6 +11011,7 @@ impl Vm {
                     osr_enabled,
                     loop_budget: Cell::new(loop_budget),
                     osr_remaining: Cell::new(osr_remaining),
+                    cold_looks: Cell::new(cold_looks),
                     mark: crate::gc::code_epoch().into(),
                     pinned: Cell::new(false),
                     lazy: f.lazy.map(Box::new),
@@ -12248,7 +12284,8 @@ fn throws_after(code: &[u8], mut pc: usize) -> bool {
 /// See [`Scan::has_loop`]. Measured (perf.sh --ab, against entering loop-free
 /// functions after `TIER_CALLS` too): 91 -10%, 90 -5%, 87 -5%; 10 does the
 /// same. A higher threshold for functions with loops too cost up to +70%
-/// (61, 66, 80, 82: loops in functions called a few hundred times).
+/// (61, 66, 80, 82: loops in functions called a few hundred times), so
+/// only those whose loops hardly turn wait longer ([`COLD_LOOP_TURNS`]).
 const LOOP_FREE_CALLS: i32 = 5;
 
 /// Instructions from which a loop-free function with an intrinsic (which

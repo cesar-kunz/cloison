@@ -4956,6 +4956,40 @@ s + q;";
     assert!(st.compiles >= 1, "{st:?}");
 }
 
+/// A function with a loop compiles at its tenth call only if its loops
+/// turned enough by then: one called some tens of times over a few
+/// elements doesn't earn the compilation. Called on, it compiles however
+/// little they turn.
+#[test]
+fn a_function_whose_loops_hardly_turn_compiles_later() {
+    let compiles = |turns: u32, calls: u32| {
+        let src = format!(
+            "function f(n) {{ var s = 0; for (var i = 0; i < n; i++) s += i; return s; }}
+             var r = [{zeros}].map(() => f({turns})); r.length;",
+            zeros = vec!["0"; calls as usize].join(",")
+        );
+        let m = cloison::js::compile(&src).unwrap();
+        let mut vm = Vm::new();
+        vm.set_tier_back_edges(1000);
+        assert_eq!(display(vm.run(&m).unwrap(), &vm), calls.to_string());
+        vm.jit_stats("f").map_or(0, |st| st.compiles)
+    };
+    // (3 turns a call: 30 by the tenth.)
+    assert_eq!(compiles(3, 10), 0);
+    assert_eq!(compiles(3, 20), 0);
+    // (Put off twice, no more: it compiles at its thirtieth.)
+    assert_eq!(compiles(3, 29), 0);
+    assert!(compiles(3, 31) >= 1);
+    // (Enough by the tenth call, and by a later look: 7 a call, 140 by the
+    // twentieth.)
+    assert!(compiles(50, 11) >= 1);
+    assert_eq!(compiles(7, 11), 0);
+    assert!(compiles(7, 21) >= 1);
+    // (No turn at all.)
+    assert_eq!(compiles(0, 29), 0);
+    assert!(compiles(0, 31) >= 1);
+}
+
 /// A computed key of an object pattern binding a name, with no rest, is
 /// converted by the get alone, as soon: no `property_key` intrinsic, which
 /// compiled code exits at. A literal's key needs none either. As

@@ -10446,9 +10446,11 @@ impl Vm {
             }
         }
         let extensible = Self::is_extensible(g);
+        // (A bundle's top level may declare thousands of each.)
+        let functions: crate::jit::HashSet<&str> = module.function_names.iter().map(|n| n.as_str()).collect();
         for &n in &declared {
             let a = self.intern_name(n);
-            let function = module.function_names.contains(n);
+            let function = functions.contains(n.as_str());
             let ok = match self.own_property(g, Key::Name(a)) {
                 None => extensible,
                 Some(_) if !function => true,
@@ -10467,7 +10469,7 @@ impl Vm {
         // reach theirs.
         for &n in &declared {
             let a = self.intern_name(n);
-            if !module.function_names.contains(n)
+            if !functions.contains(n.as_str())
                 && g.shape().live().lookup(a).is_none()
                 && self.lookup(g, a).is_some()
                 && extensible
@@ -10491,9 +10493,8 @@ impl Vm {
         }
         if extensible {
             let attrs = if eval { 0 } else { DONT_DELETE };
-            let functions = module.function_names.iter();
-            let vars = declared.iter().copied().filter(|n| !module.function_names.contains(n));
-            for n in functions.chain(vars) {
+            let vars = declared.iter().copied().filter(|n| !functions.contains(n.as_str()));
+            for n in module.function_names.iter().chain(vars) {
                 let a = self.intern_name(n);
                 if g.shape().live().lookup(a).is_none() {
                     self.declare_global(a, attrs);
@@ -10579,8 +10580,9 @@ impl Vm {
                 }
                 // Step 6: CanDeclareGlobalVar for each explicit non-function var
                 // occurrence in source order.
+                let functions: crate::jit::HashSet<Atom> = fn_names.iter().copied().collect();
                 for &a in plain_declared {
-                    if fn_names.contains(&a) {
+                    if functions.contains(&a) {
                         continue;
                     }
                     let g = vm.global_obj();

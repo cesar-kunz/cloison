@@ -11,7 +11,7 @@
 
 use crate::brand::{Args, Fresh, Scope};
 use crate::interp::to_boolean;
-use crate::object::{Atom, Class, DONT_ENUM, Obj, Object, as_object, object_value};
+use crate::object::{Atom, Class, DONT_DELETE, DONT_ENUM, Obj, Object, READ_ONLY, as_object, object_value};
 use crate::props::{Desc, is_callable, is_object};
 use crate::raw::{Live, ObjectPtr};
 use crate::value::Value;
@@ -291,25 +291,16 @@ fn function_has_instance(vm: &mut Vm, this: Value, a: Args<'_>) -> Result<Value>
 }
 
 /// A getter `name` on `o`.
-fn define_getter(vm: &mut Vm, o: Obj, key: Key, name: &str, f: NativeFn) {
-    let g = vm.native_function(&format!("get {name}"), f, 0, crate::jit::Ty::Any, false);
-    let d = Desc {
-        get: Some(object_value(g.ptr())),
-        set: Some(Value::UNDEFINED),
-        enumerable: Some(false),
-        configurable: Some(true),
-        ..Default::default()
-    };
-    let _ = vm.define_own_property(o, key, &d);
+fn define_getter(vm: &mut Vm, o: Obj, a: Atom, name: &str, f: NativeFn) {
+    let g = vm.accessor_function("get ", name, f, 0);
+    vm.define_accessor(o, a, Some(object_value(g.ptr())), None, DONT_ENUM);
 }
 
 /// `o[@@toStringTag] = tag`, read-only.
 pub(crate) fn to_string_tag(vm: &mut Vm, o: Obj, tag: &str) {
-    let u: Vec<u16> = tag.encode_utf16().collect();
-    let s = vm.string_constant(&u);
+    let s = vm.builtin_string(tag);
     let a = vm.a_sym_to_string_tag;
-    let d = Desc::data(s, false, false, true);
-    let _ = vm.define_own_property(o, Key::Name(a), &d);
+    vm.define_builtin(o, a, s, READ_ONLY | DONT_ENUM);
 }
 
 pub(crate) fn install(vm: &mut Vm) {
@@ -324,12 +315,10 @@ pub(crate) fn install(vm: &mut Vm) {
     let _ = vm.define_own_property(ctor, Key::Name(a_p), &d);
     vm.add_property_with(sp.v(), a_c, object_value(ctor.ptr()), DONT_ENUM);
     for &w in WELL_KNOWN {
-        let desc_units: Vec<u16> = format!("Symbol.{w}").encode_utf16().collect();
-        let desc = vm.string_constant(&desc_units);
+        let desc = vm.builtin_string(&["Symbol.", w].concat());
         let s = make_symbol(vm, desc, Some(format!("{SYMBOL_MARK}Symbol.{w}")));
         let a = vm.intern_name(w);
-        let d = Desc::data(s, false, false, false);
-        let _ = vm.define_own_property(ctor, Key::Name(a), &d);
+        vm.define_builtin(ctor, a, s, READ_ONLY | DONT_ENUM | DONT_DELETE);
     }
     vm.a_sym_iterator = vm.intern_name(&format!("{SYMBOL_MARK}Symbol.iterator"));
     // (A private name's, as `is_private_atom` tells them; theirs are numbered.)
@@ -382,7 +371,7 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.define_natives(ctor, &[("for", symbol_for as NativeFn, 1), ("keyFor", symbol_key_for, 1)]);
     vm.define_natives(sp.v(), &[("toString", symbol_to_string as NativeFn, 0), ("valueOf", symbol_value_of, 0)]);
     let a_description = vm.intern_name("description");
-    define_getter(vm, sp.v(), Key::Name(a_description), "description", symbol_description);
+    define_getter(vm, sp.v(), a_description, "description", symbol_description);
     let tp = vm.a_sym_to_primitive;
     let f = vm.native_function("[Symbol.toPrimitive]", symbol_value_of, 1, crate::jit::Ty::Any, false);
     let d = Desc::data(object_value(f.ptr()), false, false, true);
@@ -404,7 +393,7 @@ pub(crate) fn install(vm: &mut Vm) {
         // take: realm setup runs no JS.
         let c = vm.get_atom_b(object_value(g.ptr()), a).map(Fresh::take).unwrap_or(Value::UNDEFINED);
         if is_object(c) {
-            define_getter(vm, Obj::of(c), Key::Name(a_species), "[Symbol.species]", return_this);
+            define_getter(vm, Obj::of(c), a_species, "[Symbol.species]", return_this);
         }
     }
 
@@ -438,7 +427,7 @@ pub(crate) fn install(vm: &mut Vm) {
     // (`%TypedArray%`'s `@@species`: the kinds' constructors' prototype.)
     if let Some(&c) = vm.typed_constructors.first() {
         let ta = Obj::of(c.shape().live().proto);
-        define_getter(vm, ta, Key::Name(a_species), "[Symbol.species]", return_this);
+        define_getter(vm, ta, a_species, "[Symbol.species]", return_this);
         crate::typed::install_symbols(vm);
     }
     let strp = vm.string_prototype_obj();

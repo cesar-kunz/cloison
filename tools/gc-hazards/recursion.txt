@@ -51,7 +51,6 @@ js::parse::Parser::<'_, 'a, '_>::to_pattern | js::parse::Parser::<'_, 'a, '_>::t
 js::parse::declared_in | js::parse::declared_in::{closure} [862e4f4b]	# statements nest as the parser recursed, checking the stack, with larger frames
 js::parse::rename_pattern | js::parse::rename_pattern::{closure} [a7c0979c]	# patterns nest as the parser recursed, checking the stack, with larger frames
 normalize::decompose [7ef67023]	# Unicode's decompositions: a few levels
-host_exotic::define_own_property | props::<impl vm::Vm>::define_own_property | props::<impl vm::Vm>::define_own_property_inner | props::<impl vm::Vm>::define_own_property_ordinary | props::<impl vm::Vm>::put_key | props::<impl vm::Vm>::set_key | props::<impl vm::Vm>::store_named | props::<impl vm::Vm>::store_own | proxy::define_property | proxy::generic_set | proxy::generic_set_walk | vm::Vm::define_accessor | vm::Vm::set | vm::Vm::set::{closure} | vm::Vm::set_far | vm::Vm::set_keyed | vm::Vm::set_keyed::{closure} | vm::Vm::set_keyed_flagged | vm::Vm::set_primitive | vm::Vm::set_primitive_element | vm::Vm::set_through | vm::array_push | vm::array_push_flagged | vm::array_push_flagged::{closure} | vm::array_push_generic | vm::array_push_generic::{closure} | vm::array_push_generic::{closure}::{closure} | vm::array_push_generic_of [1cb510c8]	# through define_accessor's push to its new accessor pair (a plain array: no setter, trap or proxy there); proxy::generic_set_walk's direct edge to define_own_property_ordinary only updates an existing ordinary own property without traps; JS-level recursion through this cycle calls a setter, a proxy trap, or a host trap via host_exotic::define_own_property (where run_trap_with checks stack::low() before entering the trap, bounding recursion like the other checked calls)
 regexp::Parser::<'_>::fold | regexp::Parser::<'_>::fold::{closure} [f25862b9]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
 regexp::Parser::<'_>::set_operand [1f39afc7]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
 regexp::Program::emit [99a39752]	# over a pattern's nodes: groups and classes nest MAX_NESTING deep at most (the parser counts)
@@ -69,6 +68,8 @@ vm::Vm::get_keyed | vm::Vm::get_keyed::{closure} [0b5398a9]	# once, entering the
 vm::Vm::has_property | vm::Vm::has_property::{closure} [57d8befa]	# once, entering the VM (`host`) when it isn't running
 vm::Vm::instance_of | vm::Vm::instance_of::{closure} [298eac71]	# once, entering the VM (`host`) when it isn't running
 vm::Vm::new_string | vm::Vm::new_string_with | vm::Vm::string_too_long [cc7ede60]	# string_too_long makes its short message once
+vm::Vm::set | vm::Vm::set::{closure} [55b22ae9]	# once, entering the VM (`host`) when it isn't running
+vm::Vm::set_keyed | vm::Vm::set_keyed::{closure} [e8dc33da]	# once, entering the VM (`host`) when it isn't running
 vm::Vm::set_prototype | vm::Vm::set_prototype::{closure} [15ba828e]	# once, entering the VM (`host`) when it isn't running
 vm::Vm::to_number | vm::Vm::to_number::{closure} [ae183bf6]	# once, entering the VM (`host`) when it isn't running
 vm::number_ascii [f7b620dd]	# once, with -d

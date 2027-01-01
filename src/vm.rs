@@ -1447,19 +1447,10 @@ pub struct Vm {
     /// The addresses of `codes`, to find them among a stack's words.
     // gc: pruned condemn_codes
     pub(crate) code_set: crate::jit::HashSet<usize>,
-    /// The codes of the natives [`Vm::init_realm`] makes, in the order it
-    /// makes them: the next realm's functions run the same ones (see
-    /// [`Vm::native_code`]).
-    // gc: pinned codes
-    builtin_codes: Vec<*const Code>,
-    /// While a realm's builtins are made: how many of `builtin_codes`
-    /// it has.
-    installing: Option<usize>,
-    /// While a realm's builtins are made, their shapes that one object
-    /// has, which no transition leads to: its next property is added to
-    /// the shape in place, not by a shape each.
-    // gc: shapes of the objects being made
-    own_builtin_shapes: crate::jit::HashSet<usize>,
+    /// What the realms share of their builtins, and the state of making
+    /// them (see `install`).
+    // gc: fixed (the codes are pinned), compared (the atoms' text is), transient (the shapes: cleared once the realm is made)
+    pub(crate) builtins: crate::install::Builtins,
     /// Codes found dead, freed once the sweep that frees their closures
     /// (which `heap::cell_size` reads them for) is done.
     // gc: pruned collect_from
@@ -2373,9 +2364,7 @@ impl Vm {
             codes: Vec::new(),
             int_fields: Vec::new(),
             code_set: Default::default(),
-            builtin_codes: Vec::new(),
-            installing: None,
-            own_builtin_shapes: Default::default(),
+            builtins: Default::default(),
             condemned: Vec::new(),
             jit_caches: Default::default(),
             global: std::ptr::null_mut(),
@@ -2655,7 +2644,7 @@ impl Vm {
         host_global: Option<(std::rc::Rc<crate::cx::HostClassInner>, std::rc::Rc<dyn std::any::Any>)>,
     ) {
         let vm = self;
-        vm.installing = Some(0);
+        vm.start_builtins();
         vm.object_prototype = vm.new_object_with(Class::Plain, Value::NULL, 4).ptr();
         let op = object_value(vm.object_prototype);
         // `Function.prototype` is itself a function (returning `undefined`).
@@ -2806,8 +2795,7 @@ impl Vm {
             vm.add_property_with(unsafe { Obj::from_ptr(proto) }, a_c, object_value(c.ptr()), DONT_ENUM);
         }
         crate::builtins::install(vm);
-        vm.installing = None;
-        vm.own_builtin_shapes = Default::default();
+        vm.finish_builtins();
         // Activate exotic / resolve flags on a host global after standard
         // intrinsics have been installed so bootstrapping does not trigger
         // resolve or define traps.
@@ -2951,13 +2939,33 @@ impl Vm {
     /// The atom of name `s`, used now: freed once nothing names it and it
     /// went unused since the marking before (see `prune_atoms`).
     pub(crate) fn intern_name(&mut self, s: &str) -> Atom {
+        if self.builtins.installing {
+            return self.intern_builtin_name(s);
+        }
+        self.intern_hashed(s)
+    }
+
+    /// Whether atom `a` is name `s`.
+    #[inline(always)]
+    pub(crate) fn atom_is(&self, a: Atom, s: &str) -> bool {
+        self.atoms[a.0 as usize].as_deref() == Some(s)
+    }
+
+    /// Atom `a` is used now (see [`Vm::intern_name`]).
+    #[inline(always)]
+    pub(crate) fn use_atom(&mut self, a: Atom) {
+        let used = &mut self.atom_used[a.0 as usize];
+        if *used != PINNED_ATOM {
+            *used = crate::gc::code_epoch();
+        }
+        self.hold_atom(a);
+    }
+
+    /// [`Vm::intern_name`] by hashing it.
+    pub(crate) fn intern_hashed(&mut self, s: &str) -> Atom {
         let epoch = crate::gc::code_epoch();
         if let Some(&a) = self.atom_ids.get(s) {
-            let used = &mut self.atom_used[a.0 as usize];
-            if *used != PINNED_ATOM {
-                *used = epoch;
-            }
-            self.hold_atom(a);
+            self.use_atom(a);
             return a;
         }
         let name: std::rc::Rc<str> = s.into();
@@ -3299,6 +3307,7 @@ impl Vm {
     pub(crate) fn reset_shapes_made(&mut self) {
         self.shapes_made = 0;
         self.cells_made = 0;
+        self.builtins.shapes_unswept = false;
     }
 
     /// Field cells made since a full marking last collected shapes.
@@ -3311,7 +3320,7 @@ impl Vm {
     }
 
     /// A new field cell, for a slot table to have.
-    fn new_field_cell(&mut self) -> *const FieldCell {
+    pub(crate) fn new_field_cell(&mut self) -> *const FieldCell {
         let p = self.field_cells.alloc();
         self.cells_made += 1;
         if self.cells_made.is_multiple_of(4096) {
@@ -3889,7 +3898,7 @@ impl Vm {
 
     /// The shape an object of shape `s` moves to with one property more,
     /// `slots` those of `s` and that one's.
-    fn successor(s: &Shape, slots: Slots) -> Shape {
+    pub(crate) fn successor(s: &Shape, slots: Slots) -> Shape {
         Shape {
             class: s.class,
             proto: s.proto,
@@ -3926,7 +3935,7 @@ impl Vm {
     /// An object of shape `s` gets property `name`: what the VM assumes of
     /// objects without it.
     #[inline(always)]
-    fn note_property(&mut self, s: &Shape, name: Atom) {
+    pub(crate) fn note_property(&mut self, s: &Shape, name: Atom) {
         if name == self.a_sym_to_primitive {
             self.to_primitive_defined = true;
         }
@@ -3936,42 +3945,6 @@ impl Vm {
         if name == self.a_length && s.class == Class::TypedArray {
             self.typed_length_unusual();
         }
-    }
-
-    /// The shape of builtin `o`, being made, with property `name` too
-    /// (see [`Vm::add_property_with`]): its own, changed in place (see
-    /// [`Vm::own_builtin_shapes`]). An object's first property makes the
-    /// shared transition (the constructors' `prototype` is often their
-    /// only one), its second a shape of its own.
-    fn builtin_shape(&mut self, o: Obj, name: Atom, attrs: u8) -> *const Shape {
-        let shape = o.shape();
-        let s = shape.live();
-        if self.own_builtin_shapes.contains(&(shape as usize)) {
-            self.note_property(s, name);
-            let cell = self.new_field_cell();
-            let slots = s.slots.with(name, attrs, cell);
-            // SAFETY: a builtin's own shape, and no reference into its
-            // slots is used past here.
-            unsafe { s.slots.set(slots) };
-            // (A lookup cached since may have found no such property.)
-            self.proto_epoch = self.proto_epoch.wrapping_add(1);
-            return shape;
-        }
-        if s.keys().is_empty() || s.unique || s.fixed || s.dictionary {
-            let t = self.transition_with(shape, name, attrs);
-            // (A unique shape's successor is a new one, `o`'s alone.)
-            if s.unique && !s.dictionary {
-                self.own_builtin_shapes.insert(t as usize);
-            }
-            return t;
-        }
-        self.note_property(s, name);
-        let cell = self.new_field_cell();
-        let slots = s.slots.with(name, attrs, cell);
-        self.shape_extended_apart(s);
-        let t = self.add_shape(Self::successor(s, slots));
-        self.own_builtin_shapes.insert(t as usize);
-        t
     }
 
     /// Shared shape `s`'s transition for property `name` with attributes
@@ -4144,7 +4117,7 @@ impl Vm {
     /// that took an object of at least `s` to have its slots (`Ty::Ext`,
     /// `Shape::lineage_relied`) would then run on it after it lost some:
     /// dropped now, and `s` left (none relies on it again).
-    fn unique_left(&mut self, s: &Shape) {
+    pub(crate) fn unique_left(&mut self, s: &Shape) {
         if s.unique {
             s.left.set(true);
             if s.lineage_relied.replace(false) {
@@ -4294,11 +4267,10 @@ impl Vm {
 
     /// `add_property` with attributes `attrs`.
     pub(crate) fn add_property_with(&mut self, o: Obj, name: Atom, value: Value, attrs: u8) -> u32 {
-        let new = if self.installing.is_some() {
-            self.builtin_shape(o, name, attrs)
-        } else {
-            self.transition_with(o.shape(), name, attrs)
-        };
+        if self.builtins.installing {
+            return self.add_builtin_property(o, name, value, attrs);
+        }
+        let new = self.transition_with(o.shape(), name, attrs);
         self.add_property_shaped(o, new, value)
     }
 
@@ -5997,15 +5969,21 @@ impl Vm {
     /// data property becomes an accessor.
     #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
     pub(crate) fn define_accessor(&mut self, o: Obj, name: Atom, get: Option<Value>, set: Option<Value>, attrs: u8) {
-        let s = o.shape().live();
-        let old = s.lookup(name).filter(|&k| s.attrs()[k as usize] & ACCESSOR != 0);
         let (mut g, mut st) = (Value::UNDEFINED, Value::UNDEFINED);
-        if let Some(k) = old {
+        // (The builtins' are new.)
+        let installing = self.builtins.installing;
+        let s = o.shape().live();
+        let old = if installing { None } else { s.lookup(name) };
+        if let Some(k) = old.filter(|&k| s.attrs()[k as usize] & ACCESSOR != 0) {
             let pair = Obj::of(o.slot_value(s.location(k)));
             (g, st) = (pair.elem(0), pair.elem(1));
         }
         let pair = self.new_array();
-        crate::vm::array_push(self, pair, &[get.unwrap_or(g), set.unwrap_or(st)]).expect("an array");
+        // (No script sees the pair.)
+        push_words(self, Obj::of(pair), &[get.unwrap_or(g), set.unwrap_or(st)]);
+        if installing {
+            return self.define_builtin(o, name, pair, attrs | ACCESSOR);
+        }
         self.define_property(o, name, Some(pair), attrs | ACCESSOR);
     }
 
@@ -9139,6 +9117,9 @@ impl Vm {
     /// enumerable, their results of any type: one shape for them all (see
     /// [`Vm::add_properties`]).
     pub(crate) fn define_natives(&mut self, obj: Obj, fs: &[(&str, NativeFn, u32)]) {
+        if self.builtins.installing {
+            return self.define_builtin_natives(obj, fs);
+        }
         let mut names = Vec::with_capacity(fs.len());
         let mut values = Vec::with_capacity(fs.len());
         for &(name, f, n) in fs {
@@ -9756,17 +9737,19 @@ impl Vm {
     /// A native function object of `code`.
     #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
     pub(crate) fn native_object(&mut self, code: *const Code) -> Obj {
-        let fp = object_value(self.function_prototype);
-        let fo = self.new_object_with(Class::Native, fp, 0);
+        let fo = if self.builtins.installing {
+            let s = self.builtin_native_shape();
+            // SAFETY: a new cell.
+            unsafe { Obj::from_ptr(self.heap.alloc_object(s.live())) }
+        } else {
+            self.new_object_with(Class::Native, object_value(self.function_prototype), 0)
+        };
         unsafe { crate::realm::init_native(fo.ptr(), code, self.realm) };
         fo
     }
 
-    /// A native function's code. A realm's builtins' is every realm's
-    /// (`realm::SHARED`): nothing in it is the realm's own nor seen from
-    /// JavaScript, whose functions are objects of each realm's. Every
-    /// realm makes the same natives in the same order (but for one only
-    /// some have), so the next one's is the next of `builtin_codes`.
+    /// A native function's code: every realm's, if one of the builtins
+    /// (see `install`).
     fn native_code(
         &mut self,
         name: &str,
@@ -9775,25 +9758,10 @@ impl Vm {
         ret: crate::jit::Ty,
         constructs: bool,
     ) -> *const Code {
-        let Some(at) = self.installing else {
-            return self.native_code_with(name, f, nparams, ret, constructs, false, None, None, self.realm);
-        };
-        let same = |c: &&*const Code| {
-            let c = c.live();
-            c.native.is_some_and(|g| std::ptr::fn_addr_eq(g, f))
-                && c.nparams == nparams
-                && c.constructs == constructs
-                && c.ret_hint.get() == ret
-                && c.name == name
-        };
-        if let Some(k) = self.builtin_codes[at..].iter().position(|c| same(&c)) {
-            self.installing = Some(at + k + 1);
-            return self.builtin_codes[at + k];
+        if self.builtins.installing {
+            return self.builtin_code("", name, f, nparams, ret, constructs, crate::realm::SHARED);
         }
-        let code = self.native_code_with(name, f, nparams, ret, constructs, false, None, None, crate::realm::SHARED);
-        self.builtin_codes.insert(at, code);
-        self.installing = Some(at + 1);
-        code
+        self.native_code_with(name, f, nparams, ret, constructs, false, None, None, self.realm)
     }
 
     /// A native function's code, [`Code::html_dda`] as `html_dda` says
@@ -9890,12 +9858,6 @@ impl Vm {
     /// through one new shape (no transition leads to it; startup made one
     /// shape per builtin, and copied its keys each time).
     pub(crate) fn add_properties(&mut self, o: Obj, names: &[Atom], values: &[Value], attrs: u8) {
-        if self.installing.is_some() {
-            for (&name, &v) in names.iter().zip(values) {
-                self.add_property_with(o, name, v, attrs);
-            }
-            return;
-        }
         self.leave_dictionary(o);
         unsafe {
             let s = o.shape().live();

@@ -1469,7 +1469,18 @@ impl Slots {
             t.push(key, attrs, field);
             return Slots { table: t.clone(), len: self.len + 1, holes: self.holes };
         }
-        let table = SlotTable::with_capacity((self.len + 1).max(4).next_power_of_two());
+        self.copy_with(key, attrs, field, (self.len + 1).max(4).next_power_of_two())
+    }
+
+    /// [`Slots::with`] in a table of their own with room for `size` slots
+    /// (0: some).
+    pub fn with_room(&self, key: Atom, attrs: u8, field: *const FieldCell, size: u32) -> Slots {
+        let n = self.len + 1;
+        self.copy_with(key, attrs, field, if size < n { n.max(4).next_power_of_two() } else { size })
+    }
+
+    fn copy_with(&self, key: Atom, attrs: u8, field: *const FieldCell, cap: u32) -> Slots {
+        let table = SlotTable::with_capacity(cap);
         for i in 0..self.len as usize {
             table.push(self.keys()[i], self.attrs()[i], self.fields()[i]);
         }
@@ -1619,7 +1630,7 @@ impl Slots {
 /// references as its `Cell`s are:
 ///
 /// - a dictionary shape's ([`Shape::dictionary`]), at any time;
-/// - that of a builtin being made (`Vm::builtin_shape`), before any
+/// - that of a builtin being made (`Vm::add_builtin_property`), before any
 ///   cache or compiled code has seen it.
 ///
 /// Only the thread of the VM does, which only it reads them on: the marker

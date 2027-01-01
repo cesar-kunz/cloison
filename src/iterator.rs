@@ -103,8 +103,8 @@ pub(crate) fn install(vm: &mut Vm) {
         (a_c, "constructor", get_constructor as NativeFn, set_constructor as NativeFn),
         (a_tag, "[Symbol.toStringTag]", get_tag, set_tag),
     ] {
-        let get = vm.native_function(&format!("get {name}"), get, 0, crate::jit::Ty::Any, false);
-        let set = vm.native_function(&format!("set {name}"), set, 1, crate::jit::Ty::Any, false);
+        let get = vm.accessor_function("get ", name, get, 0);
+        let set = vm.accessor_function("set ", name, set, 1);
         let _ = vm.define_own_property(
             ip,
             key,

@@ -53,6 +53,7 @@ mod brand;
 pub mod brand;
 mod builtins;
 pub mod far;
+mod install;
 mod intrinsics;
 mod iterator;
 mod racy;

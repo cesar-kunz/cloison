@@ -2576,7 +2576,7 @@ pub(crate) fn is_finite(_: &mut Vm, _: Value, a: Args<'_>) -> Result<Value> {
 /// An accessor `name` on `o` whose getter is the native `f` (named `get
 /// name`, as the spec has it).
 pub(crate) fn getter(vm: &mut Vm, o: Obj, name: &str, f: NativeFn) -> Obj {
-    let fo = vm.native_function(&format!("get {name}"), f, 0, Ty::Any, false);
+    let fo = vm.accessor_function("get ", name, f, 0);
     let a = vm.intern_name(name);
     vm.define_accessor(o, a, Some(object_value(fo.ptr())), None, DONT_ENUM);
     fo
@@ -3185,7 +3185,7 @@ fn install_legacy(vm: &mut Vm, c: Obj) {
         ("rightContext", "$'", legacy_right_context),
     ];
     for (name, alias, f) in getters {
-        let g = native(vm, &format!("get {name}"), f, 0);
+        let g = object_value(vm.accessor_function("get ", name, f, 0).ptr());
         for n in [name, alias] {
             let a = vm.intern_name(n);
             vm.define_accessor(c, a, Some(g), None, DONT_ENUM);

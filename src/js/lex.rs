@@ -654,6 +654,24 @@ pub fn lex_source(src: &Source, module: bool) -> Result<Vec<Token>, Error> {
     Ok(toks)
 }
 
+/// Give the strings and regular expressions of `src`'s tokens `toks` their
+/// text back, which a pass of the parser took (see `Parser::bump`), for
+/// another pass: lexed again, they alone.
+pub fn restore_texts(src: &Source, toks: &mut [Token]) {
+    let (s, units) = (src.as_str(), src.is_units());
+    for t in toks {
+        let at = t.pos as usize;
+        match &mut t.tok {
+            Tok::Str(text) if text.is_empty() => *text = string(&s[at..], units).unwrap().0.into(),
+            Tok::RegExp(r) if r.0.is_empty() => {
+                let (pattern, flags, _) = regexp(&s[at..], units).unwrap();
+                **r = (pattern, flags);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The byte offset past the last character of token `toks[j]` (not the
 /// last) of source code `src`: tokens keep only where they start. (Not
 /// lexed again by the lexer's helpers, which `lex_source` inlines.)
@@ -1330,6 +1348,31 @@ mod tests {
         assert!(lex("3in").is_err());
         assert!(lex("a # b").is_err());
         assert!(lex("/* x").is_err());
+    }
+
+    /// [`restore_texts`]: the tokens whose texts were taken are the lexer's
+    /// again, of text and of code units.
+    #[test]
+    fn gives_taken_texts_back() {
+        let text = r#"f("a\n\u{1F600}\uD800", '', "use strict", 'é\
+x'); s = "\07" + `t${"in"}`; r = /[/]\/é/giu.test(x) / 2; ({ "k": /a/ })"#;
+        let lone = "'".encode_utf16().chain([0xD800]).chain("', /".encode_utf16()).chain([0xDC00]);
+        let lone: Vec<u16> = lone.chain("/, 'z'".encode_utf16()).collect();
+        for src in [Source::from_text(text), Source::from_units(&lone)] {
+            let whole = lex_source(&src, false).unwrap();
+            let mut toks = whole.clone();
+            for t in &mut toks {
+                match &mut t.tok {
+                    Tok::Str(s) => drop(std::mem::take(s)),
+                    Tok::RegExp(r) => drop(std::mem::take(r)),
+                    _ => {}
+                }
+            }
+            let texts = |toks: &[Token]| toks.iter().map(|t| t.tok.clone()).collect::<Vec<_>>();
+            assert_ne!(texts(&toks), texts(&whole));
+            restore_texts(&src, &mut toks);
+            assert_eq!(texts(&toks), texts(&whole));
+        }
     }
 
     /// [`token_end`]: each token's text lexes as the token alone, and

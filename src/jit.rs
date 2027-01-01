@@ -12415,7 +12415,9 @@ pub struct JitStats {
 
 /// When to tier up from the interpreter. The default: 1000 loop back edges
 /// or 10 calls. At the interpreter's ~16 cycles per loop iteration, 1000
-/// iterations cost a few µs, less than compiling a small function.
+/// iterations cost a few µs, less than compiling a small function. (In a
+/// VM, a function whose loops hardly turned in its 10 calls waits for more:
+/// see `vm::COLD_LOOP_TURNS`.)
 #[derive(Clone, Copy, Debug)]
 pub struct Tiering {
     /// Loop back edges run in the interpreter, over the function's lifetime,

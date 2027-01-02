@@ -4130,7 +4130,7 @@ impl Vm {
             let k = if w & 1 == 0 {
                 let o = p as *const crate::object::Object;
                 unsafe {
-                    let used = (*(*o).shape.get()).slots.len();
+                    let used = crate::raw::Live::live((*o).shape.get()).slots.len();
                     let inline = crate::object::Object::inline_cap(o);
                     inline_unused += 8 * inline.saturating_sub(used);
                     // (A string's `props` is no property storage: a cons

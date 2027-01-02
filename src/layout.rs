@@ -280,7 +280,7 @@ pub const FAR: u8 = 128;
 /// (`Vm::host_object`, whose `aux` word is written once there too). The
 /// mutator never takes a `&mut` to a whole `Code` or `Shape` the marker
 /// may be reading: it writes the fields it changes through raw places
-/// (`Vm::load_functions`, `Shape::dictionary_slots`).
+/// (`Vm::load_functions`) or a cell (`object::ShapeSlots`).
 #[repr(C)]
 pub struct Header {
     pub shape: u64,

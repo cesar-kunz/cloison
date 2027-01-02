@@ -51,11 +51,11 @@
 //! an `&Object`: the marker thread reads the header concurrently, and the
 //! code writes objects through other `*mut Object`s, so a shared or
 //! mutable reference to one would assert what isn't so. Shapes and code
-//! change through `Cell`s but for two exceptions, written in place
-//! through their pointers: a dictionary shape's slots
-//! (`Shape::dictionary_slots`), and a lazy stub's code when it is
-//! compiled (`Vm::load_functions`). No [`Live`] reference to such a shape
-//! or code may be held across those writes.
+//! change through `Cell`s but for two exceptions: a shape's slots, where
+//! they change in place (`object::ShapeSlots`: no reference into them may
+//! be held across that), and a lazy stub's code, written through its
+//! pointer when it is compiled (`Vm::load_functions`: no [`Live`]
+//! reference to it may be).
 
 use crate::object::{Class, Obj, Object, Shape};
 use crate::value::Value;
@@ -266,10 +266,9 @@ pub(crate) fn values_cap(p: *const Value) -> Option<usize> {
 /// The shape or code a pointer points to, as a reference: the lifetime is
 /// the caller's to keep within the one the cell or function keeps it for
 /// (a shape a cell no longer has, code retired, may go at the next
-/// collection), and no reference may be held across the writes in place
-/// the module docs list: a dictionary shape's slots
-/// (`Shape::dictionary_slots`), a lazy stub's code once compiled
-/// (`Vm::load_functions`).
+/// collection), and none to a lazy stub's code may be held across its
+/// being compiled, nor any into a shape's slots across their change in
+/// place (see the module docs).
 pub(crate) trait Live<T> {
     fn live<'a>(self) -> &'a T;
 }

@@ -25,23 +25,16 @@ use crate::object::{Class, Obj, Object, object_value};
 use crate::props::{Desc, is_callable, is_object, same_value};
 use crate::raw::{Live, ObjectPtr};
 use crate::value::Value;
-use crate::vm::{Error, Key, Result, Vm};
+use crate::vm::{Error, Key, NativeFn, Result, Vm};
 
 pub(crate) fn install(vm: &mut Vm) {
     let g = vm.global_obj();
     let any = crate::jit::Ty::Any;
     let c = vm.define_native(g, "Proxy", proxy_ctor, 2, any, true);
     vm.define_native(c, "revocable", proxy_revocable, 2, any, false);
-    vm.proxy_codes = [
-        vm.native_function("", trampoline, 0, any, false),
-        vm.native_function("", trampoline, 0, any, true),
-        vm.native_function("", revoke, 0, any, false),
-    ]
-    .map(|f| f.code());
     // (A proxy's call runs in its caller's realm: see `realm`.)
-    for c in vm.proxy_codes {
-        unsafe { (*c.cast_mut()).realm = crate::realm::NONE };
-    }
+    vm.proxy_codes = [(trampoline as NativeFn, false), (trampoline, true), (revoke, false)]
+        .map(|(f, constructs)| vm.native_code_with("", f, 0, any, constructs, false, None, None, crate::realm::NONE));
 }
 
 /// Whether `o` is a proxy.

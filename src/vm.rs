@@ -9150,8 +9150,17 @@ impl Vm {
         debug_assert!(nparams <= 255, "a host function's arity is at most 255, not {nparams}");
         let nparams = nparams.min(255);
         let trampoline = crate::cx::host_trampoline as NativeFn;
-        let code =
-            self.native_code_with(name, trampoline, nparams, crate::jit::Ty::Any, constructs, false, Some(f), data);
+        let code = self.native_code_with(
+            name,
+            trampoline,
+            nparams,
+            crate::jit::Ty::Any,
+            constructs,
+            false,
+            Some(f),
+            data,
+            self.realm,
+        );
         self.native_object(code)
     }
 
@@ -9672,13 +9681,13 @@ impl Vm {
     /// test262's `$262.IsHTMLDDA`: a native function `f` whose object has
     /// the [[IsHTMLDDA]] internal slot (see `js::set_html_dda`).
     pub(crate) fn html_dda_function(&mut self, f: NativeFn) -> Obj {
-        let code = self.native_code_with("IsHTMLDDA", f, 0, crate::jit::Ty::Any, false, true, None, None);
+        let code = self.native_code_with("IsHTMLDDA", f, 0, crate::jit::Ty::Any, false, true, None, None, self.realm);
         self.native_object(code)
     }
 
     /// A native function object of `code`.
     #[allow(clippy::disallowed_methods)] // (The VM's core: it roots what it makes itself.)
-    fn native_object(&mut self, code: *const Code) -> Obj {
+    pub(crate) fn native_object(&mut self, code: *const Code) -> Obj {
         let fp = object_value(self.function_prototype);
         let fo = self.new_object_with(Class::Native, fp, 0);
         unsafe { (*fo.ptr()).code.init(code) };
@@ -9694,13 +9703,13 @@ impl Vm {
         ret: crate::jit::Ty,
         constructs: bool,
     ) -> *const Code {
-        self.native_code_with(name, f, nparams, ret, constructs, false, None, None)
+        self.native_code_with(name, f, nparams, ret, constructs, false, None, None, self.realm)
     }
 
     /// A native function's code, [`Code::html_dda`] as `html_dda` says
     /// and [`Code::host`] the host's callback `host`, if it is one of the
-    /// host's ([`Vm::host_function`]).
-    fn native_code_with(
+    /// host's ([`Vm::host_function`]); `realm` its [`Code::realm`].
+    pub(crate) fn native_code_with(
         &mut self,
         name: &str,
         f: NativeFn,
@@ -9710,6 +9719,7 @@ impl Vm {
         html_dda: bool,
         host: Option<crate::cx::HostFn>,
         host_data: Option<std::rc::Rc<dyn std::any::Any>>,
+        realm: u32,
     ) -> *const Code {
         self.add_code(Code {
             name: name.to_string(),
@@ -9781,7 +9791,7 @@ impl Vm {
             // expect them to stay.)
             pinned: Cell::new(host.is_none()),
             lazy: None,
-            realm: 0,
+            realm,
         })
     }
 
@@ -10242,8 +10252,7 @@ impl Vm {
 
     // ---- Loading and running ----
 
-    fn add_code(&mut self, mut c: Code) -> *const Code {
-        c.realm = self.realm;
+    fn add_code(&mut self, c: Code) -> *const Code {
         let b = Box::new(c);
         let p: *const Code = &*b;
         self.codes.push(b);
@@ -10903,7 +10912,7 @@ impl Vm {
                     mark: crate::gc::code_epoch().into(),
                     pinned: Cell::new(false),
                     lazy: f.lazy.map(Box::new),
-                    realm: 0,
+                    realm: self.realm,
                 })
             })
             .collect();

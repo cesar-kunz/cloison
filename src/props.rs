@@ -181,8 +181,8 @@ impl Vm {
             proto: s.proto,
             capacity: Cell::new(s.capacity.get()),
             slots: match attrs {
-                Some(a) if a != s.attrs() => Slots::new(s.keys(), &a, s.fields()),
-                _ => s.slots.clone(),
+                Some(a) if a != s.attrs() => Slots::new(s.keys(), &a, s.fields()).into(),
+                _ => s.slots.clone().into(),
             },
             elems: if no_elements { FieldType::Any } else { s.elems },
             elems_code: Cell::new(if no_elements || exotic != 0 { NO_ELEMENTS } else { s.elems_code.get() }),
@@ -253,8 +253,8 @@ impl Vm {
                     proto: s.proto,
                     capacity: Cell::new(s.capacity.get()),
                     slots: match attrs {
-                        Some(a) if a != s.attrs() => Slots::new(s.keys(), &a, s.fields()),
-                        _ => s.slots.clone(),
+                        Some(a) if a != s.attrs() => Slots::new(s.keys(), &a, s.fields()).into(),
+                        _ => s.slots.clone().into(),
                     },
                     elems: FieldType::Any,
                     elems_code: Cell::new(NO_ELEMENTS),
@@ -299,7 +299,7 @@ impl Vm {
             class: s.class,
             proto: s.proto,
             capacity: Cell::new(s.capacity.get()),
-            slots: s.slots.clone(),
+            slots: s.slots.clone().into(),
             elems: FieldType::Any,
             elems_code: Cell::new(NO_ELEMENTS),
             family: std::ptr::null(),
@@ -373,7 +373,7 @@ impl Vm {
             class: s.class,
             proto: s.proto,
             capacity: Cell::new(s.capacity.get()),
-            slots: s.slots.clone(),
+            slots: s.slots.clone().into(),
             elems,
             elems_code: Cell::new(if exotic != 0 { NO_ELEMENTS } else { elems.encode() }),
             family: std::ptr::null(),
@@ -1392,7 +1392,7 @@ impl Vm {
                 class: s.class,
                 proto,
                 capacity: Cell::new(s.capacity.get()),
-                slots: s.slots.clone(),
+                slots: s.slots.clone().into(),
                 elems: s.elems,
                 elems_code: Cell::new(if new_exotic & crate::object::SHAPE_EXOTIC_MOP != 0 {
                     NO_ELEMENTS

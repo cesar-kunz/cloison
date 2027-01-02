@@ -2811,7 +2811,7 @@ impl Vm {
                 class: s.class,
                 proto: s.proto,
                 capacity: Cell::new(s.capacity.get()),
-                slots: s.slots.clone(),
+                slots: s.slots.clone().into(),
                 elems: s.elems,
                 elems_code: Cell::new(if full & crate::object::SHAPE_EXOTIC_MOP != 0 {
                     NO_ELEMENTS
@@ -3696,7 +3696,7 @@ impl Vm {
         // (A Rust structure: its prototype is logged if young.)
         self.heap.note(s.proto);
         let mut b = crate::object::ShapeBox::new(s);
-        let p: *const Shape = &*b;
+        let p = b.as_ptr();
         if b.family.is_null() {
             b.family = p;
         }
@@ -3754,7 +3754,7 @@ impl Vm {
             class,
             proto,
             capacity: Cell::new(capacity),
-            slots: Slots::empty(),
+            slots: Slots::empty().into(),
             // (BigInts and symbols are made not extensible, sharing this
             // shape: elements of any type, so that no store generalizes
             // them, as `Vm::unique_shape`'s with `no_elements`.)
@@ -3812,7 +3812,7 @@ impl Vm {
             class: Class::Plain,
             proto,
             capacity: Cell::new(capacity),
-            slots: Slots::empty(),
+            slots: Slots::empty().into(),
             elems: FieldType::None,
             elems_code: Cell::new(if proto_exotic != 0 { NO_ELEMENTS } else { 0 }),
             family: std::ptr::null(),
@@ -3862,7 +3862,9 @@ impl Vm {
         if s.dictionary {
             let cell = self.dictionary_cell();
             let slots = s.slots.with(name, attrs, cell);
-            unsafe { *Shape::dictionary_slots(shape) = slots };
+            // SAFETY: a dictionary's, and no reference into them is used
+            // past here.
+            unsafe { s.slots.set(slots) };
             return shape;
         }
         let cell = self.new_field_cell();
@@ -3872,7 +3874,7 @@ impl Vm {
             class: s.class,
             proto: s.proto,
             capacity: Cell::new(s.capacity.get()),
-            slots,
+            slots: slots.into(),
             elems: s.elems,
             elems_code: Cell::new(s.elems_code.get()),
             family: std::ptr::null(),
@@ -3975,7 +3977,7 @@ impl Vm {
             class: s.class,
             proto: s.proto,
             capacity: Cell::new(s.capacity.get()),
-            slots: s.slots.clone(),
+            slots: s.slots.clone().into(),
             elems: s.elems,
             elems_code: Cell::new(s.elems_code.get()),
             family: std::ptr::null(),
@@ -4721,7 +4723,7 @@ impl Vm {
             class: s.class,
             proto: s.proto,
             capacity: Cell::new(s.capacity.get()),
-            slots: s.slots.clone(),
+            slots: s.slots.clone().into(),
             elems,
             elems_code: Cell::new(if exotic != 0 { NO_ELEMENTS } else { elems.encode() }),
             // (A unique shape's own family: no object has the one it
@@ -6544,7 +6546,7 @@ impl Vm {
                 class: s.class,
                 proto: s.proto,
                 capacity: Cell::new(s.capacity.get()),
-                slots: Slots::new(s.keys(), &slot_attrs, s.fields()),
+                slots: Slots::new(s.keys(), &slot_attrs, s.fields()).into(),
                 elems: s.elems,
                 elems_code: Cell::new(s.elems_code.get()),
                 family: std::ptr::null(),
@@ -7333,7 +7335,8 @@ impl Vm {
                             &kept.iter().map(|&k| s.keys()[k as usize]).collect::<Vec<_>>(),
                             &kept.iter().map(|&k| s.attrs()[k as usize]).collect::<Vec<_>>(),
                             &fields,
-                        ),
+                        )
+                        .into(),
                         elems: s.elems,
                         elems_code: Cell::new(s.elems_code.get()),
                         family: std::ptr::null(),
@@ -7444,7 +7447,7 @@ impl Vm {
                 class: s.class,
                 proto: s.proto,
                 capacity: Cell::new(s.capacity.get()),
-                slots: Slots::new(s.keys(), s.attrs(), &fields),
+                slots: Slots::new(s.keys(), s.attrs(), &fields).into(),
                 // (Elements of any type: no transition, which would copy
                 // the shape. A plain object's that no store's fast path
                 // fits still fits none: a mapped `arguments`'s, say.)
@@ -7551,7 +7554,7 @@ impl Vm {
                 class: s.class,
                 proto: s.proto,
                 capacity: Cell::new(s.capacity.get()),
-                slots: Slots::new(s.keys(), s.attrs(), &fields),
+                slots: Slots::new(s.keys(), s.attrs(), &fields).into(),
                 elems: s.elems,
                 elems_code: Cell::new(s.elems_code.get()),
                 family: std::ptr::null(),
@@ -9813,7 +9816,7 @@ impl Vm {
                 class: s.class,
                 proto: s.proto,
                 capacity: Cell::new(s.capacity.get()),
-                slots: Slots::new(&keys, &slot_attrs, &fields),
+                slots: Slots::new(&keys, &slot_attrs, &fields).into(),
                 elems: s.elems,
                 elems_code: Cell::new(s.elems_code.get()),
                 family: std::ptr::null(),
@@ -10626,7 +10629,7 @@ impl Vm {
             class: s.class,
             proto: s.proto,
             capacity: Cell::new(s.capacity.get()),
-            slots: Slots::new(s.keys(), s.attrs(), s.fields()),
+            slots: Slots::new(s.keys(), s.attrs(), s.fields()).into(),
             elems: s.elems,
             elems_code: Cell::new(s.elems_code.get()),
             family: std::ptr::null(),

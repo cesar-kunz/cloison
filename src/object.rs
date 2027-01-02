@@ -860,7 +860,7 @@ pub(crate) struct Shape {
     pub capacity: Cell<u32>,
     /// Its slots: the property in each, its attributes and its field's
     /// cell, a prefix of a table its lineage shares (see [`Slots`]).
-    pub slots: Slots,
+    pub slots: ShapeSlots,
     /// The type of every element stored in objects of this shape. Unlike a field's
     /// type it is part of the shape, as V8's elements kinds are part of the
     /// map: an element store that doesn't fit moves the object to a shape
@@ -1149,6 +1149,12 @@ impl ShapeBox {
             p.write(ShapeSlot { shape: std::mem::MaybeUninit::new(s), used: true });
             ShapeBox(std::ptr::NonNull::new_unchecked(p.cast()))
         }
+    }
+
+    /// The shape's address, for what refers to it: the slab's own pointer,
+    /// which no reference made of the box ends.
+    pub fn as_ptr(&self) -> *const Shape {
+        self.0.as_ptr()
     }
 }
 
@@ -1608,6 +1614,43 @@ impl Slots {
     }
 }
 
+/// The [`Slots`] of a shape: read as they are, and a dictionary shape's
+/// ([`Shape::dictionary`]) changed in place, through the shape's shared
+/// references as its `Cell`s are.
+///
+/// Only the thread of the VM does, which only it reads them on: the marker
+/// reads a shape's `mark`, `proto` and `parent` (`gc::mark_object_shape`).
+/// So a change needs no more than that no reference into the slots
+/// (`Shape::keys`, `attrs`, `fields`) be held across it.
+pub(crate) struct ShapeSlots(std::cell::UnsafeCell<Slots>);
+
+impl ShapeSlots {
+    /// Put `slots` in their place.
+    ///
+    /// # Safety
+    /// They must be a dictionary shape's, and nothing hold a reference into
+    /// them.
+    pub(crate) unsafe fn set(&self, slots: Slots) {
+        unsafe { *self.0.get() = slots };
+    }
+}
+
+impl From<Slots> for ShapeSlots {
+    fn from(slots: Slots) -> ShapeSlots {
+        ShapeSlots(slots.into())
+    }
+}
+
+impl std::ops::Deref for ShapeSlots {
+    type Target = Slots;
+    #[inline(always)]
+    fn deref(&self) -> &Slots {
+        // SAFETY: no reference is held across a change (`ShapeSlots::set`,
+        // `Shape::dictionary_slots`).
+        unsafe { &*self.0.get() }
+    }
+}
+
 pub use crate::layout::{PUSH_WAYS, PushCache};
 
 impl Drop for Shape {
@@ -1648,19 +1691,15 @@ pub(crate) fn push_key(v: Value) -> u64 {
 
 impl Shape {
     /// The slots of dictionary shape `s` (see [`Shape::dictionary`]), to
-    /// change in place. (Not a `&mut Shape`: the marker thread may be
-    /// reading the shape's `mark`, `proto` and `parent` meanwhile, see
-    /// `gc::mark_object_shape`.)
+    /// change in place (see [`ShapeSlots`]).
     ///
     /// # Safety
     /// `s` must be a live dictionary shape, and nothing hold a reference
     /// into its slots while the result is used.
     #[allow(clippy::mut_from_ref)]
     pub(crate) unsafe fn dictionary_slots<'a>(s: *const Shape) -> &'a mut Slots {
-        unsafe {
-            debug_assert!(s.live().dictionary);
-            &mut (*s.cast_mut()).slots
-        }
+        debug_assert!(s.live().dictionary);
+        unsafe { &mut *s.live().slots.0.get() }
     }
 
     pub fn lookup(&self, name: Atom) -> Option<u32> {
@@ -1840,7 +1879,7 @@ mod tests {
             class: Class::Plain,
             proto: Value::NULL,
             capacity: Cell::new(2),
-            slots: Slots::new(&[Atom(7), Atom(8), Atom(9)], &[0; 3], &[&cells[0], &cells[1], &cells[2]]),
+            slots: Slots::new(&[Atom(7), Atom(8), Atom(9)], &[0; 3], &[&cells[0], &cells[1], &cells[2]]).into(),
             elems: FieldType::None,
             elems_code: Cell::new(0),
             family: std::ptr::null(),
@@ -1883,7 +1922,7 @@ mod tests {
             class: Class::Plain,
             proto: Value::NULL,
             capacity: Cell::new(0),
-            slots: Slots::empty(),
+            slots: Slots::empty().into(),
             elems: FieldType::None,
             elems_code: Cell::new(0),
             family: std::ptr::null(),
@@ -1906,6 +1945,31 @@ mod tests {
             from_delete: false,
             exotic: Cell::new(0),
         }
+    }
+
+    /// A shape's slots change under the pointers and the shared references
+    /// to it that objects and the VM have, which go on reading it. (For
+    /// Miri: a write they don't allow shows nothing here otherwise.)
+    #[test]
+    fn slots_change_under_references_to_their_shape() {
+        let cells = [FieldCell::new(), FieldCell::new()];
+        let mut b = ShapeBox::new(empty_shape());
+        let p = b.as_ptr();
+        // (As `Vm::add_shape`.)
+        b.family = p;
+        let s = unsafe { &*p };
+        // In a vector, as `Vm::shapes`.
+        let all = vec![b];
+        for (i, c) in cells.iter().enumerate() {
+            let slots = s.slots.with(Atom(7 + i as u32), 0, c);
+            // (From a shared reference, as `Live::live` gives.)
+            let q: *const Shape = s;
+            unsafe { (*q).slots.set(slots) };
+            assert_eq!(s.lookup(Atom(7 + i as u32)), Some(i as u32));
+            assert_eq!(unsafe { &*p }.keys().len(), i + 1);
+            assert_eq!(all[0].keys().len(), i + 1);
+        }
+        drop(all);
     }
 
     /// The slots of a chunk of shapes not handed out yet are no shape's,
